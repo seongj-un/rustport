@@ -23,6 +23,9 @@ pub struct Entry<K, V> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SetValue {
     Works,
+    /// The same in an entry of a `HashMap` or an `EnumMap`. Their `equals`
+    /// alone does not ask a key or a value about itself.
+    WorksInTable,
     Throws,
     ThrowsNotSupported,
 }
@@ -133,7 +136,7 @@ impl<K: Object, V: Object> Entry<K, V> {
     /// `e.setValue(value)`: the value that was there.
     pub fn set_value(&self, value: V) -> V {
         match self.set {
-            SetValue::Works => {
+            SetValue::Works | SetValue::WorksInTable => {
                 self.check();
                 if self.data.state() == State::Gone {
                     unsupported("setValue on an EnumMap entry whose key the map removed");
@@ -145,6 +148,14 @@ impl<K: Object, V: Object> Entry<K, V> {
                 "java.lang.UnsupportedOperationException",
                 "not supported",
             )),
+        }
+    }
+
+    /// What `equals` asks of its key and its value.
+    pub(super) fn asks_for<T: Object>(&self) -> fn(&T, &T) -> bool {
+        match self.set {
+            SetValue::WorksInTable => super::objects::equals,
+            _ => T::equals,
         }
     }
 
@@ -181,9 +192,11 @@ impl<K: Object, V: Object> Object for Entry<K, V> {
     }
 
     fn equals(&self, other: &Entry<K, V>) -> bool {
-        self.same(other)
-            || self.get_key().equals(&other.get_key())
-                && self.get_value().equals(&other.get_value())
+        if self.set == SetValue::WorksInTable && self.same(other) {
+            return true;
+        }
+        let (key, value) = (self.asks_for(), self.asks_for());
+        key(&self.get_key(), &other.get_key()) && value(&self.get_value(), &other.get_value())
     }
 
     fn hash_code(&self) -> i32 {

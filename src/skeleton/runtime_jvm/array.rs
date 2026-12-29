@@ -229,13 +229,16 @@ impl<T: Clone> IntoIterator for Array<T> {
     }
 }
 
+/// What stands for the class of every array.
+pub(super) const CLASS: &str = "an array";
+
 /// An array equals only itself; `jvm::arrays::equals` compares elements.
 impl<T: Object> Object for Array<T> {
     /// `(Object[]) x` is right for every array of objects, and the program
     /// stops for one with elements of another Rust type.
-    const GENERIC: &'static str = if T::PLAIN { "" } else { "an array" };
+    const GENERIC: &'static str = if T::PLAIN { "" } else { CLASS };
 
-    identity_methods!("an array");
+    identity_methods!(CLASS);
 
     fn equals_v(&self, other: &V) -> bool {
         self.same_any(other)

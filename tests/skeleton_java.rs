@@ -222,7 +222,7 @@ public class Main {
     made.has(&[
         "/// Java record `Main$Row`: a value that never changes.\n#[derive(Clone)]\npub struct Row {\n    pub name: jvm::JString,\n    pub amount: i32,\n    pub tags: jvm::List<jvm::JString>,\n}\n",
         "        \"Main$Row\"\n",
-        "        jvm::objects::equals(&self.name, &other.name)\n            && jvm::objects::equals(&self.amount, &other.amount)\n",
+        "        jvm::objects::equals(&self.tags, &other.tags)\n            && jvm::objects::equals(&self.amount, &other.amount)\n            && jvm::objects::equals(&self.name, &other.name)\n",
         "        jvm::concat!(\"Row[name=\", self.name, \", amount=\", self.amount, \", tags=\", self.tags, \"]\")\n",
         "    pub fn new(name: jvm::JString, amount: i32, tags: jvm::List<jvm::JString>) -> Row {\n        Row {\n            name,\n            amount,\n            tags,\n        }\n    }\n",
         "    pub fn name(&self) -> jvm::JString {\n        self.name.clone()\n    }\n",
@@ -273,7 +273,7 @@ public class Main {
         "pub struct Node(pub Rc<NodeFields>);",
         "    pub next: Option<Node>,\n",
         // Its equality is still that of a record.
-        "    fn equals(&self, other: &Self) -> bool {\n        jvm::objects::equals(&self.value, &other.value)\n            && jvm::objects::equals(&self.next, &other.next)\n    }\n",
+        "    fn equals(&self, other: &Self) -> bool {\n        Rc::ptr_eq(&self.0, &other.0)\n            || jvm::objects::equals(&self.next, &other.next)\n            && jvm::objects::equals(&self.value, &other.value)\n    }\n",
         "    fn same(&self, other: &Self) -> bool {\n        Rc::ptr_eq(&self.0, &other.0)\n    }\n",
         "        Node(Rc::new(NodeFields {\n            value,\n            next,\n        }))\n",
         "pub struct Asked(pub Rc<AskedFields>);",
@@ -4514,6 +4514,546 @@ base1MB1KBKL
     );
 }
 
+/// `Loud.super.name()` is the method that the interface has, whatever a class
+/// above has: one function while there is one such method, and one for each
+/// when there are more.
+#[test]
+fn a_super_call_goes_to_the_interface_that_it_names() {
+    let made = Made::good(
+        r#"
+public class Main {
+    interface Named { default String name2() { return "named"; } }
+    interface Loud extends Named { default String name2() { return "LOUD"; } }
+    static class Mid implements Named { }
+    static class Low extends Mid implements Loud {
+        String who() { return Loud.super.name2(); }
+    }
+    static class Both extends Mid implements Loud {
+        String who() { return super.name2() + Loud.super.name2(); }
+    }
+    interface A { default String hi(int n) { return "a" + n; } }
+    interface B { default String hi(int n) { return "b" + n; } }
+    static class Two implements A, B {
+        @Override public String hi(int n) { return A.super.hi(n) + B.super.hi(n + 1); }
+    }
+    static class Up { public String hi(int n) { return "up" + n; } }
+    static class Three extends Up implements A, Main.B {
+        @Override public String hi(int n) { return super.hi(n) + A.super.hi(n) + Main.B.super.hi(n); }
+        class In {
+            String up() { return Three.super.hi(9); }
+        }
+    }
+    static class Last extends Three {
+        @Override public String hi(int n) { return "last" + super.hi(n); }
+    }
+    public static void main(String[] args) {
+        System.out.println(new Low().who() + " " + new Low().name2() + " " + new Both().who());
+        System.out.println(new Two().hi(1) + " " + new Three().hi(1) + " " + new Last().hi(2));
+        System.out.println(new Last().new In().up());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let print = |x: jvm::JString| jvm::system::out_println(&x);
+print(jvm::concat!(Low::new().who(), " ", Low::new().name2(), " ", Both::new().who()));
+print(jvm::concat!(Two::new().hi(1), " ", Three::new().hi(1), " ", Last::new().hi(2)));
+print(In::new(Last::new().into()).up());"#,
+        ),
+        ("Low::who", "self.super_name2()"),
+        (
+            "Both::who",
+            "jvm::concat!(self.super_name2(), self.loud_super_name2())",
+        ),
+        ("Named::named_name2", r#""named".into()"#),
+        ("Loud::name2", r#""LOUD".into()"#),
+        ("A::a_hi", r#"jvm::concat!("a", n)"#),
+        ("B::b_hi", r#"jvm::concat!("b", n)"#),
+        (
+            "Two::hi",
+            "jvm::concat!(self.a_super_hi(n), self.b_super_hi(n + 1))",
+        ),
+        ("Up::up_hi", r#"jvm::concat!("up", n)"#),
+        (
+            "Three::three_hi",
+            "jvm::concat!(self.super_hi(n), self.a_super_hi(n), self.b_super_hi(n))",
+        ),
+        ("In::up", "self.outer.super_hi(9)"),
+        ("Last::hi", r#"jvm::concat!("last", self.super_hi(n))"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        r#"LOUD LOUD namedLOUD
+a1b2 up1a1b1 lastup2a2b2
+up9
+"#
+    );
+}
+
+/// Whom the JDK asks, and about what: a record from its last field on, the
+/// places of an `EnumMap`, the entries of each kind of map, `deepEquals`.
+#[test]
+fn the_rest_of_the_jdk_asks_an_equals_as_it_does_there() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static final StringBuilder LOG = new StringBuilder();
+    enum Key { ONE, TWO, THREE }
+    static final class Id {
+        final String name;
+        Id(String name) { this.name = name; }
+        @Override public boolean equals(Object o) {
+            LOG.append(' ').append(this).append('=').append(o);
+            return o instanceof Id i && i.name.equalsIgnoreCase(name);
+        }
+        @Override public int hashCode() { return 1; }
+        @Override public String toString() { return name; }
+    }
+    static final class Rash {
+        final int n;
+        Rash(int n) { this.n = n; }
+        @Override public boolean equals(Object o) { return ((Rash) o).n == n; }
+        @Override public int hashCode() { return n; }
+    }
+    record Two(Id a, Id b) { }
+    record Row(Rash rash, int k) { }
+    static void tell(String what, boolean answer) {
+        System.out.println(what + ":" + answer + LOG);
+        LOG.setLength(0);
+    }
+    static String rash(int which) {
+        Rash one = new Rash(1);
+        Map<Key, Rash> map = new EnumMap<>(Key.class);
+        map.put(Key.TWO, one);
+        try {
+            return "" + switch (which) {
+                case 0 -> new Row(one, 1).equals(new Row(null, 2));
+                case 1 -> new Row(one, 1).equals(new Row(null, 1));
+                case 2 -> map.containsValue(new Rash(1));
+                default -> map.equals(new HashMap<>(Map.of(Key.ONE, one)));
+            };
+        } catch (NullPointerException e) {
+            return "null";
+        }
+    }
+    static Map<Key, Id> of(Key key, Id id) {
+        Map<Key, Id> map = new EnumMap<>(Key.class);
+        map.put(key, id);
+        return map;
+    }
+    static void arrays(Id a, Id b) {
+        Object[] none = {null}, one = {a};
+        tell("numbers", Arrays.deepEquals(new Object[] {new int[] {1}, "x"}, new Object[] {new int[] {1}, "x"}));
+        tell("other numbers", Arrays.deepEquals(new Object[] {new int[] {1}}, new Object[] {new int[] {2}}));
+        tell("no array", Arrays.deepEquals(new Object[] {new int[] {1}}, one));
+        tell("itself", Arrays.deepEquals(one, new Object[] {a}));
+        tell("deep", Arrays.deepEquals(new Object[] {one}, new Object[] {new Object[] {b}}));
+        tell("ids", Arrays.deepEquals(new Id[][] {{a, b}}, new Id[][] {{a, a}}));
+        tell("null there", Arrays.deepEquals(one, none));
+        tell("null here", Arrays.deepEquals(none, one));
+    }
+    static void maps(Id a, Id b) {
+        Map<Key, Id> map = of(Key.TWO, a), more = of(Key.TWO, null);
+        more.put(Key.THREE, a);
+        tell("same map", map.equals(new EnumMap<>(map)));
+        tell("other map", map.equals(of(Key.TWO, b)));
+        tell("null map", of(Key.TWO, null).equals(map));
+        tell("later key", map.equals(of(Key.THREE, a)));
+        tell("earlier key", map.equals(of(Key.ONE, a)));
+        tell("hash map", map.equals(new HashMap<>(map)));
+        tell("of a hash map", new HashMap<>(map).equals(map));
+        tell("empty hash map", map.equals(new HashMap<>(of(Key.ONE, b))));
+        tell("value", map.containsValue(b));
+        tell("value after null", more.values().contains(b));
+        tell("null value", more.containsValue(null) && !map.containsValue(null));
+        tell("entry", map.entrySet().contains(Map.entry(Key.TWO, b)));
+        tell("free entry", map.entrySet().contains(Map.entry(Key.ONE, b)));
+        Map<Key, Object> any = new EnumMap<>(Key.class);
+        any.put(Key.TWO, a);
+        tell("any same map", any.equals(map));
+        any.put(Key.TWO, b);
+        tell("any map", any.equals(map));
+        any.remove(Key.TWO);
+        any.put(Key.ONE, b);
+        tell("any other key", map.equals(any));
+    }
+    static void entries(Id a, Id b) {
+        Map<String, Id> hash = new HashMap<>(), tree = new TreeMap<>();
+        hash.put("k", a);
+        tree.put("k", a);
+        Map.Entry<String, Id> one = Map.entry("k", a), other = Map.entry("k", b);
+        Map.Entry<Object, Object> any = Map.entry("k", a);
+        Map.Entry<String, Id> node = hash.entrySet().iterator().next(), leaf = tree.entrySet().iterator().next();
+        tell("hash entry", node.equals(one));
+        tell("hash other", node.equals(other));
+        tell("hash any", node.equals(any));
+        tell("tree entry", leaf.equals(one));
+        tell("tree itself", leaf.equals(leaf));
+        tell("entry of hash", one.equals(node));
+        tell("any of hash", any.equals(node));
+        tell("enum entry", of(Key.ONE, a).entrySet().iterator().next().equals(Map.entry(Key.ONE, a)));
+        tell("simple", new AbstractMap.SimpleEntry<>("k", a).equals(one));
+    }
+    public static void main(String[] args) {
+        Id a = new Id("a"), b = new Id("A");
+        tell("record", new Two(a, b).equals(new Two(b, a)));
+        tell("last differs", new Two(a, b).equals(new Two(b, new Id("c"))));
+        System.out.println(rash(0) + " " + rash(1) + " " + rash(2) + " " + rash(3));
+        arrays(a, b);
+        maps(a, b);
+        entries(a, b);
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        ("Main::init_log", "jvm::StringBuilder::new()"),
+        (
+            "Main::tell",
+            r#"jvm::system::out_println(&jvm::concat!(what, ":", answer, Main::log()));
+Main::log().set_length(0).or_throw();"#,
+        ),
+        (
+            "Main::rash",
+            r#"let one = Rash::new(1);
+let map: jvm::Map<Key, Rash> = jvm::EnumMap::new();
+map.put(Key::Two, one.clone());
+let row = |rash: Option<Rash>, k: i32| Row::new(rash, k);
+let answer = jvm::attempt(|| Ok(match which {
+    0 => row(Some(one.clone()), 1).equals(&row(None, 2)),
+    1 => row(Some(one.clone()), 1).equals(&row(None, 1)),
+    2 => map.contains_value(&Rash::new(1)),
+    _ => map.equals(&jvm::HashMap::from(&jvm::Map::of([(Key::One, one.clone())]))),
+}));
+match answer {
+    Ok(answer) => jvm::concat!("", answer),
+    Err(e) if e.is_instance("java.lang.NullPointerException") => "null".into(),
+    Err(e) => jvm::throw(e),
+}"#,
+        ),
+        (
+            "Main::of",
+            r#"let map = jvm::EnumMap::new();
+map.put(key, id.clone());
+map"#,
+        ),
+        (
+            "Main::arrays",
+            r#"type Objects = jvm::Array<Option<jvm::V>>;
+let tell = |what: &str, a: &Objects, b: &Objects| Main::tell(&what.into(), jvm::arrays::deep_equals(a, b));
+let objects = |x: jvm::V| Objects::of([Some(x)]);
+let numbers = |n: i32| jvm::v(&jvm::Array::of([n]));
+let (none, one) = (Objects::of([None]), objects(jvm::v(a)));
+let more = || Objects::of([Some(numbers(1)), Some(jvm::v("x"))]);
+tell("numbers", &more(), &more());
+tell("other numbers", &objects(numbers(1)), &objects(numbers(2)));
+tell("no array", &objects(numbers(1)), &one);
+tell("itself", &one, &objects(jvm::v(a)));
+tell("deep", &objects(jvm::v(&one)), &objects(jvm::v(&objects(jvm::v(b)))));
+let ids = |x: &Id| jvm::Array::of([jvm::Array::of([a.clone(), x.clone()])]);
+Main::tell(&"ids".into(), jvm::arrays::deep_equals(&ids(b), &ids(a)));
+tell("null there", &one, &none);
+tell("null here", &none, &one);
+Ok(())"#,
+        ),
+        (
+            "Main::maps",
+            r#"let tell = |what: &str, answer: bool| Main::tell(&what.into(), answer);
+let some = |id: &Id| Some(id.clone());
+let (map, more) = (Main::of(Key::Two, &some(a)), Main::of(Key::Two, &None));
+more.put(Key::Three, some(a));
+tell("same map", map.equals(&jvm::EnumMap::from(&map)?));
+tell("other map", map.equals(&Main::of(Key::Two, &some(b))));
+tell("null map", Main::of(Key::Two, &None).equals(&map));
+tell("later key", map.equals(&Main::of(Key::Three, &some(a))));
+tell("earlier key", map.equals(&Main::of(Key::One, &some(a))));
+tell("hash map", map.equals(&jvm::HashMap::from(&map)));
+tell("of a hash map", jvm::HashMap::from(&map).equals(&map));
+tell("empty hash map", map.equals(&jvm::HashMap::from(&Main::of(Key::One, &some(b)))));
+tell("value", map.contains_value(&some(b)));
+tell("value after null", more.values().contains(&some(b)));
+tell("null value", more.contains_value(&None) && !map.contains_value(&None));
+let entry = |key: Key| jvm::Map::entry(key, some(b));
+tell("entry", map.entry_set().contains(&entry(Key::Two)));
+tell("free entry", map.entry_set().contains(&entry(Key::One)));
+let any: jvm::Map<Key, jvm::V> = jvm::EnumMap::new();
+let equal = |a: jvm::V, b: jvm::V| a.equals(&b);
+any.put(Key::Two, jvm::v(a));
+tell("any same map", equal(jvm::v(&any), jvm::v(&map)));
+any.put(Key::Two, jvm::v(b));
+tell("any map", equal(jvm::v(&any), jvm::v(&map)));
+any.remove(&Key::Two);
+any.put(Key::One, jvm::v(b));
+tell("any other key", equal(jvm::v(&map), jvm::v(&any)));
+Ok(())"#,
+        ),
+        (
+            "Main::entries",
+            r#"let tell = |what: &str, answer: bool| Main::tell(&what.into(), answer);
+let hash: jvm::Map<jvm::JString, Id> = jvm::HashMap::new();
+let tree: jvm::TreeMap<jvm::JString, Id> = jvm::TreeMap::new();
+hash.put("k".into(), a.clone());
+tree.put("k".into(), a.clone());
+let entry = |id: &Id| jvm::Map::entry(jvm::JString::from("k"), id.clone());
+let (one, other) = (entry(a), entry(b));
+let any = jvm::v(&jvm::Map::entry(jvm::v("k"), jvm::v(a)));
+let node = hash.entry_set().iterator().next()?;
+let leaf = tree.entry_set().iterator().next()?;
+tell("hash entry", node.equals(&one));
+tell("hash other", node.equals(&other));
+tell("hash any", jvm::v(&node).equals(&any));
+tell("tree entry", leaf.equals(&one));
+tell("tree itself", leaf.equals(&leaf));
+tell("entry of hash", one.equals(&node));
+tell("any of hash", any.equals(&jvm::v(&node)));
+let of_enum = Main::of(Key::One, &Some(a.clone())).entry_set().iterator().next()?;
+tell("enum entry", of_enum.equals(&jvm::Map::entry(Key::One, Some(a.clone()))));
+tell("simple", jvm::SimpleEntry::new("k".into(), a.clone()).equals(&one));
+Ok(())"#,
+        ),
+        (
+            "Main::main",
+            r#"let (a, b) = (Id::new("a".into()), Id::new("A".into()));
+let two = |a: &Id, b: &Id| Two::new(a.clone(), b.clone());
+Main::tell(&"record".into(), two(&a, &b).equals(&two(&b, &a)));
+Main::tell(&"last differs".into(), two(&a, &b).equals(&two(&b, &Id::new("c".into()))));
+jvm::system::out_println(&jvm::concat!(Main::rash(0), " ", Main::rash(1), " ", Main::rash(2), " ", Main::rash(3)));
+Main::arrays(&a, &b)?;
+Main::maps(&a, &b)?;
+Main::entries(&a, &b)?;
+Ok(())"#,
+        ),
+        ("Id::new", "Id(Rc::new(IdFields { name }))"),
+        (
+            "Id::equals",
+            r#"Main::log().append(" ").append(self).append("=").append(o);
+let i = o.as_ref().and_then(|o| o.downcast::<Id>());
+i.is_some_and(|i| i.name.equals_ignore_case(&self.name))"#,
+        ),
+        ("Id::hash_code", "1"),
+        ("Id::to_string", "self.name.clone()"),
+        ("Rash::new", "Rash(Rc::new(RashFields { n }))"),
+        (
+            "Rash::equals",
+            r#"let Some(o) = o else { return Err(jvm::Throwable::new("java.lang.NullPointerException", "")) };
+let Some(r) = o.downcast::<Rash>() else { return Err(jvm::Throwable::new("java.lang.ClassCastException", "")) };
+Ok(r.n == self.n)"#,
+        ),
+        ("Rash::hash_code", "self.n"),
+    ]);
+    // What JDK 25 prints.
+    let expected = r#"record:true A=a a=A
+last differs:false A=c
+false null null null
+numbers:true
+other numbers:false
+no array:false
+itself:true
+deep:true a=A
+ids:true A=a
+null there:false a=null
+null here:false
+same map:true
+other map:true A=a
+null map:false a=java.util.EnumMap.NULL
+later key:false
+earlier key:false a=null
+hash map:true a=a
+of a hash map:true a=a
+empty hash map:false a=null
+value:true A=null A=a
+value after null:true A=null A=java.util.EnumMap.NULL A=a
+null value:true
+entry:true A=a
+free entry:false A=null
+any same map:true
+any map:true a=A
+any other key:false A=null
+hash entry:true
+hash other:true a=A
+hash any:true
+tree entry:true a=a
+tree itself:true a=a
+entry of hash:true a=a
+any of hash:true a=a
+enum entry:true
+simple:true a=a
+"#;
+    let both = printed.lines().zip(expected.lines());
+    let differ: Vec<_> = both.filter(|(ours, java)| ours != java).collect();
+    assert_eq!(differ, []);
+    assert_eq!(printed, expected);
+}
+
+/// A record that holds itself equals itself without a look at what it holds:
+/// here a hundred thousand more, each in the one before.
+#[test]
+fn a_record_that_is_the_same_object_is_not_gone_through() {
+    let made = Made::good(
+        r#"
+import java.util.List;
+public class Main {
+    record Node(int v, Node next) { }
+    public static void main(String[] args) {
+        Node node = null;
+        for (int i = 0; i < 100000; i++) node = new Node(i, node);
+        System.out.println(List.of(node).contains(node) + " " + new Node(1, node).equals(new Node(1, node)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[(
+        "Main::main",
+        r#"let mut node = None;
+for i in 0..100000 { node = Some(Node::new(i, node)); }
+let twice = || Node::new(1, node.clone());
+let (one, two) = (twice(), twice());
+let node = node.clone().unwrap();
+jvm::system::out_println(&jvm::concat!(jvm::List::of([node.clone()]).contains(&node), " ", one.equals(&two)));
+// Rust frees a chain from its first one on, each in the call of the one before.
+std::mem::forget(node);"#,
+    )]);
+    assert_eq!(printed, "true true\n");
+}
+
+/// The method of a superclass comes before the default one of an interface
+/// that this class knows nothing of, also where the interface calls it.
+#[test]
+fn a_method_of_a_superclass_wins_over_a_default_one() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+import java.util.function.*;
+public class Main {
+    interface Named {
+        default String who() { return "Named"; }
+        default String both() { return who() + "/" + other(1); }
+        default String other(int n) { return "n" + n; }
+    }
+    interface Deeper extends Named { }
+    static class Base {
+        public String who() { return "Base"; }
+        public String other(long n) { return "long" + n; }
+    }
+    static class Mid extends Base { }
+    static class Won extends Mid implements Named { }
+    static class Under extends Won { }
+    static class Far extends Base implements Deeper {
+        String named() { return Deeper.super.who() + who() + super.who(); }
+    }
+    static class Plain implements Named { }
+
+    interface Task {
+        int run(int n);
+        default String label() { return "task" + run(1); }
+    }
+    static class Labels {
+        public String label() { return "label"; }
+    }
+    static class Job extends Labels implements Task {
+        public int run(int n) { return n + 1; }
+    }
+
+    public static void main(String[] args) {
+        Named[] all = { new Won(), new Under(), new Far(), new Plain() };
+        for (Named one : all) System.out.println(one.who() + " " + one.both());
+        Base base = new Won();
+        System.out.println(base.who() + " " + new Far().named());
+        List<Task> tasks = List.of(new Job(), n -> n * 5);
+        for (Task t : tasks) System.out.println(t.label() + " " + t.run(2));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let all: [Named; 4] = [Won::new().into(), Under::new().into(), Far::new().into(), Plain::new().into()];
+for one in &all {
+    jvm::system::out_println(&jvm::concat!(one.who(), " ", one.both()));
+}
+let base: Base = Won::new().into();
+jvm::system::out_println(&jvm::concat!(base.who(), " ", Far::new().named()));
+let tasks: jvm::List<Task> = jvm::List::of([Job::new().into(), Task::from_fn(|n| n * 5)]);
+for t in &tasks { jvm::system::out_println(&jvm::concat!(t.label(), " ", t.run(2))); }"#,
+        ),
+        ("Named::named_who", r#""Named".into()"#),
+        ("Named::both", r#"jvm::concat!(self.who(), "/", self.other_int(1))"#),
+        ("Named::other_int", r#"jvm::concat!("n", n)"#),
+        ("Base::who", r#""Base".into()"#),
+        ("Base::other_long", r#"jvm::concat!("long", n)"#),
+        (
+            "Far::named",
+            "jvm::concat!(self.deeper_super_who(), self.who(), self.super_who())",
+        ),
+        ("Task::task_label", r#"jvm::concat!("task", self.run(1))"#),
+        ("Labels::label", r#""label".into()"#),
+        ("Job::run", "n + 1"),
+    ]);
+    // What JDK 25 prints.
+    let expected = "\
+Base Base/n1\n\
+Base Base/n1\n\
+Base Base/n1\n\
+Named Named/n1\n\
+Base NamedBaseBase\n\
+label 3\n\
+task5 10\n";
+    assert_eq!(printed, expected);
+}
+
+/// The `compareTo` of a class with others below it, which can get `null`.
+#[test]
+fn a_closed_type_is_compared_where_null_can_be() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static abstract class Item implements Comparable<Item> {
+        final int size;
+        Item(int size) { this.size = size; }
+        @Override public int compareTo(Item o) { return o == null ? 1 : size - o.size; }
+    }
+    static final class Tin extends Item {
+        Tin(int size) { super(size); }
+    }
+    static final class Bag extends Item {
+        Bag(int size) { super(size); }
+    }
+    public static void main(String[] args) {
+        List<Item> items = new ArrayList<>(List.of(new Bag(3), new Tin(1), new Bag(2)));
+        Collections.sort(items);
+        for (Item item : items) System.out.print(item.size + " ");
+        System.out.println(items.get(0).compareTo(null) + " " + items.get(0).compareTo(items.get(2)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let items: jvm::List<Item> = jvm::ArrayList::from(&jvm::List::of([Bag::new(3).into(), Tin::new(1).into(), Bag::new(2).into()]));
+jvm::collections::sort(&items);
+for item in &items { jvm::system::out_print(&jvm::concat!(item.size, " ")); }
+let first = items.at(0);
+jvm::system::out_println(&jvm::concat!(first.compare_to(&None), " ", first.compare_to(&Some(items.at(2)))));"#,
+        ),
+        ("ItemFields::new", "ItemFields { size }"),
+        (
+            "Item::compare_to",
+            "o.as_ref().map_or(1, |o| self.size - o.size)",
+        ),
+        ("Tin::new", "Tin(Rc::new(TinFields { base: ItemFields::new(size) }))"),
+        ("Bag::new", "Bag(Rc::new(BagFields { base: ItemFields::new(size) }))"),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "1 2 3 1 -2\n");
+}
+
 /// An object that other code has when its constructor ends in an exception stays
 /// as far as it came.
 #[test]
@@ -5180,6 +5720,43 @@ fn what_cannot_be_written_stops_with_its_place() {
         "    static Integer one = Integer.MAX_VALUE;\n    static boolean of(Object o) { return o instanceof int[]; }",
         &[],
     );
+    // The brackets can be after the name.
+    let boxed = format!("Main.java:3: instanceof int[]: {same} Integer[], which the program has");
+    for there in [
+        "    static Integer boxes[] = { 1, 2 };",
+        "    static int sum(Integer first, Integer... more) { return first; }",
+        "    static int sum(int a, Integer more[]) { return a; }",
+        "    static Integer made(int n)[] { return null; }",
+        "    static void f() { Integer a = Math.max(1, 2), b[] = { a }; }",
+        "    static java.util.List<Integer[]> all;",
+    ] {
+        let of = "    static boolean of(Object o) { return o instanceof int[]; }";
+        stops(&format!("{there}\n{of}"), &[&boxed]);
+    }
+    stops(
+        "    static Integer sum(Integer a, int[] b) { Integer c = a, d = b[0]; return c + d; }\n    static boolean of(Object o) { return o instanceof int[]; }",
+        &[],
+    );
+    // What `toArray()` gives is an array of the elements here.
+    let given = "with each Integer that toArray() gives";
+    for there in [
+        "java.util.List<Integer> l = java.util.List.of(1); Object o = l.toArray();",
+        "Object o = java.util.Map.of(\"a\", 1).values().toArray();",
+    ] {
+        stops(
+            &format!(
+                "    static boolean of() {{ {there} return o instanceof int[]; }}\n    static int[] to(Object o) {{ return (int[]) o; }}"
+            ),
+            &[
+                &format!(
+                    "Main.java:2: instanceof int[]: the JVM runtime cannot tell one from the Object[] {given}"
+                ),
+                &format!(
+                    "Main.java:3: a cast to int[]: the JVM runtime cannot tell one from the Object[] {given}"
+                ),
+            ],
+        );
+    }
     // `toArray` fills the array that it gets when that is long enough.
     let longer = "toArray with an array that may be longer than the collection: the JVM runtime gives a new one";
     stops(
@@ -5204,6 +5781,50 @@ fn what_cannot_be_written_stops_with_its_place() {
             &format!("Main.java:13: {longer}"),
             &format!("Main.java:14: {longer}"),
             &format!("Main.java:15: {longer}"),
+        ],
+    );
+    // A `this.` before one of the two changes nothing, unless a variable has
+    // the name of the field.
+    stops(
+        r#"    static class Items {
+        java.util.List<String> items;
+        String[] a() { return this.items.toArray(new String[items.size()]); }
+        String[] b() { return items.toArray(new String[this.items.size()]); }
+        String[] c() { return this.items.toArray(new String[this.items.size()]); }
+        String[] d(Items other) { return other.items.toArray(new String[items.size()]); }
+        String[] e(Items other) { return items.toArray(new String[other.items.size()]); }
+    }
+    static class Hidden {
+        java.util.List<String> items, more;
+        String[] a(java.util.List<String> items) { return this.items.toArray(new String[items.size()]); }
+        String[] b() { return this.items.toArray(new String[this.items.size()]); }
+        java.util.function.Function<java.util.List<String>, String[]> c = more -> more.toArray(new String[this.more.size()]);
+    }"#,
+        &[
+            &format!("Main.java:7: {longer}"),
+            &format!("Main.java:8: {longer}"),
+            &format!("Main.java:12: {longer}"),
+            &format!("Main.java:14: {longer}"),
+        ],
+    );
+    // With its type argument too. What a call gives can be another one the
+    // next time.
+    stops(
+        r#"    static java.util.List<String> next() { return java.util.List.of(); }
+    static class Rows { java.util.List<String> all() { return next(); } }
+    static void of(java.util.List<String> l, String[] there, Rows rows, java.util.Map<String, Integer> map) {
+        String[] a = l.<String>toArray(there);
+        String[] b = l.<String>toArray(new String[l.size()]);
+        String[] c = next().toArray(new String[next().size()]);
+        String[] d = rows.all().toArray(new String[rows.all().size()]);
+        String[] e = next().<String>toArray(new String[0]);
+        Integer[] f = map.values().toArray(new Integer[map.values().size()]);
+        String[][] g = { l.toArray(new String[l.size()]), next().toArray(String[]::new) };
+    }"#,
+        &[
+            &format!("Main.java:5: {longer}"),
+            &format!("Main.java:7: {longer}"),
+            &format!("Main.java:8: {longer}"),
         ],
     );
     // Once, from the class that it is in.
@@ -5533,8 +6154,9 @@ fn names_and_records_take_time_in_proportion() {
     }
 }
 
-/// Interfaces that meet again at each of eleven steps are gone past once: four
-/// ways at each are four million.
+/// Interfaces that meet again at each of nine steps are gone past once: four
+/// ways at each are a quarter of a million. `javac` goes all of them, so more
+/// steps take it long.
 #[test]
 fn interfaces_that_meet_again_are_walked_once() {
     let steps = |count: usize| {
@@ -5558,8 +6180,8 @@ fn interfaces_that_meet_again_are_walked_once() {
         };
         (0..3).map(|_| once()).fold(f64::MAX, f64::min)
     };
-    let took = [took(5), took(11)];
-    assert!(took[1] < 40.0 * took[0], "{took:?}");
+    let took = [took(5), took(9)];
+    assert!(took[1] < 15.0 * took[0], "{took:?}");
 }
 
 /// Whether a name is always that of an array is found once: a cast of each

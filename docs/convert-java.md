@@ -54,7 +54,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 만들어진 뒤에 바뀌는 필드만 `jvm::Field<T>`입니다. `get()`은 복사한 값을 주고 `set(x)`로 바꿉니다. 빌린 채로 다른 코드를 부르는 일이 없으므로, Java에서 되는 재귀와 콜백이 여기서도 됩니다.
 - 레코드는 값입니다: `#[derive(Clone)] struct Line { .. }`. 규칙이 접근자와 숨은 생성자를 씁니다. 두 객체가 같은 객체인지 묻는 코드가 있거나(`==`), `equals`를 직접 썼거나, 자기 자신을 담으면 클래스처럼 손잡이입니다.
 - 객체를 만들지 않는 클래스는 이름만 있습니다(`struct Main;`).
-- 타입마다 `impl jvm::Object`가 있습니다. 직접 쓴 `equals`, `hashCode`, `toString`, `compareTo`로 잇고, 없으면 레코드는 필드로, 클래스는 객체 자체로 답합니다. 자기 `toString`이 없는 객체를 글로 만들면(`Tab@1b6d3586`) 실행마다 다르므로 런타임이 프로그램을 멈춥니다.
+- 타입마다 `impl jvm::Object`가 있습니다. 직접 쓴 `equals`, `hashCode`, `toString`, `compareTo`로 잇고, 없으면 레코드는 필드로, 클래스는 객체 자체로 답합니다. 레코드의 필드는 JDK 25처럼 마지막 것부터 견주고, 레코드가 손잡이이면 같은 객체인지 먼저 봅니다. 자기 `toString`이 없는 객체를 글로 만들면(`Tab@1b6d3586`) 실행마다 다르므로 런타임이 프로그램을 멈춥니다.
 - 직접 쓴 `equals(Object)`는 클래스가 다른 객체에 대해서도 그대로 불립니다(`equals_v`). `Object`에 담긴 `a`와 `b`를 견주면 Java처럼 왼쪽 객체의 `equals`가 답하고, `List.contains(x)`와 `Map`의 키는 `x`의 것이 답합니다. `Objects.equals`나 `HashMap`처럼 같은 객체인지 먼저 보는 곳에서는 묻지 않습니다. 상위 클래스의 `compareTo`도 그 아래의 다른 클래스와 견줍니다.
 - 생성자의 원문에는 필드의 초기값과 `{ .. }` 블록을 도는 순서로 앞에 붙입니다. Java가 만든 생성자는 초기값이 리터럴이면 규칙이 씁니다.
 
@@ -69,7 +69,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - 닫힌 것은 enum입니다. 인터페이스, 추상 클래스, 하위 클래스가 있는 클래스가 `enum Shape { Circle(Circle), Square(Square) }`가 되고, `switch`와 `instanceof`는 `match`가 됩니다. 갈래는 실제로 객체가 있는 클래스마다 하나이고, 중간의 인터페이스는 갈래가 되지 않습니다. 넓히는 것은 `.into()`, 좁히는 것은 `as_circle()`과 `Shape::from_v(&v)`입니다.
 - 열린 것은 `Rc<dyn ..>`를 담은 손잡이입니다. 람다나 메서드 참조가 될 수 있는 인터페이스와, 구현하는 클래스가 타입 인자를 정해 버린 인터페이스(`implements Visitor<Double>`)입니다. 람다는 `Rule::from_fn(|x| ..)`로 만듭니다.
-- 재정의되는 메서드는 함수가 둘입니다. 부르는 쪽이 쓰는 이름(`describe`)은 객체의 클래스를 보고 고르고, 그 클래스 자신의 코드는 `shape_describe`입니다. `super.describe()`는 규칙이 쓴 `super_describe()`입니다. 그 클래스가 재정의하지 않은 메서드도 같습니다. 이때 `self.describe()`를 부르면 하위 클래스의 것이 불릴 수 있습니다.
+- 재정의되는 메서드는 함수가 둘입니다. 부르는 쪽이 쓰는 이름(`describe`)은 객체의 클래스를 보고 고르고, 그 클래스 자신의 코드는 `shape_describe`입니다. `super.describe()`는 규칙이 쓴 `super_describe()`입니다. 그 클래스가 재정의하지 않은 메서드도 같습니다. 이때 `self.describe()`를 부르면 하위 클래스의 것이 불릴 수 있습니다. 인터페이스의 이름을 적은 `Loud.super.describe()`는 그 인터페이스의 것입니다. 한 클래스가 이런 호출로 서로 다른 메서드를 부르면 함수가 여럿이고, 인터페이스의 것은 `loud_super_describe()`입니다.
 - 인터페이스가 선언한 `name()`, `toString()`, `getMessage()`처럼 JDK의 상위 클래스가 이미 가진 메서드는, 프로그램에 코드가 없으면 규칙이 JDK의 것으로 잇습니다.
 - JDK의 인터페이스를 구현하는 클래스는 규칙이 런타임의 타입으로 잇습니다: `Iterator`와 `Iterable`은 `jvm::Iterate`와 `jvm::Iterable`의 구현, `Runnable`과 `java.util.function`의 것은 `.into()`로 `jvm::Func0` 등. 코드가 하위 클래스나 상수의 몸에만 있으면(`enum Op implements IntBinaryOperator { ADD { .. } }`) 위의 타입에 객체를 보고 고르는 메서드를 둡니다.
 - 상위 클래스의 필드는 `base: ShapeFields`에 있고 `Deref`로 이어집니다. 하위 클래스가 있는 클래스의 생성자는 필드 묶음(`ShapeFields::new`)을 만듭니다.
@@ -133,9 +133,9 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 규칙이 쓰지 못하는 것
   - JDK의 클래스를 잇는 클래스(예외와 `Object` 제외), 표에 없는 JDK 인터페이스의 구현, JDK 인터페이스를 넓히는 인터페이스
   - 다른 타입과 비교하는 `Comparable`
-  - `Object`에 담긴 값이 무엇인지 런타임이 답할 수 없는 `instanceof`와 `case`: `List`, `Set`, `Map`이 아닌 컬렉션(`o instanceof ArrayList`), JDK의 인터페이스와 추상 클래스(`Runnable`, `Comparable`, `CharSequence`, `Number`, `Record`), 객체의 배열(`Object[]`, `String[]`), 바이트와 글자의 스트림(`o instanceof BufferedReader`. 런타임은 `FileReader`와 `InputStreamReader`를 모두 `jvm::Reader`로 봅니다). `int[]`는 물을 수 있지만, 프로그램에 `Integer[]`(또는 `T[]`)도 있으면 둘 다 `jvm::Array<i32>`여서 멈춥니다. 레코드 패턴 안의 타입도 같고(`case Box(ArrayList<?> a)`), 레코드에 적힌 타입 그대로면 묻는 것이 아니어서 괜찮습니다. 런타임은 객체의 Rust 타입 하나만 알고, `ArrayList`와 `LinkedList`는 둘 다 `jvm::List`입니다. 상자 타입, `String`, `StringBuilder`, 예외, `File`, `Path`, `Scanner`, `int[]` 같은 기본형 배열, 프로그램의 타입은 그대로 물을 수 있습니다.
+  - `Object`에 담긴 값이 무엇인지 런타임이 답할 수 없는 `instanceof`와 `case`: `List`, `Set`, `Map`이 아닌 컬렉션(`o instanceof ArrayList`), JDK의 인터페이스와 추상 클래스(`Runnable`, `Comparable`, `CharSequence`, `Number`, `Record`), 객체의 배열(`Object[]`, `String[]`), 바이트와 글자의 스트림(`o instanceof BufferedReader`. 런타임은 `FileReader`와 `InputStreamReader`를 모두 `jvm::Reader`로 봅니다). `int[]`는 물을 수 있지만, 프로그램에 `Integer[]`(또는 `T[]`)도 있거나 컬렉션이나 `Stream`의 `toArray()`를 부르면 둘 다 `jvm::Array<i32>`여서 멈춥니다. 레코드 패턴 안의 타입도 같고(`case Box(ArrayList<?> a)`), 레코드에 적힌 타입 그대로면 묻는 것이 아니어서 괜찮습니다. 런타임은 객체의 Rust 타입 하나만 알고, `ArrayList`와 `LinkedList`는 둘 다 `jvm::List`입니다. 상자 타입, `String`, `StringBuilder`, 예외, `File`, `Path`, `Scanner`, `int[]` 같은 기본형 배열, 프로그램의 타입은 그대로 물을 수 있습니다.
   - 그런 컬렉션, 인터페이스와 추상 클래스, 객체의 배열로 바꾸는 형 변환(`(LinkedList<String>) o`, `(Runnable) o`, `(CharSequence) o`, `(String[]) o`). 객체를 보지 않아도 되는 것은 괜찮습니다: 람다에 타입을 적는 `(Comparator<String>) (a, b) -> 0`, 이미 배열인 값을 바꾸는 `(T[]) new Object[n]`과 `(String[]) list.toArray(..)`. `(Object[]) o`는 받습니다. 원소가 같은 Rust 타입이면 그 배열이고, 배열이 아니면 `ClassCastException`이고, 원소의 타입이 다르면(`String[]`) 실행 중에 이유를 말하며 멈춥니다.
-  - 컬렉션보다 길 수 있는 배열을 넘기는 `toArray(there)`. Java는 그 배열을 채워서 돌려주고 런타임은 새로 만듭니다. `new T[0]`, `new T[] {}`, `list.toArray(new T[list.size()])`, `T[]::new`는 괜찮습니다.
+  - 컬렉션보다 길 수 있는 배열을 넘기는 `toArray(there)`. Java는 그 배열을 채워서 돌려주고 런타임은 새로 만듭니다. `new T[0]`, `new T[] {}`, `list.toArray(new T[list.size()])`, `T[]::new`는 괜찮습니다. `next().toArray(new T[next().size()])`처럼 크기를 묻는 쪽이 호출이면 같은 컬렉션인지 알 수 없어 멈춥니다(`map.keySet()`, `values()`, `entrySet()`은 괜찮습니다).
   - JDK의 인터페이스를 구현하는 클래스인데, 그 인터페이스의 디폴트 메서드를 하위 클래스만 재정의한 것(`Iterator`의 `remove`)
   - `getMessage`, `getCause`, `toString`, `equals`, `hashCode` 등을 재정의한 예외
   - 규칙이 더하는 함수와 이름이 같아지는 멤버(`super.who()`를 쓰는 클래스의 정적 필드 `superWho`): `two functions of Low with the name super_who in Rust`
