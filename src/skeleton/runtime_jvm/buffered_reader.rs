@@ -89,27 +89,29 @@ impl BufferedReader {
 impl Lines {
     /// Whether there is a unit to give, which it reads when there is none.
     fn fill(&self, state: &mut State) -> Result<bool, Throwable> {
-        loop {
-            if state.at == state.units.len() {
+        while self.pass_newline(state)? {}
+        Ok(state.at < state.units.len())
+    }
+
+    /// Whether the next unit was the `\n` of a line that is given, which is
+    /// passed then. It reads at most once, when there is no next unit.
+    fn pass_newline(&self, state: &mut State) -> Result<bool, Throwable> {
+        if state.at == state.units.len() {
+            state.units.clear();
+            state.at = 0;
+            let read = self.from.0.fetch(&mut state.units, self.size);
+            if read.is_err() {
+                // What came before the exception is lost.
                 state.units.clear();
-                state.at = 0;
-                let read = self.from.0.fetch(&mut state.units, self.size);
-                if read.is_err() {
-                    // What came before the exception is lost.
-                    state.units.clear();
-                }
-                read?;
             }
-            let first = state.units.get(state.at);
-            let skip = state.skip_newline && first == Some(&NEWLINE);
-            if first.is_some() {
-                state.skip_newline = false;
-            }
-            if !skip {
-                return Ok(first.is_some());
-            }
-            state.at += 1;
+            read?;
         }
+        let Some(&first) = state.units.get(state.at) else {
+            return Ok(false);
+        };
+        let passed = std::mem::take(&mut state.skip_newline) && first == NEWLINE;
+        state.at += usize::from(passed);
+        Ok(passed)
     }
 }
 
@@ -156,7 +158,8 @@ impl Source for Lines {
             if state.at == state.units.len() && !self.from.0.ready()? {
                 return Ok(false);
             }
-            self.fill(state)?;
+            // What is wrong after the `\n` is for the next read to say.
+            self.pass_newline(state)?;
         }
         Ok(state.at < state.units.len() || self.from.0.ready()?)
     }

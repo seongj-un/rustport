@@ -314,8 +314,10 @@ pub trait Scanned {
 
 impl Scanned for File {
     fn open_to_scan(&self) -> Result<Reader, Throwable> {
-        let file = disk::open_to_read(&self.get_path())?;
-        Ok(InputStreamReader::of_channel(InputStream::of_file(file)))
+        let name = self.get_path();
+        let file = disk::open_to_read(&name)?;
+        let from = InputStream::of_file(file, name);
+        Ok(InputStreamReader::of_channel(from))
     }
 }
 
