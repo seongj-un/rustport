@@ -17,36 +17,36 @@ use jvm::{
 
 include!("expected_streams.rs");
 
-type Got = Result<String, Throwable>;
+pub(super) type Got = Result<String, Throwable>;
 
 thread_local! {
     static LOG: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-fn log(text: &str) {
+pub(super) fn log(text: &str) {
     LOG.with_borrow_mut(|log| {
         log.push_str(text);
         log.push(' ');
     });
 }
 
-fn text(x: &impl Object) -> String {
+pub(super) fn text(x: &impl Object) -> String {
     rs(&x.to_jstring())
 }
 
 /// Writes `x` to the log, and gives it.
-fn note<T: Object>(what: &str, x: T) -> T {
+pub(super) fn note<T: Object>(what: &str, x: T) -> T {
     log(&format!("{what}{}", text(&x)));
     x
 }
 
-fn call(body: impl FnOnce() -> Got) -> String {
+pub(super) fn call(body: impl FnOnce() -> Got) -> String {
     res(jvm::attempt(body))
 }
 
 /// What a call gave and what it asked, or `stop` for what the runtime does
 /// not know.
-fn logged(body: impl FnOnce() -> Got) -> String {
+pub(super) fn logged(body: impl FnOnce() -> Got) -> String {
     LOG.take();
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(body)));
     match got {
@@ -66,9 +66,9 @@ fn what_stopped(stop: &dyn std::any::Any) -> &str {
 
 /// `Thing` of `JvmStreams.java`: an element that says what it is asked.
 #[derive(Clone)]
-struct Thing(Rc<i32>);
+pub(super) struct Thing(pub Rc<i32>);
 
-fn thing(n: i32) -> Thing {
+pub(super) fn thing(n: i32) -> Thing {
     Thing(Rc::new(n))
 }
 
@@ -96,16 +96,20 @@ impl Object for Thing {
         Rc::ptr_eq(&self.0, &other.0)
     }
 
+    fn asks(&self) -> bool {
+        true
+    }
+
     fn to_jstring(&self) -> jvm::JString {
         self.0.to_string().into()
     }
 }
 
-fn things(numbers: impl IntoIterator<Item = i32>) -> List<Thing> {
+pub(super) fn things(numbers: impl IntoIterator<Item = i32>) -> List<Thing> {
     ArrayList::from(&List::of(numbers.into_iter().map(thing)))
 }
 
-type Things<R> = Stream<'static, R>;
+pub(super) type Things<R> = Stream<'static, R>;
 
 /// What is streamed, and how the collection behind it is changed.
 struct Source {
@@ -385,7 +389,7 @@ fn end_of(i: i32, s: &Things<Thing>) -> Got {
     })
 }
 
-fn by_digit() -> Comparator<Thing> {
+pub(super) fn by_digit() -> Comparator<Thing> {
     Comparator::new(|a: Thing, b: Thing| {
         log(&format!("{}%{}", a.0, b.0));
         Ok(*a.0 % 10 - *b.0 % 10)
@@ -476,10 +480,10 @@ fn each_source_is_walked_as_by_the_jdk() {
     c.report();
 }
 
-type End<T> = (&'static str, fn(&Things<T>) -> Got);
+pub(super) type End<T> = (&'static str, fn(&Things<T>) -> Got);
 
 /// What stopped each of `ends`, or what it gave.
-fn stops<T: Object>(source: &dyn Fn() -> Things<T>, ends: &[End<T>]) -> Vec<String> {
+pub(super) fn stops<T: Object>(source: &dyn Fn() -> Things<T>, ends: &[End<T>]) -> Vec<String> {
     let one = |end: fn(&Things<T>) -> Got| {
         let got = std::panic::AssertUnwindSafe(|| call(|| end(&source())));
         std::panic::catch_unwind(got).unwrap_or_else(|stop| what_stopped(&*stop).to_string())
@@ -667,7 +671,7 @@ fn a_stream_does_not_copy_its_source() {
 
 // ------------------------------------------------- what is called when
 
-fn nums(n: i32) -> List<i32> {
+pub(super) fn nums(n: i32) -> List<i32> {
     ArrayList::from(&List::of(0..n))
 }
 
@@ -762,9 +766,9 @@ fn finish(end: i32, s: &Things<i32>) -> Got {
 }
 
 /// Named programs, in the order of the table.
-type Program = (&'static str, fn() -> Got);
+pub(super) type Program = (&'static str, fn() -> Got);
 
-fn run_all(c: &mut Cases, all: &[Program]) {
+pub(super) fn run_all(c: &mut Cases, all: &[Program]) {
     for (name, body) in all {
         c.case(name, || logged(body));
     }
@@ -1634,6 +1638,22 @@ const NUMBERS: &[Program] = &[
         ]
         .concat())
     }),
+    ("distinct after asDoubleStream", || {
+        let from = 1 << 53;
+        let l = || LongStream::range_closed(from, from + 4);
+        let twice = || LongStream::of([from + 1, 7, from]).distinct();
+        let i = || IntStream::range(0, 3);
+        Ok([
+            text(&l().as_double_stream().distinct().count()?),
+            listed(&l().as_double_stream().distinct().boxed())?,
+            listed(&twice().as_double_stream().distinct().boxed())?,
+            text(&twice().as_double_stream().boxed().distinct().count()?),
+            text(&l().boxed().distinct().count()?),
+            listed(&i().as_double_stream().distinct().boxed())?,
+            listed(&i().as_long_stream().distinct().boxed())?,
+        ]
+        .concat())
+    }),
     ("forEach of numbers", || {
         IntStream::of([1, 2]).for_each(noted("i"))?;
         LongStream::of([1, 2]).for_each(noted("l"))?;
@@ -1644,7 +1664,7 @@ const NUMBERS: &[Program] = &[
 
 // ----------------------------------------------------- random programs
 
-fn below(r: &mut Rng, n: i32) -> i32 {
+pub(super) fn below(r: &mut Rng, n: i32) -> i32 {
     r.below(n as u64) as i32
 }
 
@@ -1770,7 +1790,7 @@ fn pipe_run(r: &mut Rng, d: &mut Digest) {
     d.add(&format!("{end}{got}{}", had.trim()));
 }
 
-fn some_double(r: &mut Rng) -> f64 {
+pub(super) fn some_double(r: &mut Rng) -> f64 {
     match below(r, 8) {
         0 => {
             let all = [

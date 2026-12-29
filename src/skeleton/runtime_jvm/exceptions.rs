@@ -18,7 +18,7 @@ pub(super) fn illegal_state() -> Throwable {
     plain("java.lang.IllegalStateException")
 }
 
-pub(super) fn illegal_state_message(message: &str) -> Throwable {
+pub(super) fn illegal_state_message(message: impl Text) -> Throwable {
     Throwable::new("java.lang.IllegalStateException", message)
 }
 

@@ -173,6 +173,14 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/collections.rs"),
     ),
     (
+        "src/jvm/collector.rs",
+        include_str!("runtime_jvm/collector.rs"),
+    ),
+    (
+        "src/jvm/collectors.rs",
+        include_str!("runtime_jvm/collectors.rs"),
+    ),
+    (
         "src/jvm/comparator.rs",
         include_str!("runtime_jvm/comparator.rs"),
     ),
@@ -327,6 +335,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     (
         "src/jvm/output_stream_writer.rs",
         include_str!("runtime_jvm/output_stream_writer.rs"),
+    ),
+    (
+        "src/jvm/partition.rs",
+        include_str!("runtime_jvm/partition.rs"),
     ),
     (
         "src/jvm/past_arrays.rs",

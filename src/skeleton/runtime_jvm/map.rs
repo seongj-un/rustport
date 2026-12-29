@@ -234,6 +234,12 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
         self.walk().into_iter().collect()
     }
 
+    /// What a `groupingBy` needs to fill this map, which is empty; `None`
+    /// for a kind it cannot fill.
+    fn groups(self: Rc<Self>) -> Option<Groups<K, V>> {
+        None
+    }
+
     /// Puts entries whose order changes from run to run. `false` when the
     /// order of this map would show it.
     fn put_in_any_order(&self, _entries: Vec<(K, V)>) -> bool {
@@ -290,6 +296,21 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
         false
     }
 }
+
+/// A `groupingBy` knows the value of a key only at its end, and the JDK's
+/// map has something else in its place until then. So the keys go to another
+/// map of the same kind first, and at the end to the same places in the real
+/// one.
+pub(super) struct Groups<K: Object, V: Object> {
+    /// The keys, with a number for each.
+    pub(super) numbers: Map<K, i32>,
+    /// Gives the real map its entries. It asks for the value of each number
+    /// in the order of a walk.
+    pub(super) fill: Box<Fill<V>>,
+}
+
+pub(super) type Fill<V> =
+    dyn FnOnce(&mut dyn FnMut(i32) -> Result<V, Throwable>) -> Result<(), Throwable>;
 
 /// How the views of a map that cannot be changed refuse a removal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
