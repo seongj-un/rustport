@@ -5299,6 +5299,69 @@ jvm::system::out_println(&jvm::concat!(subs.at(0).n, " ", subs.at(0).compare_to(
     assert_eq!(printed, "1 3 5 1 -5\n4 -5\n");
 }
 
+/// A superclass that knows nothing of an interface can give a narrower type
+/// than its method, one with a default or without.
+#[test]
+fn a_method_of_a_superclass_can_give_a_narrower_type() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface HasText { default Object any() { return "any"; } }
+    static class Boxy { public String any() { return "boxy"; } }
+    static class Str extends Boxy implements HasText { }
+    static class Other implements HasText { }
+    interface Asked { Object any(); Object count(); }
+    static class Counts { public String any() { return "counted"; } public String count() { return "three"; } }
+    static class Both extends Counts implements Asked { }
+    static class Alone implements Asked {
+        @Override public Object any() { return 1; }
+        @Override public Object count() { return 4; }
+    }
+    interface Shape { default Shape twice() { return this; } String name(); }
+    static class Twin { public Square twice() { return new Square(2); } }
+    static class Square extends Twin implements Shape {
+        final int n;
+        Square(int n) { this.n = n; }
+        @Override public String name() { return "square" + n; }
+    }
+    static class Dot implements Shape { @Override public String name() { return "dot"; } }
+    public static void main(String[] args) {
+        for (HasText t : List.of(new Str(), new Other())) System.out.println(t.any());
+        for (Asked a : List.of(new Both(), new Alone())) System.out.println(a.any() + " " + a.count());
+        for (Shape s : List.of(new Square(1), new Dot())) System.out.println(s.twice().name());
+        System.out.println(new Str().any().length());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"for t in [HasText::from(Str::new()), Other::new().into()] { jvm::system::out_println(&t.any()); }
+for a in [Asked::from(Both::new()), Alone::new().into()] { jvm::system::out_println(&jvm::concat!(a.any(), " ", a.count())); }
+for s in [Shape::from(Square::new(1)), Dot::new().into()] { jvm::system::out_println(&s.twice().name()); }
+jvm::system::out_println(&Str::new().any().length());"#,
+        ),
+        ("HasText::has_text_any", r#"jvm::v("any")"#),
+        ("Boxy::any", r#""boxy".into()"#),
+        ("Counts::any", r#""counted".into()"#),
+        ("Counts::count", r#""three".into()"#),
+        ("Alone::any", "jvm::v(&1)"),
+        ("Alone::count", "jvm::v(&4)"),
+        ("Shape::shape_twice", "self.clone()"),
+        ("Twin::twice", "Square::new(2)"),
+        (
+            "Square::new",
+            "Square(Rc::new(SquareFields { base: TwinFields::new(), n }))",
+        ),
+        ("Square::name", r#"jvm::concat!("square", self.n)"#),
+        ("Dot::name", r#""dot".into()"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "boxy\nany\ncounted three\n1 4\nsquare2\ndot\n4\n");
+}
+
 /// A number and an enum constant are given as they are, and looked at where
 /// the method has a type parameter in their place.
 #[test]
