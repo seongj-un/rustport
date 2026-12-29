@@ -1819,6 +1819,7 @@ fn a_map_that_a_defer_a_result_an_any_or_a_copy_has_stops() {
     const CONFIG: &str = "type config struct { name string; items map[string]int }\nfunc (c *config) show() { fmt.Println(c.items) }";
     const LINES: &str = "type lines struct { words []string }\nfunc (l *lines) Run(args []string) { fmt.Println(l.words) }";
     const GIVE: &str = "m := map[string]int{}; ";
+    const FILE: &str = "type file struct { name string; rows []string }\ntype bump struct { words []string }\nfunc (b *bump) Run(args []string) { b.words[0] = \"z\" }\n";
     const ITEMS: &str = "type item struct { n int; name string }\nfunc bump(p *item) { p.n++ }\ntype list struct{ all []item }\nfunc (l *list) Run(args []string) { fmt.Println(l.all) }\ntype nums struct{ all []int }\nfunc (l *nums) Run(args []string) { fmt.Println(l.all) }";
     const GET: &str = "all := []item{{n: 1}, {n: 2}}; p := &all[0]; ";
     for (stops, decls, body) in [
@@ -1838,6 +1839,27 @@ fn a_map_that_a_defer_a_result_an_any_or_a_copy_has_stops() {
             false,
             "",
             "GIVE defer fmt.Println(len(m), m[\"a\"]); register(\"a\", add{m})",
+        ),
+        // A method has only to do with what it reads of its receiver.
+        (
+            false,
+            "FILEfunc (f *file) close() { fmt.Println(f.name) }",
+            "f := &file{rows: []string{\"a\"}}; defer f.close(); register(\"a\", &bump{f.rows})",
+        ),
+        (
+            true,
+            "FILEfunc (f *file) close() { fmt.Println(f.rows) }",
+            "f := &file{rows: []string{\"a\"}}; defer f.close(); register(\"a\", &bump{f.rows})",
+        ),
+        (
+            true,
+            "FILEfunc (f *file) close() { f.show() }\nfunc (f *file) show() { fmt.Println(f.rows) }",
+            "f := &file{rows: []string{\"a\"}}; defer f.close(); register(\"a\", &bump{f.rows})",
+        ),
+        (
+            true,
+            "FILEfunc (f *file) close() {}\nfunc (f *file) show() *file { fmt.Println(f.rows); return f }",
+            "f := &file{rows: []string{\"a\"}}; register(\"a\", &bump{f.rows}); defer f.show().close()",
         ),
         (false, "", "GIVE defer register(\"a\", add{m})"),
         (false, "", "GIVE defer show(m); register(\"c\", &count{m})"),
@@ -2033,7 +2055,10 @@ fn a_map_that_a_defer_a_result_an_any_or_a_copy_has_stops() {
         let body = body.replace("GIVE ", GIVE).replace("GET ", GET);
         let decls = format!(
             "func show(m map[string]int) {{ fmt.Println(m) }}\n{}",
-            decls.replace("CONFIG", CONFIG).replace("ITEMS", ITEMS)
+            decls
+                .replace("CONFIG", CONFIG)
+                .replace("ITEMS", ITEMS)
+                .replace("FILE", FILE)
         );
         let found = kept_stops(&decls, &body);
         assert_eq!(!found.is_empty(), stops, "{decls}\n{body}\n{found:?}");

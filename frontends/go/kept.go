@@ -965,6 +965,59 @@ func (x *extractor) lent(stack []ast.Node, info *types.Info) bool {
 	return false
 }
 
+// deferredMethod is the method that the `defer` around the top of stack
+// calls on what is there; nil when that is an argument of the call.
+func deferredMethod(stack []ast.Node, info *types.Info) *types.Func {
+	for i := len(stack) - 2; i > 0; i-- {
+		call, ok := stack[i].(*ast.CallExpr)
+		if _, last := stack[i-1].(*ast.DeferStmt); !ok || !last {
+			continue
+		}
+		if sel, ok := call.Fun.(*ast.SelectorExpr); !ok || stack[i+1] != ast.Node(sel) || info.Selections[sel] == nil {
+			return nil
+		}
+		for _, part := range stack[i+2 : len(stack)-1] {
+			switch part.(type) {
+			case *ast.ParenExpr, *ast.StarExpr, *ast.SelectorExpr:
+			default:
+				return nil // `defer f.open().close()` calls `open` right away
+			}
+		}
+		if fn := calleeOf(call, info); fn != nil {
+			return fn.Origin()
+		}
+		return nil
+	}
+	return nil
+}
+
+// receiverTouches is what a method of the project touches of the value it
+// is called on: `f.close()` that prints `f.name` reads no other field.
+func (x *extractor) receiverTouches(fn *types.Func) *touched {
+	if got := x.touchedBy[fn]; got != nil {
+		return got
+	}
+	got := &touched{}
+	if x.touchedBy == nil {
+		x.touchedBy = map[*types.Func]*touched{}
+	}
+	x.touchedBy[fn] = got
+	of, recv := x.declOf[fn], fn.Type().(*types.Signature).Recv()
+	withStack(of.d.Body, func(n ast.Node, stack []ast.Node) {
+		if id, ok := n.(*ast.Ident); ok && of.p.info.Uses[id] == types.Object(recv) {
+			one, _ := x.touches(stack, of.p.info, false)
+			got.any = got.any || one.any
+			for _, m := range one.maps {
+				got.addMap(m)
+			}
+			for _, c := range one.cells {
+				got.cells = got.add(got.cells, c)
+			}
+		}
+	})
+	return got
+}
+
 // results are the named results of the function around the last node of
 // stack, a `return` with no values, which gives them back.
 func results(fd *ast.FuncDecl, stack []ast.Node, info *types.Info) (all []*types.Var) {
@@ -1073,6 +1126,14 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 		u := localUse{v: v, pos: id.Pos(), deferred: x.lent(stack, info)}
 		if u.touches, u.of = x.touches(stack, info, same.given[id]); u.touches.nothing() {
 			return // `cfg.title`
+		}
+		if u.deferred {
+			fn := deferredMethod(stack, info)
+			if _, own := x.declOf[fn]; own {
+				if u.touches = x.receiverTouches(fn); u.touches.nothing() {
+					return
+				}
+			}
 		}
 		// The other names have uses of their own here, and one that a value
 		// is put in may be no more than that: `m.tags = tags`, whose type
