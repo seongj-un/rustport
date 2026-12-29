@@ -3900,7 +3900,15 @@ impl Skeleton {
         for name in names {
             let _ = writeln!(code, "mod {name};");
         }
-        code.push_str("\nfn main() {\n    let args: jvm::Array<jvm::JString> = std::env::args().skip(1).map(jvm::JString::from).collect();\n    jvm::run_main(|| {\n");
+        // Issue #71: the caps on permission bits, before anything else. Until
+        // then the runtime makes no file and no folder.
+        let _ = writeln!(
+            code,
+            "\nfn main() {{\n    jvm::seal_mode_caps({}, {});",
+            mode_caps::show(self.mode_caps.file),
+            mode_caps::show(self.mode_caps.folder)
+        );
+        code.push_str("    let args: jvm::Array<jvm::JString> = std::env::args().skip(1).map(jvm::JString::from).collect();\n    jvm::run_main(|| {\n");
         for line in &entry.start {
             let _ = writeln!(code, "        {line}");
         }

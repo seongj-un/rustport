@@ -122,6 +122,12 @@ impl Made {
     /// model, by slot.
     #[track_caller]
     fn runs(&self, bodies: &[(&str, &str)]) -> String {
+        self.built(bodies).prints("")
+    }
+
+    /// The program with `bodies`, to run more than once.
+    #[track_caller]
+    fn built(&self, bodies: &[(&str, &str)]) -> Built {
         let mut filled = Filled::default();
         for (id, body) in bodies {
             let slot = self.slot(id);
@@ -141,7 +147,31 @@ impl Made {
             &self.skeleton.render(&filled),
             &["-C", "debuginfo=0"],
         );
-        let out = Run::new(dir.path().join("out")).output().unwrap();
+        Built(dir)
+    }
+
+    /// What the model is told of the slot, without the exceptions.
+    #[track_caller]
+    fn told(&self, id: &str) -> Vec<&str> {
+        let hints = self.slot(id).hints.iter().map(String::as_str);
+        hints.filter(|h| !h.contains("end in `")).collect()
+    }
+}
+
+/// A program that is ready to run, `out` in its folder.
+struct Built(tempfile::TempDir);
+
+impl Built {
+    /// What it prints for `input`, in a new and empty folder.
+    #[track_caller]
+    fn prints(&self, input: &str) -> String {
+        self.prints_in(tempfile::tempdir().unwrap().path(), input)
+    }
+
+    #[track_caller]
+    fn prints_in(&self, folder: &Path, input: &str) -> String {
+        let mut run = Run::new(self.0.path().join("out"));
+        let out = run.current_dir(folder).input(input).output().unwrap();
         let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
         text(out.stdout) + &text(out.stderr)
     }
@@ -5652,6 +5682,1105 @@ Ok(last)"#,
     assert_eq!(printed, "321longer\nnone\nwok\n");
 }
 
+/// The two readers of the standard input, with nothing, a last line without
+/// an end, and what is not a number. A second `Scanner` finds what the first
+/// has left: nothing, for that one reads ahead.
+#[test]
+fn a_scanner_reads_what_java_reads() {
+    let made = Made::good(
+        r#"
+import java.util.InputMismatchException;
+import java.util.NoSuchElementException;
+import java.util.Scanner;
+public class Main {
+    static String line(Scanner in) {
+        try {
+            return "[" + in.nextLine() + "]";
+        } catch (NoSuchElementException e) {
+            return e.getMessage();
+        }
+    }
+    static String number(Scanner in) {
+        try {
+            return "" + in.nextInt();
+        } catch (InputMismatchException e) {
+            return "no " + e.getMessage() + ", but " + in.next();
+        } catch (NoSuchElementException e) {
+            return "nothing: " + e.getMessage();
+        }
+    }
+    public static void main(String[] args) {
+        Scanner in = new Scanner(System.in);
+        System.out.println(number(in) + line(in) + line(new Scanner(System.in)) + line(in));
+        while (in.hasNext()) System.out.println(number(in));
+        System.out.println(number(in) + " " + in.hasNextLine());
+    }
+}
+"#,
+    );
+    let built = made.built(&[
+        (
+            "Main::line",
+            r#"match jvm::attempt(|| Ok(jvm::concat!("[", r#in.next_line()?, "]"))) {
+    Ok(text) => Some(text),
+    Err(e) if e.is_instance("java.util.NoSuchElementException") => e.get_message(),
+    Err(e) => Err(e).or_throw(),
+}"#,
+        ),
+        (
+            "Main::number",
+            r#"match r#in.next_int() {
+    Ok(n) => jvm::concat!("", n),
+    Err(e) if e.is_instance("java.util.InputMismatchException") => {
+        jvm::concat!("no ", e.get_message(), ", but ", r#in.next().or_throw())
+    }
+    Err(e) if e.is_instance("java.util.NoSuchElementException") => {
+        jvm::concat!("nothing: ", e.get_message())
+    }
+    Err(e) => Err(e).or_throw(),
+}"#,
+        ),
+        (
+            "Main::main",
+            r#"let first = jvm::Scanner::new(jvm::system::input());
+let second = || jvm::Scanner::new(jvm::system::input());
+jvm::system::out_println(&jvm::concat!(Main::number(&first), Main::line(&first), Main::line(&second()), Main::line(&first)));
+while first.has_next() {
+    jvm::system::out_println(&Main::number(&first));
+}
+jvm::system::out_println(&jvm::concat!(Main::number(&first), " ", first.has_next_line()));"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints("2 x\nAda\n3 four 5"),
+        "2[ x]No line found[Ada]\n3\nno null, but four\n5\nnothing: null false\n"
+    );
+    assert_eq!(
+        built.prints(""),
+        "nothing: nullNo line foundNo line foundNo line found\nnothing: null false\n"
+    );
+}
+
+#[test]
+fn a_reader_reads_the_lines_that_java_reads() {
+    let made = Made::good(
+        r#"
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+public class Main {
+    public static void main(String[] args) throws IOException {
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+            String line;
+            int count = 0;
+            while ((line = in.readLine()) != null) System.out.printf("%d:%s (%d)%n", ++count, line, line.length());
+            System.out.println(count + " " + in.readLine() + " " + in.read());
+        }
+    }
+}
+"#,
+    );
+    let built = made.built(&[(
+        "Main::main",
+        r#"let lines = jvm::BufferedReader::new(jvm::InputStreamReader::new(jvm::system::input()));
+let done = jvm::attempt(|| {
+    let mut count = 0;
+    while let Some(line) = lines.read_line()? {
+        count += 1;
+        jvm::printf!("%d:%s (%d)%n", count, line, line.length())?;
+    }
+    jvm::system::out_println(&jvm::concat!(count, " ", lines.read_line()?, " ", lines.read()?));
+    Ok(())
+});
+let closed = lines.close();
+done.and(closed)"#,
+    )]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints("2 x\nAda\n3 four 5"),
+        "1:2 x (3)\n2:Ada (3)\n3:3 four 5 (8)\n3 null -1\n"
+    );
+    assert_eq!(built.prints(""), "0 null -1\n");
+    assert_eq!(built.prints("7"), "1:7 (1)\n1 null -1\n");
+    assert_eq!(
+        built.prints("1\n\n x\r\n"),
+        "1:1 (1)\n2: (0)\n3: x (2)\n3 null -1\n"
+    );
+}
+
+/// Written, added to, read again and not there; and the text that a writer
+/// still has when nobody closes it, which is lost.
+#[test]
+fn what_is_written_to_a_file_is_what_java_writes() {
+    let made = Made::good(
+        r#"
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileNotFoundException;
+import java.io.FileReader;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
+import java.util.List;
+import java.util.Scanner;
+public class Main {
+    static void save(String name, List<String> lines, boolean more) throws IOException {
+        try (BufferedWriter out = new BufferedWriter(new FileWriter(name, more))) {
+            for (String line : lines) {
+                out.write(line);
+                out.newLine();
+            }
+        }
+    }
+    static int show(File file) throws IOException {
+        int count = 0;
+        try (BufferedReader in = new BufferedReader(new FileReader(file))) {
+            String line;
+            while ((line = in.readLine()) != null) {
+                System.out.println(line);
+                count++;
+            }
+        }
+        return count;
+    }
+    static void lost(String name) throws FileNotFoundException {
+        PrintWriter out = new PrintWriter(name);
+        out.println("never seen");
+    }
+    static String why(String name) {
+        try {
+            return "" + show(new File(name));
+        } catch (FileNotFoundException e) {
+            return "not found: " + e.getMessage();
+        } catch (IOException e) {
+            return "other: " + e;
+        }
+    }
+    static String whyNot(Path path) {
+        try {
+            return Files.readString(path);
+        } catch (NoSuchFileException e) {
+            return e.getFile() + "/" + e.getReason() + "/" + e;
+        } catch (IOException e) {
+            return "other: " + e;
+        }
+    }
+    public static void main(String[] args) throws IOException {
+        save("a.txt", List.of("one", "두 줄"), false);
+        save("a.txt", List.of("three"), true);
+        File file = new File("a.txt");
+        System.out.println(show(file) + " " + file.length() + " " + "abcd".length());
+        save("a.txt", List.of("over"), false);
+        System.out.println(why("a.txt") + why("none.txt") + why("."));
+        lost("lost.txt");
+        System.out.println(new File("lost.txt").exists() + " " + new File("lost.txt").length());
+        Path path = Paths.get("b.txt");
+        System.out.println(whyNot(path));
+        Files.writeString(path, "x 1\n");
+        Files.writeString(path, "y 2\n", StandardOpenOption.APPEND);
+        Files.write(path, List.of("z", "3"), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        System.out.println(Files.readAllLines(path) + " " + Files.size(path));
+        try (Scanner in = new Scanner(path)) {
+            in.next();
+            System.out.println(in.nextInt());
+        }
+        try {
+            Files.writeString(Path.of("c.txt"), "c", StandardOpenOption.APPEND);
+        } catch (NoSuchFileException e) {
+            System.out.println(e.getMessage() + " " + Files.exists(Path.of("c.txt")));
+        }
+    }
+}
+"#,
+    );
+    // The names that the source does not show are told, to the functions that
+    // use them.
+    assert_eq!(
+        made.told("Main::save"),
+        [
+            "`new FileWriter(name, append)` is `jvm::FileWriter::open_with(name, append)?`, a `jvm::Writer`.",
+            "`write(text)` with a `String` is `write_text(text)`.",
+        ]
+    );
+    assert_eq!(
+        made.told("Main::show"),
+        ["`new FileReader(name)` is `jvm::FileReader::open(name)?`, a `jvm::Reader`."]
+    );
+    assert_eq!(
+        made.told("Main::lost"),
+        ["`new PrintWriter(name)` with a `String` or a `File` is `jvm::PrintWriter::open(name)?`."]
+    );
+    assert_eq!(made.told("Main::why"), [] as [&str; 0]);
+    let built = made.built(&[
+        (
+            "Main::save",
+            r#"let out = jvm::BufferedWriter::new(jvm::FileWriter::open_with(name, more)?);
+let done = jvm::attempt(|| {
+    for line in lines {
+        out.write_text(line)?;
+        out.new_line()?;
+    }
+    Ok(())
+});
+let closed = out.close();
+done.and(closed)"#,
+        ),
+        (
+            "Main::show",
+            r#"let lines = jvm::BufferedReader::new(jvm::FileReader::open(file)?);
+let done = jvm::attempt(|| {
+    let mut count = 0;
+    while let Some(line) = lines.read_line()? {
+        jvm::system::out_println(&line);
+        count += 1;
+    }
+    Ok(count)
+});
+let closed = lines.close();
+done.and_then(|count| closed.map(|()| count))"#,
+        ),
+        (
+            "Main::lost",
+            r#"let out = jvm::PrintWriter::open(name)?;
+out.println("never seen");
+Ok(())"#,
+        ),
+        (
+            "Main::why",
+            r#"match jvm::attempt(|| Main::show(&jvm::File::new(name))) {
+    Ok(count) => jvm::concat!("", count),
+    Err(e) if e.is_instance("java.io.FileNotFoundException") => {
+        jvm::concat!("not found: ", e.get_message())
+    }
+    Err(e) if e.is_instance("java.io.IOException") => jvm::concat!("other: ", e),
+    Err(e) => Err(e).or_throw(),
+}"#,
+        ),
+        (
+            "Main::why_not",
+            r#"match jvm::attempt(|| jvm::files::read_string(path)) {
+    Ok(text) => text,
+    Err(e) if e.is_instance("java.nio.file.NoSuchFileException") => {
+        jvm::concat!(e.get_file(), "/", e.get_reason(), "/", e)
+    }
+    Err(e) if e.is_instance("java.io.IOException") => jvm::concat!("other: ", e),
+    Err(e) => Err(e).or_throw(),
+}"#,
+        ),
+        (
+            "Main::main",
+            r#"use crate::jvm::StandardOpenOption::{Append, Create};
+use crate::jvm::{files, system};
+let list = |lines: &[&str]| jvm::List::of(lines.iter().map(|line| jvm::JString::from(*line)));
+Main::save(&"a.txt".into(), &list(&["one", "두 줄"]), false)?;
+Main::save(&"a.txt".into(), &list(&["three"]), true)?;
+let file = jvm::File::new("a.txt");
+system::out_println(&jvm::concat!(Main::show(&file)?, " ", file.file_length(), " ", 4));
+Main::save(&"a.txt".into(), &list(&["over"]), false)?;
+system::out_println(&jvm::concat!(Main::why(&"a.txt".into()), Main::why(&"none.txt".into()), Main::why(&".".into())));
+Main::lost(&"lost.txt".into())?;
+system::out_println(&jvm::concat!(jvm::File::new("lost.txt").exists(), " ", jvm::File::new("lost.txt").file_length()));
+let path = jvm::Path::of("b.txt", &[])?;
+system::out_println(&Main::why_not(&path));
+files::write_string(&path, "x 1\n", &[])?;
+files::write_string(&path, "y 2\n", &[Append])?;
+files::write_lines(&path, &list(&["z", "3"]), &[Create, Append])?;
+system::out_println(&jvm::concat!(files::read_all_lines(&path)?, " ", files::size(&path)?));
+let scanner = jvm::Scanner::from_file(&path)?;
+scanner.next()?;
+system::out_println(&scanner.next_int()?);
+scanner.close();
+let none = jvm::Path::of("c.txt", &[])?;
+match files::write_string(&none, "c", &[Append]) {
+    Ok(_) => {}
+    Err(e) if e.is_instance("java.nio.file.NoSuchFileException") => {
+        system::out_println(&jvm::concat!(e.get_message(), " ", files::exists(&none)));
+    }
+    Err(e) => return Err(e),
+}
+Ok(())"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints(""),
+        "one\n두 줄\nthree\n3 18 4\nover\n1not found: none.txt (No such file or directory)not found: . (Is a directory)\ntrue 0\nb.txt/null/java.nio.file.NoSuchFileException: b.txt\n[x 1, y 2, z, 3] 12\n1\nc.txt false\n"
+    );
+}
+
+#[test]
+fn a_file_exception_of_the_program_keeps_the_file_and_its_own_fields() {
+    let made = Made::good(
+        r#"
+import java.io.IOException;
+import java.nio.file.FileSystemException;
+import java.nio.file.NoSuchFileException;
+public class Main {
+    static class NoBook extends NoSuchFileException {
+        final int code;
+        NoBook(String file, int code) {
+            super(file, null, "no book");
+            this.code = code;
+        }
+    }
+    static class NoPage extends NoBook {
+        final String page;
+        NoPage(String file, String page) {
+            super(file, 7);
+            this.page = page;
+        }
+    }
+    static void open(String name, boolean page) throws IOException {
+        if (page) throw new NoPage(name, "p3");
+        throw new NoBook(name, 4);
+    }
+    static String of(String name, boolean page) {
+        try {
+            open(name, page);
+            return "none";
+        } catch (NoPage e) {
+            return e.page + " " + e.code + " " + e.getFile() + " " + e.getReason() + " " + e;
+        } catch (NoSuchFileException e) {
+            return ((NoBook) e).code + " " + e.getFile() + " " + e.getReason() + " " + e.getMessage();
+        } catch (IOException e) {
+            return "other";
+        }
+    }
+    public static void main(String[] args) {
+        System.out.println(of("a.txt", false));
+        System.out.println(of("b.txt", true));
+        FileSystemException e = new FileSystemException("c", "d", null);
+        System.out.println(e.getFile() + " " + e.getReason() + " " + e.getMessage());
+    }
+}
+"#,
+    );
+    let told = "An exception of `java.nio.file` made with `(file, other, reason)` is `jvm::Throwable::for_files(class, file, other, reason)`, with the full name of its class.";
+    assert_eq!(made.told("NoBook::new"), [told]);
+    assert_eq!(made.told("Main::main"), [told]);
+    assert_eq!(made.told("Main::of"), [] as [&str; 0]);
+    let built = made.built(&[
+        (
+            "NoBook::new",
+            r#"let above = jvm::Throwable::for_files("java.nio.file.NoSuchFileException", file, None::<jvm::JString>, "no book");
+NoBook::with_super(above, NoBookFields { code })"#,
+        ),
+        (
+            "NoPage::new",
+            "NoPage::with_super(NoBook::new(file, 7), NoPageFields { page })",
+        ),
+        (
+            "Main::open",
+            r#"if page {
+    return Err(NoPage::new(name.clone(), "p3".into()).into());
+}
+Err(NoBook::new(name.clone(), 4).into())"#,
+        ),
+        (
+            "Main::of",
+            r#"let Err(e) = Main::open(name, page) else { return "none".into() };
+if let Some(e) = NoPage::catch(&e) {
+    let book = NoBook::from(e.clone());
+    return jvm::concat!(e.fields.page, " ", book.fields.code, " ", e.get_file(), " ", e.get_reason(), " ", e);
+}
+if e.is_instance("java.nio.file.NoSuchFileException") {
+    let code = NoBook::catch(&e).unwrap().fields.code;
+    return jvm::concat!(code, " ", e.get_file(), " ", e.get_reason(), " ", e.get_message());
+}
+"other".into()"#,
+        ),
+        (
+            "Main::main",
+            r#"jvm::system::out_println(&Main::of(&"a.txt".into(), false));
+jvm::system::out_println(&Main::of(&"b.txt".into(), true));
+let e = jvm::Throwable::for_files("java.nio.file.FileSystemException", "c", "d", None::<jvm::JString>);
+jvm::system::out_println(&jvm::concat!(e.get_file(), " ", e.get_reason(), " ", e.get_message()));"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints(""),
+        "4 a.txt no book a.txt: no book\np3 7 b.txt no book Main$NoPage: b.txt: no book\nc null c -> d\n"
+    );
+}
+
+/// Each member for files, by the function that the table has for its
+/// arguments: a `write` for others would write something else.
+#[test]
+fn each_member_for_files_does_what_it_does_in_java() {
+    let made = Made::good(
+        r#"
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+public class Main {
+    static void streams(File file) throws IOException {
+        byte[] bytes = {65, 66, 67, 68};
+        try (OutputStream out = new FileOutputStream(file)) {
+            out.write(300);
+            out.write(bytes);
+            out.write(bytes, 1, 2);
+            out.flush();
+        }
+        try (OutputStream out = new FileOutputStream(file.getPath(), true)) {
+            out.write(10);
+        }
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] some = new byte[3];
+            System.out.println(in.read() + " " + in.read(some) + Arrays.toString(some) + in.readAllBytes().length + in.read(some));
+        }
+        try (InputStream in = new FileInputStream(file.getPath())) {
+            System.out.println(in.readAllBytes().length);
+        }
+        System.out.write(bytes);
+        System.out.write(bytes, 2, 1);
+        System.out.println();
+    }
+    static void writers(String name) throws IOException {
+        char[] chars = {'c', 'd', 'e'};
+        try (Writer out = new OutputStreamWriter(new FileOutputStream(name), StandardCharsets.UTF_8)) {
+            out.write(97);
+            out.write("bc");
+            out.write("abcde", 3, 2);
+            out.write(chars);
+            out.append('f').append("gh").append(null);
+        }
+        try (PrintWriter out = new PrintWriter(new FileWriter(new File(name), true), true)) {
+            out.write(97);
+            out.write("bc");
+            out.write("abcde", 3, 2);
+            out.write(chars);
+            out.print(chars);
+            out.println(chars);
+            out.print(97);
+            out.print('a');
+            out.print((Object) null);
+            out.println();
+            out.printf("%d-%s ", 1, "x");
+            out.format("%d", 2);
+            out.printf(Locale.ROOT, "%,d ", 1234567);
+            out.append("end").append('.');
+            System.out.println(out.checkError());
+        }
+        try (Reader in = new FileReader(name)) {
+            char[] four = new char[4];
+            System.out.println(in.read() + " " + in.read(four) + new String(four) + in.ready());
+        }
+        try (BufferedReader in = new BufferedReader(new FileReader(new File(name)), 16)) {
+            for (String line = in.readLine(); line != null; line = in.readLine()) System.out.println(line);
+        }
+    }
+    static void buffers() throws IOException {
+        StringWriter text = new StringWriter();
+        BufferedWriter out = new BufferedWriter(text, 2);
+        out.write("ab", 0, 2);
+        out.write('c');
+        out.newLine();
+        System.out.print("(" + text + ")");
+        out.flush();
+        text.write("d");
+        PrintWriter both = new PrintWriter(text);
+        both.print(1.5);
+        both.flush();
+        System.out.println(text.toString().length() + text.toString());
+        PrintWriter shown = new PrintWriter(System.out);
+        shown.print("late ");
+        System.out.print("first ");
+        shown.flush();
+        shown = new PrintWriter(System.out, true);
+        shown.println("now");
+    }
+    static void names() throws IOException {
+        File below = new File("top", "low.txt"), same = new File(new File("top/"), "low.txt");
+        System.out.println(below + " " + below.equals(same) + " " + below.getName() + " " + below.getParent() + " " + same.getPath() + " " + new File("x").getParent() + File.separator);
+        System.out.println(below.exists() + " " + below.isFile() + " " + below.isDirectory() + " " + below.length() + " " + new File("new.txt").createNewFile() + new File("new.txt").createNewFile());
+        Path path = Path.of("a", "b", "c.txt");
+        Path a = Path.of("a");
+        System.out.println(path + " " + path.getFileName() + " " + path.getParent() + " " + path.getNameCount() + " " + path.getName(1) + " " + path.isAbsolute() + " " + a.getParent());
+        System.out.println(path.startsWith("a") + " " + path.startsWith(a) + " " + path.startsWith("b") + " " + path.endsWith("c.txt") + " " + path.endsWith(Path.of("txt")) + " " + path.endsWith("b/c.txt"));
+        System.out.println(a.resolve("../b") + " " + a.resolve(Path.of("/b")) + " " + a.resolve("../b").normalize() + " " + a.relativize(path) + " " + a.toFile().getName() + " " + new File("q/r").toPath().getNameCount());
+        System.out.println(a.compareTo(Path.of("c")) + " " + a.equals(Paths.get("a")) + " " + (a.hashCode() == Paths.get("a").hashCode()));
+        try {
+            Path.of("a\0b");
+        } catch (InvalidPathException e) {
+            System.out.println(e.getMessage().length());
+        }
+    }
+    static void files() throws IOException {
+        Path path = Path.of("f.txt");
+        byte[] bytes = {120, 10};
+        Files.write(path, bytes);
+        Files.write(path, List.of("one", "two"), StandardCharsets.UTF_8, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+        Files.writeString(path, "end", StandardCharsets.UTF_8, StandardOpenOption.APPEND);
+        System.out.println(Files.readString(path, StandardCharsets.UTF_8).replace("\n", "/") + Files.readAllLines(path, StandardCharsets.UTF_8) + Files.readAllBytes(path).length);
+        try (BufferedWriter out = Files.newBufferedWriter(path, StandardCharsets.UTF_8, StandardOpenOption.TRUNCATE_EXISTING)) {
+            out.write("again");
+        }
+        try (BufferedReader in = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+            System.out.println(in.readLine());
+        }
+        System.out.println(Files.exists(path) + " " + Files.notExists(path) + " " + Files.isDirectory(path) + " " + Files.isRegularFile(path) + " " + Files.size(path));
+        Files.createFile(Path.of("made.txt"));
+        try {
+            Files.writeString(path, "", StandardOpenOption.CREATE_NEW);
+        } catch (FileAlreadyExistsException e) {
+            System.out.println(e);
+        }
+        try {
+            Files.writeString(path, "", StandardOpenOption.READ);
+        } catch (IllegalArgumentException e) {
+            System.out.println(e);
+        }
+        try (Scanner in = new Scanner(new File("f.txt"))) {
+            System.out.println(in.next() + new Scanner("5 6").nextInt());
+        }
+    }
+    public static void main(String[] args) throws IOException {
+        streams(new File("s.bin"));
+        writers("w.txt");
+        buffers();
+        names();
+        files();
+    }
+}
+"#,
+    );
+    let built = made.built(&[
+        (
+            "Main::streams",
+            r#"use crate::jvm::{Array, FileInputStream, FileOutputStream, system};
+let bytes = Array::<i8>::of([65, 66, 67, 68]);
+let out = FileOutputStream::open(file)?;
+out.write(300)?;
+out.write_bytes(&bytes)?;
+out.write_part(&bytes, 1, 2)?;
+out.flush()?;
+out.close()?;
+let out = FileOutputStream::open_with(file.get_path(), true)?;
+out.write(10)?;
+out.close()?;
+let from = FileInputStream::open(file)?;
+let some = Array::<i8>::new(3)?;
+system::out_println(&jvm::concat!(from.read()?, " ", from.read_into(&some)?, jvm::arrays::to_string(&some), from.read_all_bytes()?.length(), from.read_into(&some)?));
+from.close()?;
+let from = FileInputStream::open(file.get_path())?;
+system::out_println(&from.read_all_bytes()?.length());
+from.close()?;
+system::out().write_bytes(&bytes)?;
+system::out().write_part(&bytes, 2, 1)?;
+system::out_println("");
+Ok(())"#,
+        ),
+        (
+            "Main::writers",
+            r#"use crate::jvm::{Array, BufferedReader, File, FileOutputStream, FileReader, FileWriter, JString, OutputStreamWriter, PrintWriter, system};
+let chars = Array::<u16>::of(['c' as u16, 'd' as u16, 'e' as u16]);
+let out = OutputStreamWriter::new(FileOutputStream::open(name)?);
+out.write(97)?;
+out.write_text("bc")?;
+out.write_part("abcde", 3, 2)?;
+out.write_chars(&chars)?;
+out.append(&('f' as u16))?.append("gh")?.append(&None::<JString>)?;
+out.close()?;
+let out = PrintWriter::with_flush(FileWriter::open_with(File::new(name), true)?, true);
+out.write(97);
+out.write_text("bc");
+out.write_part("abcde", 3, 2)?;
+out.write_chars(&chars);
+out.print_chars(&chars);
+out.println_chars(&chars);
+out.print(&97);
+out.print(&('a' as u16));
+out.print(&None::<jvm::V>);
+out.println("");
+out.printf("%d-%s ", &jvm::values!(1, "x"))?;
+out.printf("%d", &jvm::values!(2))?;
+out.printf("%,d ", &jvm::values!(1234567))?;
+out.append("end").append(&('.' as u16));
+system::out_println(&out.check_error());
+out.close();
+let from = FileReader::open(name)?;
+let four = Array::<u16>::new(4)?;
+system::out_println(&jvm::concat!(from.read()?, " ", from.read_into(&four)?, JString::from_char_array(&four), from.ready()?));
+from.close()?;
+let from = BufferedReader::with_size(FileReader::open(File::new(name))?, 16)?;
+while let Some(line) = from.read_line()? {
+    system::out_println(&line);
+}
+from.close()"#,
+        ),
+        (
+            "Main::buffers",
+            r#"use crate::jvm::{BufferedWriter, PrintWriter, StringWriter, system};
+let text = StringWriter::new();
+let out = BufferedWriter::with_size(text.clone(), 2)?;
+out.write_part("ab", 0, 2)?;
+out.write('c' as i32)?;
+out.new_line()?;
+system::out_print(&jvm::concat!("(", text, ")"));
+out.flush()?;
+text.write_text("d");
+let both = PrintWriter::new(text.clone());
+both.print(&1.5);
+both.flush();
+system::out_println(&jvm::concat!(text.to_jstring().length(), text.to_jstring()));
+let shown = PrintWriter::new(system::out());
+shown.print("late ");
+system::out_print("first ");
+shown.flush();
+let shown = PrintWriter::with_flush(system::out(), true);
+shown.println("now");
+Ok(())"#,
+        ),
+        (
+            "Main::names",
+            r#"use crate::jvm::{File, Path, system};
+let below = File::within("top", "low.txt");
+let same = File::within(File::new("top/"), "low.txt");
+system::out_println(&jvm::concat!(below, " ", below.equals(&same), " ", below.get_name(), " ", below.get_parent(), " ", same.get_path(), " ", File::new("x").get_parent(), File::SEPARATOR));
+let new = File::new("new.txt");
+system::out_println(&jvm::concat!(below.exists(), " ", below.is_file(), " ", below.is_directory(), " ", below.file_length(), " ", new.create_new_file()?, new.create_new_file()?));
+let path = Path::of("a", &["b".into(), "c.txt".into()])?;
+let a = Path::of("a", &[])?;
+system::out_println(&jvm::concat!(path, " ", path.get_file_name(), " ", path.get_parent(), " ", path.get_name_count(), " ", path.get_name(1)?, " ", path.is_absolute(), " ", a.get_parent()));
+system::out_println(&jvm::concat!(path.starts_with("a")?, " ", path.starts_with_path(&a), " ", path.starts_with("b")?, " ", path.ends_with("c.txt")?, " ", path.ends_with_path(&Path::of("txt", &[])?), " ", path.ends_with("b/c.txt")?));
+system::out_println(&jvm::concat!(a.resolve("../b")?, " ", a.resolve_path(&Path::of("/b", &[])?), " ", a.resolve("../b")?.normalize(), " ", a.relativize(&path)?, " ", a.to_file().get_name(), " ", File::new("q/r").to_path().get_name_count()));
+let other = Path::of("a", &[])?;
+system::out_println(&jvm::concat!(jvm::Object::compare_to(&a, &Path::of("c", &[])?), " ", a.equals(&other), " ", a.hash_code() == other.hash_code()));
+if let Err(e) = Path::of("a\0b", &[]) {
+    system::out_println(&e.get_message().unwrap().length());
+}
+Ok(())"#,
+        ),
+        (
+            "Main::files",
+            r#"use crate::jvm::StandardOpenOption::{Append, CreateNew, Read, TruncateExisting, Write};
+use crate::jvm::{Array, File, JString, List, Path, Scanner, files, system};
+let path = Path::of("f.txt", &[])?;
+files::write(&path, &Array::<i8>::of([120, 10]), &[])?;
+files::write_lines(&path, &List::<JString>::of(["one".into(), "two".into()]), &[Write, Append])?;
+files::write_string(&path, "end", &[Append])?;
+system::out_println(&jvm::concat!(files::read_string(&path)?.replace("\n", "/"), files::read_all_lines(&path)?, files::read_all_bytes(&path)?.length()));
+let out = files::new_buffered_writer(&path, &[TruncateExisting])?;
+out.write_text("again")?;
+out.close()?;
+let from = files::new_buffered_reader(&path)?;
+system::out_println(&from.read_line()?);
+from.close()?;
+system::out_println(&jvm::concat!(files::exists(&path), " ", files::not_exists(&path), " ", files::is_directory(&path), " ", files::is_regular_file(&path), " ", files::size(&path)?));
+files::create_file(&Path::of("made.txt", &[])?)?;
+for option in [CreateNew, Read] {
+    if let Err(e) = files::write_string(&path, "", &[option]) {
+        system::out_println(&e);
+    }
+}
+let words = Scanner::from_file(&File::new("f.txt"))?;
+system::out_println(&jvm::concat!(words.next()?, Scanner::from_text("5 6").next_int()?));
+words.close();
+Ok(())"#,
+        ),
+        (
+            "Main::main",
+            r#"Main::streams(&jvm::File::new("s.bin"))?;
+Main::writers(&"w.txt".into())?;
+Main::buffers()?;
+Main::names()?;
+Main::files()"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints(""),
+        "44 3[65, 66, 67]4-1\n8\nABCDC\nfalse\n97 4bcdetrue\nabcdecdefghnullabcdecdecdecde\n97anull\n1-x 21,234,567 end.\n(abc\n)8abc\nd1.5\nfirst late now\ntop/low.txt true low.txt top top/low.txt null/\nfalse false false 0 truefalse\na/b/c.txt c.txt a/b 3 b false null\ntrue true false true false true\na/../b /b b b/c.txt a 2\n-2 true true\n30\nx/one/two/end[x, one, two, end]13\nagain\ntrue false false true 5\njava.nio.file.FileAlreadyExistsException: f.txt\njava.lang.IllegalArgumentException: READ not allowed\nagain5\n"
+    );
+}
+
+/// `ROOT`, `US` and `ENGLISH` give the same text as no locale does.
+#[test]
+fn a_locale_that_changes_nothing_is_left_out() {
+    let made = Made::good(
+        r#"
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.util.Locale;
+public class Main {
+    static String all(double x) {
+        StringWriter text = new StringWriter();
+        PrintWriter out = new PrintWriter(text);
+        out.printf(Locale.US, "%,.2f|", x);
+        out.format(Locale.ENGLISH, "%,.1f|", x);
+        out.format("%e", x);
+        return String.format(Locale.ROOT, "%,.3f|", x) + text;
+    }
+    public static void main(String[] args) {
+        System.out.printf(Locale.ENGLISH, "%,d %s%n", 1234567, all(-9876.543));
+        System.out.format(Locale.ROOT, "%05.1f%%%n", 2.25);
+    }
+}
+"#,
+    );
+    // Told by the name of the method, with the type that it is of.
+    for id in ["Main::all", "Main::main"] {
+        assert_eq!(
+            made.told(id),
+            [
+                "`format(..)` of a `PrintWriter` is `printf(..)?`.",
+                "The `printf` of the runtime takes no `Locale`: `ROOT`, `US` and `ENGLISH` print the same.",
+            ]
+        );
+    }
+    let built = made.built(&[
+        (
+            "Main::all",
+            r#"let text = jvm::StringWriter::new();
+let out = jvm::PrintWriter::new(text.clone());
+out.printf("%,.2f|", &jvm::values!(x)).or_throw();
+out.printf("%,.1f|", &jvm::values!(x)).or_throw();
+out.printf("%e", &jvm::values!(x)).or_throw();
+jvm::concat!(jvm::format!("%,.3f|", x).or_throw(), text)"#,
+        ),
+        (
+            "Main::main",
+            r#"jvm::printf!("%,d %s%n", 1234567, Main::all(-9876.543)).or_throw();
+jvm::printf!("%05.1f%%%n", 2.25).or_throw();"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints(""),
+        "1,234,567 -9,876.543|-9,876.54|-9,876.5|-9.876543e+03\n002.3%\n"
+    );
+}
+
+/// `open` of the options is in the fields and the lists of a program.
+#[test]
+fn an_option_for_opening_is_a_constant_of_java() {
+    let made = Made::good(
+        r#"
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.OpenOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.List;
+public class Main {
+    record How(StandardOpenOption first, OpenOption[] more) { }
+    static final List<OpenOption> USUAL = List.of(StandardOpenOption.CREATE);
+    static void add(Path path, How how) throws IOException {
+        Files.writeString(path, "x", how.first(), how.more()[0]);
+        Files.writeString(path, "y", USUAL.get(0), how.first());
+    }
+    public static void main(String[] args) throws IOException {
+        How how = new How(StandardOpenOption.APPEND, new OpenOption[] {StandardOpenOption.CREATE});
+        Path path = Path.of("o.txt");
+        add(path, how);
+        System.out.println(Files.readString(path));
+        System.out.println(how.first().equals(StandardOpenOption.APPEND));
+        for (StandardOpenOption option : new StandardOpenOption[] {
+            StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.APPEND,
+            StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE, StandardOpenOption.CREATE_NEW,
+        }) System.out.print(option + " " + option.name() + " " + option.ordinal() + " " + option.compareTo(StandardOpenOption.APPEND) + " ");
+        System.out.println(USUAL);
+    }
+}
+"#,
+    );
+    let built = made.built(&[
+        (
+            "Main::add",
+            r#"let all = [how.first().clone(), how.more().at(0)];
+jvm::files::write_string(path, "x", &all)?;
+jvm::files::write_string(path, "y", &[Main::usual().get(0)?, how.first().clone()])?;
+Ok(())"#,
+        ),
+        (
+            "Main::main",
+            r#"use crate::jvm::StandardOpenOption::{Append, Create, CreateNew, Read, TruncateExisting, Write};
+let how = How::new(Append, jvm::Array::of([Create]));
+let path = jvm::Path::of("o.txt", &[])?;
+Main::add(&path, &how)?;
+jvm::system::out_println(&jvm::files::read_string(&path)?);
+jvm::system::out_println(&how.first().equals(&Append));
+for option in [Read, Write, Append, TruncateExisting, Create, CreateNew] {
+    jvm::system::out_print(&jvm::concat!(option, " ", option.name(), " ", option.ordinal(), " ", option.compare_to(&Append), " "));
+}
+jvm::system::out_println(&Main::usual());
+Ok(())"#,
+        ),
+        ("Main::init_usual", "jvm::List::of([jvm::StandardOpenOption::Create])"),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints(""),
+        "xy\ntrue\nREAD READ 0 -2 WRITE WRITE 1 -1 APPEND APPEND 2 0 TRUNCATE_EXISTING TRUNCATE_EXISTING 3 1 CREATE CREATE 4 2 CREATE_NEW CREATE_NEW 5 3 [CREATE]\n"
+    );
+}
+
+/// The first statement of `main` tells the runtime which permission bits the
+/// original gives. A program that makes no folder may make none, however the
+/// one that makes them is written.
+#[test]
+fn a_program_makes_files_and_folders_only_where_java_does() {
+    let mut wrong = Vec::new();
+    let mut sealed = |body: &str, file: &str, folder: &str| {
+        let made = Made::from(&format!(
+            "import java.io.*;\nimport java.nio.file.*;\nimport java.util.*;\nimport java.util.function.*;\npublic class Main {{\n    interface Make {{ Object of(Path p) throws IOException; }}\n    interface Open {{ Object of(String name) throws IOException; }}\n    {body}\n    public static void main(String[] args) {{}}\n}}\n"
+        ));
+        let main = &made.rendered.files["src/main.rs"];
+        let start =
+            format!("\nfn main() {{\n    jvm::seal_mode_caps(Some({file}), Some({folder}));\n");
+        if !main.contains(&start) {
+            wrong.push(format!("{body}\n  {start}in\n{main}"));
+        }
+        let own = skeleton::java_outside(&made.program);
+        let unnamed: Vec<_> = own
+            .iter()
+            .filter(|u| u.construct.contains("does not name"))
+            .collect();
+        if !unnamed.is_empty() {
+            wrong.push(format!("{body}\n  {unnamed:?}"));
+        }
+    };
+    let none = [
+        "",
+        "static boolean f(File f) { return f.exists() && f.isDirectory(); }",
+        "static String f(Path p) throws IOException { return Files.readString(p); }",
+        "static Object f(File f) throws IOException { return new Scanner(f).next() + new FileReader(f).read(); }",
+        "static Object f(Writer w) { return new PrintWriter(w); }",
+        "static Object f() { return new PrintWriter(System.out, true); }",
+        "static Function<Writer, PrintWriter> f() { return PrintWriter::new; }",
+        // A method of the program with the same name.
+        "static class Tree { boolean mkdirs() { return true; } }\n    static boolean f() { return new Tree().mkdirs(); }",
+    ];
+    for body in none {
+        sealed(body, "0o0", "0o0");
+    }
+    let files = [
+        "static Object f() throws IOException { return new FileWriter(\"x\"); }",
+        "static Object f() throws IOException { return new FileOutputStream(new File(\"x\"), true); }",
+        "static Object f() throws IOException { return new PrintWriter(\"x\"); }",
+        "static Object f(File f) throws IOException { return new PrintWriter(f); }",
+        "static Object f(File f) throws IOException { return f.createNewFile(); }",
+        "static Object f(Path p) throws IOException { return Files.createFile(p); }",
+        "static Object f(Path p) throws IOException { return Files.write(p, new byte[0]); }",
+        "static Object f(Path p) throws IOException { return Files.write(p, List.of(\"a\")); }",
+        "static Object f(Path p) throws IOException { return Files.writeString(p, \"\"); }",
+        "static Object f(Path p) throws IOException { return Files.newBufferedWriter(p); }",
+        "static Open f() { return PrintWriter::new; }",
+        "static Open f() { return FileWriter::new; }",
+        "static Make f() { return p -> Files.writeString(p, \"\"); }",
+    ];
+    for body in files {
+        sealed(body, "0o666", "0o0");
+    }
+    let folders = [
+        "static boolean f() { return new File(\"x\").mkdir(); }",
+        "static Predicate<File> f() { return File::mkdirs; }",
+        "static Predicate<File> f() { return File::mkdir; }",
+        "static Make f() { return Files::createDirectories; }",
+        "static Make f() { return Files::createDirectory; }",
+        "static void f(List<File> all) { all.forEach(f -> f.mkdir()); }",
+        "static Object f(Path p) throws IOException { return Files.createDirectory(p); }",
+        "static Object f(Path p) throws IOException { return Files.createDirectories(p); }",
+        "static final boolean MADE = new File(\"x\").mkdirs();",
+        "static boolean made;\n    static { made = new File(\"x\").mkdir(); }",
+        "static class Log { final boolean made = new File(\"x\").mkdir(); }",
+        "static class Log { Log() { new File(\"x\").mkdir(); } }",
+        "record Log(File f) { Log { f.mkdir(); } }",
+        "interface Log { default void make(File f) { f.mkdir(); } }",
+        "enum Log { A { void make(File f) { f.mkdir(); } }; void make(File f) { } }",
+        "enum Log { A(new File(\"x\").mkdir()); Log(boolean made) { } }",
+        "static Runnable f(File f) { return new Runnable() { public void run() { f.mkdirs(); } }; }",
+        "static int f(File f, int n) { return switch (n) { case 1 -> { f.mkdirs(); yield 2; } default -> 3; }; }",
+    ];
+    for body in folders {
+        sealed(body, "0o0", "0o777");
+    }
+    sealed(
+        "static void f(File f) throws IOException { f.mkdir(); new FileWriter(\"x\").close(); }",
+        "0o666",
+        "0o777",
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The caps are there before a body runs: one that makes a folder makes it only
+/// if the original does.
+#[test]
+fn a_folder_is_made_only_if_the_original_makes_one() {
+    let java = |make: &str| {
+        format!(
+            r#"
+import java.io.File;
+import java.io.FileWriter;
+import java.io.IOException;
+public class Main {{
+    static boolean folder(String name) {{
+        return new File(name){make};
+    }}
+    public static void main(String[] args) throws IOException {{
+        new FileWriter("f.txt").close();
+        System.out.println(folder("a/b") + " " + new File("f.txt").exists());
+    }}
+}}
+"#
+        )
+    };
+    let bodies = [
+        (
+            "Main::folder",
+            r#"match jvm::attempt(|| Ok(jvm::File::new(name).mkdirs())) {
+    Ok(made) => made,
+    Err(e) => {
+        jvm::system::out_println(&e);
+        false
+    }
+}"#,
+        ),
+        (
+            "Main::main",
+            r#"jvm::FileWriter::open("f.txt")?.close()?;
+jvm::system::out_println(&jvm::concat!(Main::folder(&"a/b".into()), " ", jvm::File::new("f.txt").exists()));
+Ok(())"#,
+        ),
+    ];
+    let folder = tempfile::tempdir().unwrap();
+    let there = || {
+        (
+            folder.path().join("a").exists(),
+            folder.path().join("f.txt").is_file(),
+        )
+    };
+    let only_files = Made::good(&java(".isDirectory()")).built(&bodies);
+    assert_eq!(
+        only_files.prints_in(folder.path(), ""),
+        "java.lang.SecurityException: a/b: permission bits 0777 are more than the original program gives (0000)\nfalse true\n"
+    );
+    assert_eq!(there(), (false, true));
+    let both = Made::good(&java(".mkdirs()")).built(&bodies);
+    assert_eq!(both.prints_in(folder.path(), ""), "true true\n");
+    assert_eq!(there(), (true, true));
+}
+
+/// What makes a file or a folder in code that the front end does not name
+/// would be refused by the runtime: it stops the conversion instead.
+#[test]
+fn a_file_made_in_unnamed_code_stops() {
+    let mut made = Made::good(
+        "import java.io.*;\npublic class Main {\n    static File last = new File(\"x\");\n    public static void main(String[] args) throws IOException {\n        last.mkdir();\n        new FileWriter(last).close();\n    }\n}\n",
+    );
+    let mut program = serde_json::to_value(&made.program).unwrap();
+    fn forget(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(all) => {
+                all.remove("file_modes");
+                all.values_mut().for_each(forget);
+            }
+            serde_json::Value::Array(all) => all.iter_mut().for_each(forget),
+            _ => {}
+        }
+    }
+    forget(&mut program);
+    made.program = serde_json::from_value(program).unwrap();
+    let reasons = [
+        "a folder that java.io.File.mkdir() makes in code the front end does not name",
+        "a file that java.io.FileWriter.new(File) makes in code the front end does not name",
+    ];
+    assert_eq!(
+        made.stops(),
+        [
+            format!("Main.java:5: {}", reasons[0]),
+            format!("Main.java:6: {}", reasons[1])
+        ]
+    );
+    // Without a place too.
+    made.program.library_uses.clear();
+    let [folder, file] = reasons;
+    assert_eq!(
+        made.stops(),
+        [file, folder].map(|reason| format!("Main.java:2: {reason}"))
+    );
+}
+
+/// What the runtime does not have, and the locales, character sets and types
+/// that it would take for others.
+#[test]
+fn what_the_runtime_has_not_for_files_stops() {
+    let made = Made::from(
+        r#"
+import java.io.*;
+import java.nio.charset.*;
+import java.nio.file.*;
+import java.util.*;
+public class Main {
+    static void locales(PrintWriter out, Locale given) {
+        System.out.printf(Locale.GERMANY, "%.1f", 1.5);
+        out.format(Locale.getDefault(), "%.1f", 1.5);
+        out.printf(given, "%.1f", 1.5);
+        String.format(new Locale("de"), "%.1f", 1.5);
+    }
+    static void lines(BufferedReader in, Path path) throws IOException {
+        in.lines().forEach(x -> {});
+        Files.lines(path).close();
+        new InputStreamReader(System.in, Charset.defaultCharset());
+        new FileReader("x", Charset.forName("UTF-8"));
+        new OutputStreamWriter(System.out, StandardCharsets.ISO_8859_1);
+    }
+    static String kinds(Object o, Reader r, Writer w, OutputStream out) {
+        if (o instanceof File f) return "f" + f;
+        if (o instanceof Path p) return "p" + p;
+        if (o instanceof Scanner) return "s";
+        if (o instanceof FileReader) return "r";
+        if (r instanceof BufferedReader b) return "b" + b;
+        if (w instanceof PrintWriter) return "w";
+        if (out instanceof PrintStream) return "o";
+        if (o instanceof FileInputStream) return "i";
+        return "" + (BufferedWriter) w + ((File) o).getName();
+    }
+    static boolean options(OpenOption o, StandardOpenOption s, LinkOption l) {
+        return o == s;
+    }
+    public static void main(String[] args) {}
+}
+"#,
+    );
+    assert_eq!(
+        made.stops(),
+        [
+            "Main.java:8: standard library function outside the v1 runtime (java.util.Locale.GERMANY)",
+            "Main.java:9: standard library function outside the v1 runtime (java.util.Locale.getDefault())",
+            "Main.java:11: standard library function outside the v1 runtime (java.util.Locale.new(String))",
+            "Main.java:16: standard library function outside the v1 runtime (java.nio.charset.Charset.defaultCharset())",
+            "Main.java:17: standard library function outside the v1 runtime (java.io.FileReader.new(String,Charset))",
+            "Main.java:17: standard library function outside the v1 runtime (java.nio.charset.Charset.forName(String))",
+            "Main.java:18: standard library function outside the v1 runtime (java.nio.charset.StandardCharsets.ISO_8859_1)",
+            // A `Locale` that comes from elsewhere may be any.
+            "Main.java:7: the JVM runtime has no java.util.Locale",
+            "Main.java:14: the JVM runtime has no java.io.BufferedReader.lines()",
+            "Main.java:14: the JVM runtime has no java.util.stream.Stream.forEach(Consumer)",
+            "Main.java:15: the JVM runtime has no java.nio.file.Files.lines(Path)",
+            "Main.java:15: the JVM runtime has no java.util.stream.Stream.close()",
+            // The runtime has one type for what reads and one for what writes.
+            "Main.java:24: instanceof java.io.FileReader: the JVM runtime cannot tell whether an object is one",
+            "Main.java:25: instanceof java.io.BufferedReader: the JVM runtime cannot tell whether an object is one",
+            "Main.java:26: instanceof java.io.PrintWriter: the JVM runtime cannot tell whether an object is one",
+            "Main.java:27: instanceof java.io.PrintStream: the JVM runtime cannot tell whether an object is one",
+            "Main.java:28: instanceof java.io.FileInputStream: the JVM runtime cannot tell whether an object is one",
+            "Main.java:29: a cast to java.io.BufferedWriter: the JVM runtime cannot tell whether an object is one",
+            "Main.java:31: the JVM runtime has no java.nio.file.LinkOption",
+        ]
+    );
+}
+
 /// The sample goes through the rules as a whole, and compiles. The runtime
 /// does not have all it needs yet: this list gets shorter as it grows.
 #[test]
@@ -5668,10 +6797,7 @@ fn the_sample_compiles_and_tells_what_the_runtime_lacks() {
     assert_eq!(
         made.stops(),
         [
-            "tabbook/BookReader.java:29: the JVM runtime has no java.nio.file.Files.newBufferedReader(Path)",
-            "tabbook/BookReader.java:29: the JVM runtime has no java.nio.file.Path.of(String,String[])",
             "tabbook/BookReader.java:52: the JVM runtime has no String.split with the pattern \"\\\\s+\"",
-            "tabbook/Main.java:45: the JVM runtime has no java.nio.file.Files.writeString(Path,CharSequence,OpenOption[])",
             "tabbook/Main.java:49: the JVM runtime has no java.util.stream.Stream.filter(Predicate)",
             "tabbook/Main.java:50: the JVM runtime has no java.util.stream.Stream.map(Function)",
             "tabbook/Main.java:51: the JVM runtime has no java.util.stream.Collectors.joining(CharSequence)",
@@ -5683,13 +6809,14 @@ fn the_sample_compiles_and_tells_what_the_runtime_lacks() {
 }
 
 /// The frontend's fixtures have the shapes it was made for. The rules can write
-/// all of them: what is left is for the runtime to have. `outside` and
-/// `writes` are not here, for types that no runtime file has are in their
-/// fields and parameters.
+/// all of them: what is left is for the runtime to have. `outside` is not
+/// here, for types that no runtime file has are in its fields and parameters.
 #[test]
 fn the_skeletons_of_the_fixtures_compile() {
     let fixtures = repo().join("tests/fixtures/java");
-    for name in ["changes", "modern", "nulls", "order", "raises", "shapes"] {
+    for name in [
+        "changes", "modern", "nulls", "order", "raises", "shapes", "writes",
+    ] {
         let made = Made::of(&fixtures.join(name));
         let mut own = skeleton::java_outside(&made.program);
         own.retain(|u| !u.construct.starts_with("the JVM runtime has no "));

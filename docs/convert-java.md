@@ -91,7 +91,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 ### 모델이 채울 자리
 
-본문은 `todo!()`이고, 자리마다 원문과 시그니처가 있습니다. 원문에 보이지 않는 사실만 문장으로 붙입니다: 어떤 예외가 `Err`로 나가는지와 그 까닭, 어떤 예외가 그 자리에서 프로그램을 끝내는지, 제네릭 코드에서 null을 어떻게 묻는지(`jvm::Object::is_null(&x)`), 만들고 있는 객체의 생성자를 어느 이름으로 부르는지, Java에서는 이름이 하나인데 런타임에서는 둘인 것(`list.remove(i)`는 `remove_at(i)`, `list.remove(x)`는 `remove(&x)`, `orElse(null)`은 `into_option()`).
+본문은 `todo!()`이고, 자리마다 원문과 시그니처가 있습니다. 원문에 보이지 않는 사실만 문장으로 붙입니다: 어떤 예외가 `Err`로 나가는지와 그 까닭, 어떤 예외가 그 자리에서 프로그램을 끝내는지, 제네릭 코드에서 null을 어떻게 묻는지(`jvm::Object::is_null(&x)`), 만들고 있는 객체의 생성자를 어느 이름으로 부르는지, Java에서는 이름이 하나인데 런타임에서는 둘인 것(`list.remove(i)`는 `remove_at(i)`, `list.remove(x)`는 `remove(&x)`, `orElse(null)`은 `into_option()`, `writer.write(text)`는 `write_text(text)`), 이름이 다른 것(`new FileReader(name)`은 `jvm::FileReader::open(name)?`, `file.length()`는 `file_length()`).
 
 ## 범위 밖
 
@@ -102,16 +102,18 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 멈추는 것: 리터럴과 주석 밖의 이스케이프(`spl\u0069t`), 따옴표·역슬래시·줄바꿈이 되는 이스케이프(주석 안도), 주석을 끝내는 이스케이프(`\u002a/`), 8진 이스케이프를 잇는 이스케이프(`"\1\u0032"`), 이름 속의 보이지 않는 글자(U+200D 등)
   - 글자 하나를 나타낼 뿐인 것(`"\uAC00"`, `"\u001b[0m"`)과 이스케이프가 아닌 것(`"\\u0022"`)은 그대로 받습니다.
 - 위에 프로그램의 타입이 한 줄로 25개를 넘는 타입. 타입마다 아래의 모든 타입을 담는 enum과 위의 모든 타입으로 가는 변환을 쓰므로 뼈대가 깊이의 세제곱으로 커집니다(200단이면 139 MB).
-- 런타임에 아직 없는 JDK 멤버와 타입(지금은 스트림과 파일): `the JVM runtime has no java.lang.Math.sin(double)`.
+- 런타임에 없거나 규칙의 이름표에 아직 넣지 않은 JDK 멤버와 타입(지금은 스트림과 수집기, 줄을 스트림으로 주는 `Files.lines`와 `BufferedReader.lines()`): `the JVM runtime has no java.lang.Math.sin(double)`.
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
+  - 이름이 같고 인자의 타입만 다른 것은 표에 하나씩 적습니다(`write(int)`는 `write`, `write(String)`은 `write_text`, `write(byte[])`는 `write_bytes`). 적지 않은 것은 이름만으로 찾습니다.
   - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
+- `Locale.ROOT`, `US`, `ENGLISH`가 아닌 로캘. 이 셋은 `printf`와 `format`의 결과가 로캘이 없을 때와 같아서 규칙이 빼고, 다른 로캘(`Locale.GERMANY`, `Locale.getDefault()`, 매개변수로 받은 `Locale`)은 소수점과 자릿점이 달라질 수 있어 멈춥니다. 문자 집합도 `StandardCharsets.UTF_8`만 받습니다.
 - 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴의 값을 모르면 프런트엔드가 `regular expression outside the v1 range`로 멈춥니다.
 - 실행마다 달라지는 값: 씨앗 없는 `new Random()`, `Math.random()`, 지금 시각. 출력이 실행마다 달라 똑같이 실행되는지 확인할 수 없습니다. 씨앗을 주거나(`new Random(42L)`) 인자로 받게 고치면 됩니다.
 - `StackOverflowError`, `OutOfMemoryError`, `VirtualMachineError`를 잡는 `catch`. Rust에서는 스택이 넘치거나 메모리가 모자라면 잡을 수 없이 끝납니다.
 - 규칙이 쓰지 못하는 것
   - JDK의 클래스를 잇는 클래스(예외와 `Object` 제외), 표에 없는 JDK 인터페이스의 구현, JDK 인터페이스를 넓히는 인터페이스
   - 다른 타입과 비교하는 `Comparable`
-  - `Object`에 담긴 값이 무엇인지 런타임이 답할 수 없는 `instanceof`와 `case`: `List`, `Set`, `Map`이 아닌 컬렉션(`o instanceof ArrayList`), JDK의 인터페이스와 추상 클래스(`Runnable`, `Comparable`, `CharSequence`, `Number`, `Record`), 객체의 배열(`Object[]`, `String[]`). `int[]`는 물을 수 있지만, 프로그램에 `Integer[]`(또는 `T[]`)도 있으면 둘 다 `jvm::Array<i32>`여서 멈춥니다. 레코드 패턴 안의 타입도 같고(`case Box(ArrayList<?> a)`), 레코드에 적힌 타입 그대로면 묻는 것이 아니어서 괜찮습니다. 런타임은 객체의 Rust 타입 하나만 알고, `ArrayList`와 `LinkedList`는 둘 다 `jvm::List`입니다. 상자 타입, `String`, `StringBuilder`, 예외, `int[]` 같은 기본형 배열, 프로그램의 타입은 그대로 물을 수 있습니다.
+  - `Object`에 담긴 값이 무엇인지 런타임이 답할 수 없는 `instanceof`와 `case`: `List`, `Set`, `Map`이 아닌 컬렉션(`o instanceof ArrayList`), JDK의 인터페이스와 추상 클래스(`Runnable`, `Comparable`, `CharSequence`, `Number`, `Record`), 객체의 배열(`Object[]`, `String[]`), 바이트와 글자의 스트림(`o instanceof BufferedReader`. 런타임은 `FileReader`와 `InputStreamReader`를 모두 `jvm::Reader`로 봅니다). `int[]`는 물을 수 있지만, 프로그램에 `Integer[]`(또는 `T[]`)도 있으면 둘 다 `jvm::Array<i32>`여서 멈춥니다. 레코드 패턴 안의 타입도 같고(`case Box(ArrayList<?> a)`), 레코드에 적힌 타입 그대로면 묻는 것이 아니어서 괜찮습니다. 런타임은 객체의 Rust 타입 하나만 알고, `ArrayList`와 `LinkedList`는 둘 다 `jvm::List`입니다. 상자 타입, `String`, `StringBuilder`, 예외, `File`, `Path`, `Scanner`, `int[]` 같은 기본형 배열, 프로그램의 타입은 그대로 물을 수 있습니다.
   - 그런 컬렉션, 인터페이스와 추상 클래스, 객체의 배열로 바꾸는 형 변환(`(LinkedList<String>) o`, `(Runnable) o`, `(CharSequence) o`, `(String[]) o`). 객체를 보지 않아도 되는 것은 괜찮습니다: 람다에 타입을 적는 `(Comparator<String>) (a, b) -> 0`, 이미 배열인 값을 바꾸는 `(T[]) new Object[n]`과 `(String[]) list.toArray(..)`. `(Object[]) o`는 받습니다. 원소가 같은 Rust 타입이면 그 배열이고, 배열이 아니면 `ClassCastException`이고, 원소의 타입이 다르면(`String[]`) 실행 중에 이유를 말하며 멈춥니다.
   - 컬렉션보다 길 수 있는 배열을 넘기는 `toArray(there)`. Java는 그 배열을 채워서 돌려주고 런타임은 새로 만듭니다. `new T[0]`, `new T[] {}`, `list.toArray(new T[list.size()])`, `T[]::new`는 괜찮습니다.
   - JDK의 인터페이스를 구현하는 클래스인데, 그 인터페이스의 디폴트 메서드를 하위 클래스만 재정의한 것(`Iterator`의 `remove`)
@@ -133,11 +135,13 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 ## 파일 권한
 
-다른 언어와 같은 원칙입니다([convert.md](convert.md)의 파일 권한). Java가 파일을 만드는 호출은 권한 인자가 없어 언제나 0666, 폴더는 0777이고 프로그램의 상한도 그것입니다. 생성자와 초기값 안의 호출도 셉니다. 런타임에 파일 입출력이 아직 없어서 이런 프로그램은 지금은 멈춥니다.
+다른 언어와 같은 원칙입니다([convert.md](convert.md)의 파일 권한). Java가 파일을 만드는 호출은 권한 인자가 없어 언제나 0666, 폴더는 0777이고 프로그램의 상한도 그것입니다. 생성자와 초기값 안의 호출, 메서드 참조(`File::mkdirs`)도 셉니다.
+
+`fn main()`의 첫 문장이 상한을 런타임에 알립니다(`jvm::seal_mode_caps(Some(0o666), Some(0o0))`). 원본에 폴더를 만드는 호출(`File.mkdir`, `mkdirs`, `Files.createDirectory`, `createDirectories`)이 없으면 폴더의 상한은 0이고, 파일을 만드는 호출이 없으면 파일의 상한이 0입니다. 상한을 넘는 것은 만들기 바로 앞에서 `SecurityException`으로 멈추고, 상한을 알리기 전에는 아무것도 만들지 못합니다. 그런 호출이 있는데 어느 코드에 있는지 프런트엔드가 적지 않았으면 변환을 멈춥니다(`a folder that java.io.File.mkdir() makes in code the front end does not name`).
 
 ## 시험
 
-- `tests/skeleton_java.rs`: 규칙마다 작은 Java와 기대하는 Rust, 멈추는 이유, 샘플 `tabbook`과 픽스처의 뼈대가 컴파일되는 것. 몇 개는 본문을 손으로 채워 실행하고 JDK 25의 출력과 비교합니다. JDK가 필요합니다.
-- `src/skeleton/jvm_rules/`의 단위 시험: 이름 규칙, 리터럴, 원문 읽기, 런타임에 있는지의 판단
+- `tests/skeleton_java.rs`: 규칙마다 작은 Java와 기대하는 Rust, 멈추는 이유, 샘플 `tabbook`과 픽스처의 뼈대가 컴파일되는 것. 몇 개는 본문을 손으로 채워 실행하고 같은 입력을 준 JDK 25의 출력과 비교합니다. JDK가 필요합니다.
+- `src/skeleton/jvm_rules/`의 단위 시험: 이름 규칙, 리터럴, 원문 읽기, 런타임에 있는지의 판단, 파일과 입력의 JDK 멤버가 어느 런타임 함수로 가는지의 표
 - `src/skeleton/runtime_jvm/`의 단위 시험: JDK 25 출력 대조 표
 - `tests/convert.rs`: 범위 밖이 뼈대 앞에서 멈추는 것과 보고서
