@@ -26,6 +26,7 @@ pub(super) struct Tree<K: Object, V: Object> {
     size: Cell<usize>,
     /// Counts the entries added and removed, for the iterators.
     changes: Cell<u32>,
+    times_cleared: Cell<u32>,
     /// `None` for the natural order.
     by: Option<Comparator<K>>,
 }
@@ -54,6 +55,7 @@ impl<K: Object, V: Object> Tree<K, V> {
             root: Cell::default(),
             size: Cell::default(),
             changes: Cell::default(),
+            times_cleared: Cell::default(),
             by,
         }
     }
@@ -410,6 +412,28 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
         Some(value)
     }
 
+    /// It never looks for changes: the JDK goes on from an entry, wherever it
+    /// is now.
+    fn contains_value(self: Rc<Self>, value: &V) -> bool {
+        let mut at = self.end(LEFT);
+        while at != NONE {
+            let (pair, cleared) = (self.entry(at), self.times_cleared.get());
+            if value.equals(&pair.value()) {
+                return true;
+            }
+            if self.times_cleared.get() != cleared {
+                unsupported("an equals that clears the TreeMap which asks it");
+            }
+            // From one that was taken out there is no way on.
+            let is_there = self.pair(at).is_some_and(|now| Rc::ptr_eq(&now, &pair));
+            at = match is_there {
+                true => self.shape.beside(at, RIGHT),
+                false => NONE,
+            };
+        }
+        false
+    }
+
     /// The value in the map is asked, as for an entry.
     fn remove_value(self: Rc<Self>, value: &V) -> bool {
         self.remove_first(&|there| there.equals(value))
@@ -465,6 +489,8 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
 
     fn clear(self: Rc<Self>) {
         self.changed();
+        self.times_cleared
+            .set(self.times_cleared.get().wrapping_add(1));
         self.size.set(0);
         self.root.set(NONE);
         self.free.take();

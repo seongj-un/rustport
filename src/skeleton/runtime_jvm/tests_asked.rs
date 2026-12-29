@@ -8,7 +8,10 @@ use std::rc::Rc;
 use super::super::{Show, jvm};
 use super::call;
 use super::held::stopped;
-use jvm::{ArrayList, HashMap, HashSet, JString, LinkedHashSet, List, Map, Object, Set, hash};
+use jvm::{
+    ArrayList, HashMap, HashSet, JString, LinkedHashMap, LinkedHashSet, List, Map, Object, OrThrow,
+    Set, TreeMap, hash,
+};
 
 thread_local! {
     static LOG: RefCell<String> = const { RefCell::new(String::new()) };
@@ -194,6 +197,91 @@ fn a_set_of_stops_where_the_answer_changes_from_run_to_run() {
     assert!(sure.contains(&key("I", 0)));
 }
 
+fn put(map: &Map<i32, Key>, from: i32, to: i32) {
+    const NAMES: [&str; 11] = [
+        "n20", "n21", "n22", "n23", "n24", "n25", "n26", "n27", "n28", "n29", "?",
+    ];
+    for n in from..to {
+        let name = match n {
+            0 => "n0",
+            9 => "n9",
+            n => NAMES[(n - 20) as usize],
+        };
+        map.put(n, key(name, n));
+    }
+}
+
+fn fill(map: &Map<i32, Key>) {
+    for (n, name) in (1..).zip(["a", "b", "c", "d", "e"]) {
+        map.put(n, key(name, n));
+    }
+}
+
+#[test]
+fn contains_value_goes_on_when_an_equals_changes_the_map() {
+    let told = Told::default();
+    let used = || LinkedHashMap::with_access_order(16, 0.75, true).or_throw();
+    let kinds: [(&str, &dyn Fn() -> Map<i32, Key>); 4] = [
+        ("hash", &|| HashMap::new()),
+        ("linked", &|| LinkedHashMap::new()),
+        ("used", &used),
+        ("tree", &|| TreeMap::new().into()),
+    ];
+    type Change = fn(&Map<i32, Key>);
+    let changes: [(&str, &'static str, Change); 10] = [
+        ("remove 1", "q", |map| _ = map.remove(&1)),
+        ("remove 2", "q", |map| _ = map.remove(&2)),
+        ("remove 4", "q", |map| _ = map.remove(&4)),
+        ("clear", "q", |map| map.clear()),
+        ("put", "q", |map| put(map, 9, 10)),
+        ("grow", "q", |map| put(map, 20, 30)),
+        ("get", "q", |map| _ = map.get(&1)),
+        ("again", "q", |map| {
+            map.remove(&1);
+            put(map, 0, 1);
+        }),
+        ("found", "B", |map| _ = map.remove(&3)),
+        ("remove both", "q", |map| {
+            map.remove(&2);
+            map.remove(&1);
+        }),
+    ];
+    for (kind, new) in kinds {
+        for (what, name, change) in changes {
+            let (map, asked) = (new(), key(name, 0));
+            let first = || {
+                let map = map.clone();
+                CHANGE.set(Some(Rc::new(move || change(&map))));
+            };
+            fill(&map);
+            if (kind, what) == ("tree", "clear") {
+                first();
+                let what = "an equals that clears the TreeMap which asks it";
+                let stop = stopped(|| map.contains_value(&asked));
+                assert_eq!(stop.as_deref(), Some(what));
+                continue;
+            }
+            told.tell(&format!("{kind} {what}"), || {
+                first();
+                map.contains_value(&asked)
+            });
+            fill(&map);
+            told.tell(&format!("{kind} {what} view"), || {
+                first();
+                map.values().contains(&asked)
+            });
+        }
+    }
+    let map = TreeMap::new();
+    fill(&map);
+    told.tell("part", || {
+        let same = map.clone();
+        CHANGE.set(Some(Rc::new(move || _ = same.remove(&4))));
+        map.head_map(&4).contains_value(&key("q", 0))
+    });
+    told.is(VALUES);
+}
+
 const OF: &str = "\
 never:false #a #b b=a #c c=a c=b #a a=a a=b a=c\n\
 never get:null #a #b b=a #a a=a a=b\n\
@@ -224,4 +312,86 @@ map again:java.lang.IllegalArgumentException: duplicate key: D #d #e e=d #D D=d\
 map equals:true\n\
 copy map:3\n\
 entries:2 #d #e #e e=e\n\
+";
+
+const VALUES: &str = "\
+hash remove 1:false q=a q=b q=c q=d q=e\n\
+hash remove 1 view:false q=a q=b q=c q=d q=e\n\
+hash remove 2:false q=a q=c q=d q=e\n\
+hash remove 2 view:false q=a q=c q=d q=e\n\
+hash remove 4:false q=a q=b q=c q=e\n\
+hash remove 4 view:false q=a q=b q=c q=e\n\
+hash clear:false q=a\n\
+hash clear view:false q=a\n\
+hash put:false q=a q=b q=c q=d q=e q=n9\n\
+hash put view:false q=a q=b q=c q=d q=e q=n9\n\
+hash grow:false q=a\n\
+hash grow view:false q=a q=b q=c q=d q=e q=n20 q=n21 q=n22 q=n23 q=n24 q=n25 q=n26 q=n27 q=n28 q=n29\n\
+hash get:false q=a q=b q=c q=d q=e\n\
+hash get view:false q=a q=b q=c q=d q=e\n\
+hash again:false q=a q=b q=c q=d q=e\n\
+hash again view:false q=n0 q=b q=c q=d q=e\n\
+hash found:true B=a B=b\n\
+hash found view:true B=a B=b\n\
+hash remove both:false q=a q=c q=d q=e\n\
+hash remove both view:false q=a q=c q=d q=e\n\
+linked remove 1:false q=a\n\
+linked remove 1 view:false q=b q=c q=d q=e\n\
+linked remove 2:false q=a q=c q=d q=e\n\
+linked remove 2 view:false q=a q=c q=d q=e\n\
+linked remove 4:false q=a q=b q=c q=e\n\
+linked remove 4 view:false q=a q=b q=c q=e\n\
+linked clear:false q=a q=b q=c q=d q=e\n\
+linked clear view:false q=a q=b q=c q=d q=e\n\
+linked put:false q=a q=b q=c q=d q=e q=n9\n\
+linked put view:false q=a q=b q=c q=d q=e q=n9\n\
+linked grow:false q=a q=b q=c q=d q=e q=n20 q=n21 q=n22 q=n23 q=n24 q=n25 q=n26 q=n27 q=n28 q=n29\n\
+linked grow view:false q=a q=b q=c q=d q=e q=n20 q=n21 q=n22 q=n23 q=n24 q=n25 q=n26 q=n27 q=n28 q=n29\n\
+linked get:false q=a q=b q=c q=d q=e\n\
+linked get view:false q=a q=b q=c q=d q=e\n\
+linked again:false q=a\n\
+linked again view:false q=b q=c q=d q=e q=n0\n\
+linked found:true B=a B=b\n\
+linked found view:true B=a B=b\n\
+linked remove both:false q=a\n\
+linked remove both view:false q=c q=d q=e\n\
+used remove 1:false q=a\n\
+used remove 1 view:false q=a\n\
+used remove 2:false q=a q=c q=d q=e\n\
+used remove 2 view:false q=a q=c q=d q=e\n\
+used remove 4:false q=a q=b q=c q=e\n\
+used remove 4 view:false q=a q=b q=c q=e\n\
+used clear:false q=a q=b q=c q=d q=e\n\
+used clear view:false q=a q=b q=c q=d q=e\n\
+used put:false q=a q=b q=c q=d q=e q=n9\n\
+used put view:false q=n9\n\
+used grow:false q=a q=b q=c q=d q=e q=n20 q=n21 q=n22 q=n23 q=n24 q=n25 q=n26 q=n27 q=n28 q=n29\n\
+used grow view:false q=n20 q=n21 q=n22 q=n23 q=n24 q=n25 q=n26 q=n27 q=n28 q=n29\n\
+used get:false q=a\n\
+used get view:false q=a\n\
+used again:false q=a\n\
+used again view:false q=n0\n\
+used found:true B=a B=b\n\
+used found view:true B=a B=b\n\
+used remove both:false q=a\n\
+used remove both view:false q=a\n\
+tree remove 1:false q=a\n\
+tree remove 1 view:false q=a\n\
+tree remove 2:false q=a q=c q=d q=e\n\
+tree remove 2 view:false q=a q=c q=d q=e\n\
+tree remove 4:false q=a q=b q=c q=e\n\
+tree remove 4 view:false q=a q=b q=c q=e\n\
+tree put:false q=a q=b q=c q=d q=e q=n9\n\
+tree put view:false q=a q=b q=c q=d q=e q=n9\n\
+tree grow:false q=a q=b q=c q=d q=e q=n20 q=n21 q=n22 q=n23 q=n24 q=n25 q=n26 q=n27 q=n28 q=n29\n\
+tree grow view:false q=a q=b q=c q=d q=e q=n20 q=n21 q=n22 q=n23 q=n24 q=n25 q=n26 q=n27 q=n28 q=n29\n\
+tree get:false q=a q=b q=c q=d q=e\n\
+tree get view:false q=a q=b q=c q=d q=e\n\
+tree again:false q=a\n\
+tree again view:false q=n0 q=b q=c q=d q=e\n\
+tree found:true B=a B=b\n\
+tree found view:true B=a B=b\n\
+tree remove both:false q=a\n\
+tree remove both view:false q=a\n\
+part:java.util.ConcurrentModificationException q=a\n\
 ";

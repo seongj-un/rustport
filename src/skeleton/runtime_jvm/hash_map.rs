@@ -207,7 +207,12 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
 
     /// A value that is in the map itself is not asked, here and below.
     fn contains_value(self: Rc<Self>, value: &V) -> bool {
-        self.has_value(&|there| objects::equals(value, there))
+        let is_it = |pair: Rc<Pair<K, V>>| objects::equals(value, &pair.value());
+        if self.varies() {
+            return self.pairs().into_iter().any(is_it);
+        }
+        let found = self.follow(&mut |pair| if is_it(pair) { Err(()) } else { Ok(()) });
+        found.is_err()
     }
 
     fn contains_entry(&self, entry: &Entry<K, V>) -> bool {
