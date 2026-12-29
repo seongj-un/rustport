@@ -158,6 +158,64 @@ impl<K: Object, V: Object> HashTable<K, V> {
         }
     }
 
+    /// An empty table that puts its entries where this one would.
+    pub(super) fn like<W: Object>(&self) -> HashTable<K, W> {
+        HashTable {
+            bins: RefCell::new(vec![NONE; self.bins()]),
+            limit: self.limit.clone(),
+            load_factor: self.load_factor,
+            ..HashTable::new(self.order)
+        }
+    }
+
+    /// Takes the entries of `other`, which is [`HashTable::like`] this one,
+    /// each in its place. `value` gives the new values in the order of a
+    /// walk. This one had `changes` when `other` was made.
+    pub(super) fn take_all_of<W: Object>(
+        &self,
+        other: &HashTable<K, W>,
+        changes: u32,
+        value: &mut dyn FnMut(W) -> Result<V, Throwable>,
+    ) -> Result<(), Throwable> {
+        let all = match self.order {
+            Order::Bins => {
+                let bins = other.bins.borrow().clone().into_iter();
+                bins.flat_map(|first| other.list(first)).collect()
+            }
+            _ => other.in_order(),
+        };
+        let mut nodes = Vec::new();
+        nodes.resize_with(other.nodes.borrow().len(), || None);
+        for at in all {
+            nodes[at as usize] = Some(Node {
+                hash: other.hash_at(at),
+                next: other.next(at),
+                pair: Pair::new(other.key(at), value(other.value(at))?),
+            });
+        }
+        if self.changes() != changes {
+            unsupported("a map that is changed while a groupingBy fills it");
+        }
+        self.changed();
+        self.nodes.replace(nodes);
+        self.bins.replace(other.bins.take());
+        self.trees.become_those_of(&other.trees);
+        self.links.replace(other.links.take());
+        self.ends.set(other.ends.get());
+        self.size.set(other.len());
+        self.limit.set(other.limit.get());
+        self.order_varies.set(other.order_varies.get());
+        Ok(())
+    }
+
+    /// The entries in the order in which they came or were used.
+    fn in_order(&self) -> Vec<u32> {
+        let links = self.links.borrow();
+        let next = |at: &u32| Some(links[*at as usize][1]).filter(|at| *at != NONE);
+        let first = Some(self.ends.get()[0]).filter(|at| *at != NONE);
+        std::iter::successors(first, next).collect()
+    }
+
     pub(super) fn len(&self) -> usize {
         self.size.get()
     }

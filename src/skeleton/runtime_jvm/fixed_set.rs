@@ -153,7 +153,7 @@ pub(super) fn set_of<T: Object>(elements: Vec<T>) -> Set<T> {
 }
 
 /// The same for elements whose order may change from run to run.
-fn set_of_all<T: Object>(elements: Vec<T>, varies: bool) -> Set<T> {
+pub(super) fn set_of_all<T: Object>(elements: Vec<T>, varies: bool) -> Set<T> {
     if elements.len() > 2 {
         let mut table = Probed::for_entries(elements.len(), varies);
         for x in elements {

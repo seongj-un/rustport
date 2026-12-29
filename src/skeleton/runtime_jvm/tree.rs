@@ -11,7 +11,7 @@ use super::collection::Action;
 use super::comparator::natural;
 use super::entry::{Pair, Slot};
 use super::exceptions::{concurrent_modification, illegal_state, no_such_element, null_pointer};
-use super::map::{Change, Each, MapOps, View, When, not_null};
+use super::map::{Change, Each, Groups, MapOps, View, When, not_null};
 use super::pipeline::{Source, Step};
 use super::red_black::{LEFT, NONE, RIGHT, RedBlack};
 use super::stream_sources::{Start, key_facts};
@@ -236,6 +236,33 @@ impl<K: Object, V: Object> Tree<K, V> {
         if !entries.is_empty() {
             self.fill(entries);
         }
+    }
+
+    /// Takes the entries of `other`, which has the same comparator, each in
+    /// its place. `value` gives the new values in the order of the keys.
+    /// This one had `changes` when `other` was made.
+    fn take_all_of<W: Object>(
+        &self,
+        other: &Tree<K, W>,
+        changes: u32,
+        value: &mut dyn FnMut(W) -> Result<V, Throwable>,
+    ) -> Step {
+        let mut pairs = vec![None; other.pairs.borrow().len()];
+        let mut at = other.end(LEFT);
+        while at != NONE {
+            let pair = other.entry(at);
+            pairs[at as usize] = Some(Pair::new(pair.key(), value(pair.value())?));
+            at = other.shape.beside(at, RIGHT);
+        }
+        if self.changes.get() != changes {
+            unsupported("a map that is changed while a groupingBy fills it");
+        }
+        self.changed();
+        self.pairs.replace(pairs);
+        self.shape.become_that_of(&other.shape);
+        self.root.set(other.root.get());
+        self.size.set(other.size.get());
+        Ok(())
     }
 
     fn build(&self, nodes: &[u32], full_levels: u32) -> u32 {
@@ -520,6 +547,15 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
 
     fn order(&self) -> Option<Option<Comparator<K>>> {
         Some(self.by.clone())
+    }
+
+    fn groups(self: Rc<Self>) -> Option<Groups<K, V>> {
+        let tree = Rc::new(Tree::new(self.comparator()));
+        let changes = self.changes();
+        Some(Groups {
+            numbers: Map(tree.clone()),
+            fill: Box::new(move |value| self.take_all_of(&tree, changes, value)),
+        })
     }
 
     fn put_in_any_order(&self, entries: Vec<(K, V)>) -> bool {

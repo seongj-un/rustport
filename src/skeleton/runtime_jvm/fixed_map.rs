@@ -24,7 +24,7 @@ pub(super) fn map_of<K: Object, V: Object>(entries: Vec<(K, V)>) -> Map<K, V> {
 }
 
 /// The same for entries whose order may change from run to run.
-fn map_of_all<K: Object, V: Object>(entries: Vec<(K, V)>, varies: bool) -> Map<K, V> {
+pub(super) fn map_of_all<K: Object, V: Object>(entries: Vec<(K, V)>, varies: bool) -> Map<K, V> {
     let check = |(key, value): &(K, V)| {
         if key.is_null() || value.is_null() {
             null_pointer();

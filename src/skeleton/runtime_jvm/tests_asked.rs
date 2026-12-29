@@ -10,7 +10,7 @@ use super::held::stopped;
 use super::{call, illegal_state};
 use jvm::{
     ArrayList, Comparator, HashMap, HashSet, JString, LinkedHashMap, LinkedHashSet, LinkedList,
-    List, Map, Object, OrThrow, PriorityQueue, Set, TreeMap, TreeSet, hash,
+    List, Map, Object, OrThrow, PriorityQueue, Set, TreeMap, TreeSet, collectors, hash,
 };
 
 thread_local! {
@@ -190,10 +190,17 @@ fn a_set_of_stops_where_the_answer_changes_from_run_to_run() {
     let list = ArrayList::from(&List::of([&d, &e, &i].map(Key::clone)));
     let keys = Map::of([(d, 1), (e, 2), (i, 3)]).key_set();
     let (copy, sure) = (Set::copy_of(&keys), Set::copy_of(&list));
-    for set in [&copy, &sure] {
+    let made = keys.stream().collect(&collectors::to_unmodifiable_set());
+    let made = made.or_throw();
+    for set in [&copy, &sure, &made] {
         assert!(set.contains(&key("I", 53)) && !set.contains(&key("g", 0)));
     }
+    let map = collectors::to_unmodifiable_map(Ok, |_: Key| Ok(1));
+    let map = keys.stream().collect(&map).or_throw();
+    assert_eq!(map.get(&key("I", 53)), Some(1));
     assert_eq!(stopped(|| copy.contains(&key("I", 0))), what);
+    assert_eq!(stopped(|| made.contains(&key("I", 0))), what);
+    assert_eq!(stopped(|| map.get(&key("I", 0))), what);
     assert!(sure.contains(&key("I", 0)));
 }
 

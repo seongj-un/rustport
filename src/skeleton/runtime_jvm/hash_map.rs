@@ -5,7 +5,7 @@ use std::rc::Rc;
 use super::entry::{Pair, SetValue};
 use super::exceptions::concurrent_modification;
 use super::hash_table::{Cursor, HashTable, Order, Streamed, spread};
-use super::map::{Change, Each, MapOps, View, When, not_null};
+use super::map::{Change, Each, Groups, MapOps, View, When, not_null};
 use super::pipeline::Facts;
 use super::red_black::NONE;
 use super::stream_sources::{self, Start};
@@ -302,6 +302,14 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
 
     fn in_any_order(self: Rc<Self>) -> Vec<Rc<Pair<K, V>>> {
         self.pairs()
+    }
+
+    fn groups(self: Rc<Self>) -> Option<Groups<K, V>> {
+        let (table, changes) = (Rc::new(self.like()), self.changes());
+        Some(Groups {
+            numbers: Map(table.clone()),
+            fill: Box::new(move |value| self.take_all_of(&table, changes, value)),
+        })
     }
 
     fn put_in_any_order(&self, pairs: Vec<(K, V)>) -> bool {
