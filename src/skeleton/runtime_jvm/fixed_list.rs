@@ -11,6 +11,8 @@ use super::iterator::Iterate;
 use super::list::{Change, ListOps, check_range, no_element, outside};
 use super::list_iterator::{Manner, Walk};
 use super::object::same_or_equal;
+use super::pipeline::Facts;
+use super::stream_sources::{ByIterator, OfCollection, Start};
 use super::{
     Array, Collection, Comparator, Iterator, List, Object, Throwable, ToCollection, sorting,
 };
@@ -22,6 +24,10 @@ pub(super) enum Fixed {
     Of,
     /// A sublist of one.
     PartOf,
+    /// `Stream.toList`, which may hold `null`.
+    Streamed,
+    /// A sublist of one.
+    PartOfStreamed,
     /// `Collections.emptyList`.
     Empty,
     /// `Collections.singletonList`.
@@ -55,10 +61,10 @@ pub(super) fn copy_of<T: Object>(c: &Collection<T>) -> List<T> {
 }
 
 impl<T: Object> FixedList<T> {
-    /// Whether it was made by `List.of`, which knows no `null` and throws
+    /// Whether it was made by `List.of` or a stream, whose lists throw
     /// `UnsupportedOperationException` also where there is nothing to do.
     fn strict(&self) -> bool {
-        matches!(self.made_by, Fixed::Of | Fixed::PartOf)
+        !matches!(self.made_by, Fixed::Empty | Fixed::Single | Fixed::Copies)
     }
 
     /// The first or the last element that `x` equals. Copies of one object
@@ -86,7 +92,7 @@ impl<T: Object> FixedList<T> {
     fn is_it(&self, x: &T, y: &T) -> bool {
         let asks = match self.made_by {
             Fixed::Of => self.elements.len() < 3,
-            made_by => made_by != Fixed::PartOf,
+            _ => !self.strict(),
         };
         match asks {
             true => x.equals(y),
@@ -95,7 +101,7 @@ impl<T: Object> FixedList<T> {
     }
 
     fn null_free(&self, x: &T) {
-        if self.strict() && x.is_null() {
+        if matches!(self.made_by, Fixed::Of | Fixed::PartOf) && x.is_null() {
             null_pointer();
         }
     }
@@ -107,8 +113,8 @@ impl<T: Object> CollectionOps<T> for FixedList<T> {
             Fixed::Of if (1..=2).contains(&self.elements.len()) => {
                 "java.util.ImmutableCollections$List12"
             }
-            Fixed::Of => "java.util.ImmutableCollections$ListN",
-            Fixed::PartOf => "java.util.ImmutableCollections$SubList",
+            Fixed::Of | Fixed::Streamed => "java.util.ImmutableCollections$ListN",
+            Fixed::PartOf | Fixed::PartOfStreamed => "java.util.ImmutableCollections$SubList",
             Fixed::Empty => "java.util.Collections$EmptyList",
             Fixed::Single => "java.util.Collections$SingletonList",
             Fixed::Copies => "java.util.Collections$CopiesList",
@@ -143,6 +149,16 @@ impl<T: Object> CollectionOps<T> for FixedList<T> {
             true => Iterator::new(Places { walk, fixed }),
             false => Iterator::new(walk),
         }
+    }
+
+    fn source(self: Rc<Self>) -> Start<T> {
+        // The JDK knows that of the lists with one element.
+        let is_one = self.made_by == Fixed::Of && self.elements.len() == 1;
+        let facts = Facts {
+            distinct: is_one || self.made_by == Fixed::Single,
+            ..Facts::default()
+        };
+        (Box::new(ByIterator::new(OfCollection(self))), facts)
     }
 
     fn to_vec(self: Rc<Self>) -> Vec<T> {
@@ -216,8 +232,8 @@ impl<T: Object> ListOps<T> for FixedList<T> {
             Fixed::Of if (1..=2).contains(&size) => {
                 index_out_of_bounds(&format!("Index: {index} Size: {size}"))
             }
-            Fixed::Of => bad_index(index, self.elements.len()),
-            Fixed::PartOf | Fixed::Copies => no_element(index, size),
+            Fixed::Of | Fixed::Streamed => bad_index(index, self.elements.len()),
+            Fixed::PartOf | Fixed::PartOfStreamed | Fixed::Copies => no_element(index, size),
             Fixed::Empty => index_out_of_bounds(&format!("Index: {index}")),
             Fixed::Single => outside(index, size),
         })
@@ -245,23 +261,24 @@ impl<T: Object> ListOps<T> for FixedList<T> {
 
     fn sort(self: Rc<Self>, by: Option<&Comparator<T>>) {
         match self.made_by {
-            Fixed::Of | Fixed::PartOf => unsupported_operation(),
             Fixed::Empty | Fixed::Single => {}
             Fixed::Copies => super::list::sort_copy(&self.list(), by),
+            _ => unsupported_operation(),
         }
     }
 
     fn replace_all(self: Rc<Self>, change: &mut Change<'_, T>) -> Result<(), Throwable> {
         match self.made_by {
-            Fixed::Of | Fixed::PartOf | Fixed::Single => unsupported_operation(),
             Fixed::Empty => Ok(()),
             Fixed::Copies => self.walk(false).replace_all(change),
+            _ => unsupported_operation(),
         }
     }
 
     fn sub_list(self: Rc<Self>, from: i32, to: i32) -> Result<List<T>, Throwable> {
         let made_by = match self.made_by {
             Fixed::Of | Fixed::PartOf => Fixed::PartOf,
+            Fixed::Streamed | Fixed::PartOfStreamed => Fixed::PartOfStreamed,
             Fixed::Copies => Fixed::Copies,
             Fixed::Empty | Fixed::Single => {
                 return super::sub_list::Sub::of(self.list(), from, to);
@@ -477,6 +494,10 @@ impl<T: Object> CollectionOps<T> for ReadOnly<T> {
 
     fn clear(self: Rc<Self>) {
         unsupported_operation()
+    }
+
+    fn source(self: Rc<Self>) -> Start<T> {
+        self.0.0.clone().source()
     }
 
     fn for_each(self: Rc<Self>, action: &mut Action<'_, T>) -> Result<(), Throwable> {
