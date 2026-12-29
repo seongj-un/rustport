@@ -190,6 +190,7 @@ final class Project {
     /** The methods of the JDK that code of the program stands for. */
     private final Set<ExecutableElement> replaced = new HashSet<>();
     private final Map<TypeElement, Map<String, List<ExecutableElement>>> membersByName = new HashMap<>();
+    private final Map<ExecutableElement, List<Object>> paramsOf = new HashMap<>();
     private final Map<TypeElement, Optional<ExecutableElement>> functional = new HashMap<>();
     private final Map<String, TypeElement> named = new HashMap<>();
     private final TypeElement object;
@@ -415,7 +416,8 @@ final class Project {
         String name = method.element.getSimpleName().toString();
         for (TypeElement type : above) {
             for (ExecutableElement other : members(type).getOrDefault(name, List.of())) {
-                if (other != method.element && elements.overrides(method.element, other, in) && method.overrides.add(other)) {
+                if (other != method.element && mayOverride(method.element, other) && elements.overrides(method.element, other, in)
+                        && method.overrides.add(other)) {
                     MethodInfo overridden = methods.get(other);
                     if (overridden != null) {
                         overridden.overriddenBy.add(method);
@@ -428,6 +430,34 @@ final class Project {
                 }
             }
         }
+    }
+
+    /** Asks before the compiler, which goes through every overload of the class for each two of them. */
+    private boolean mayOverride(ExecutableElement method, ExecutableElement other) {
+        List<Object> own = params(method);
+        List<Object> asked = params(other);
+        if (own.size() != asked.size()) {
+            return false;
+        }
+        for (int i = 0; i < own.size(); i++) {
+            if (own.get(i) != TypeKind.TYPEVAR && asked.get(i) != TypeKind.TYPEVAR && !own.get(i).equals(asked.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private List<Object> params(ExecutableElement method) {
+        return paramsOf.computeIfAbsent(method, m -> m.getParameters().stream().map(p -> outermost(p.asType())).toList());
+    }
+
+    /** What is left of a type without its arguments; {@code TYPEVAR} for a type parameter, which can be any. */
+    private static Object outermost(TypeMirror type) {
+        if (type.getKind() == TypeKind.ARRAY) {
+            Object element = outermost(((ArrayType) type).getComponentType());
+            return element == TypeKind.TYPEVAR ? element : List.of(element);
+        }
+        return type.getKind() == TypeKind.DECLARED ? element(type) : type.getKind();
     }
 
     /** Whether code of the program stands for a method of the JDK. */
@@ -484,10 +514,13 @@ final class Project {
                     if (method.getModifiers().contains(Modifier.ABSTRACT) && !isOfObject(method)
                             && asked.stream().noneMatch(m -> m == method || elements.overrides(m, method, t))) {
                         asked.add(method);
+                        if (asked.size() > 1) {
+                            return Optional.empty();
+                        }
                     }
                 }
             }
-            return asked.size() == 1 ? Optional.of(asked.get(0)) : Optional.empty();
+            return asked.stream().findFirst();
         }).orElse(null);
     }
 

@@ -1284,6 +1284,12 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         if (on != null && !isStatic) {
             needs(tree, on, receiver);
         }
+        if (on != null && Construction.constructor(tree) != null) {
+            // outer.super(..) runs on this object, and outer is the one around it.
+            TypeElement above = (TypeElement) called.getEnclosingElement();
+            isInside(shapes.asSuper(self(open.peek().element), above), above, receiver);
+            receiver = null;
+        }
         Shapes.Env env = methodEnv(called, type(select), args, isStatic ? null
                 : receiver != null ? envOf(receiver, (TypeElement) called.getEnclosingElement())
                 : inherited((TypeElement) called.getEnclosingElement()));
