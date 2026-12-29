@@ -6673,6 +6673,54 @@ Ok(())"#,
     assert_eq!(there(), (true, true));
 }
 
+/// The runtime's functions that change files start with `rt_`, and a function
+/// that changes none may not have such a name: no name of the program does.
+#[test]
+fn no_name_of_a_program_starts_as_what_changes_files_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = r#"
+public class Main {
+    static int rtLevel = 1;
+    static String rtWrite(String text) { return "text " + text; }
+    static String rtWrite(int n) { return "int " + n; }
+    static int rtMkdir(int rtMode) { return rtMode + rtLevel; }
+    public static void main(String[] args) {
+        rtLevel = 2;
+        System.out.println(rtWrite("a") + rtWrite(1) + rtMkdir(3) + new RtOpen(4).rtOpen());
+    }
+}
+"#;
+    let other = r#"
+public class RtOpen {
+    final int rtMode;
+    RtOpen(int rtMode) { this.rtMode = rtMode; }
+    int rtOpen() { return rtMode; }
+}
+"#;
+    fs::write(dir.path().join("Main.java"), main).unwrap();
+    fs::write(dir.path().join("RtOpen.java"), other).unwrap();
+    let made = Made::of(dir.path());
+    assert_eq!(made.stops(), [] as [&str; 0]);
+    made.compiles();
+    let ids: Vec<&str> = made.skeleton.slots.iter().map(|s| s.id.as_str()).collect();
+    for id in [
+        "main_java::Main::n_rt_write_string",
+        "main_java::Main::n_rt_write_int",
+        "main_java::Main::n_rt_mkdir",
+        "rt_open_java::RtOpen::n_rt_open",
+    ] {
+        assert!(ids.contains(&id), "{id}: {ids:?}");
+    }
+    let ours = |path: &str| !path.starts_with("src/jvm");
+    for (path, text) in made.rendered.files.iter().filter(|(path, _)| ours(path)) {
+        let words = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+        let same: Vec<&str> = words
+            .filter(|word| skeleton::RUNTIME_JVM_WRITES.contains(word))
+            .collect();
+        assert_eq!(same, [] as [&str; 0], "{path}");
+    }
+}
+
 /// What makes a file or a folder in code that the front end does not name
 /// would be refused by the runtime: it stops the conversion instead.
 #[test]
