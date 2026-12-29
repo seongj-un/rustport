@@ -194,6 +194,7 @@ final class Project {
     private final Set<ExecutableElement> replaced = new HashSet<>();
     private final Map<TypeElement, Map<String, List<ExecutableElement>>> membersByName = new HashMap<>();
     private final Map<TypeElement, Map<String, ExecutableElement>> byErased = new HashMap<>();
+    private final Map<TypeElement, Map<String, ExecutableElement>> bridges = new HashMap<>();
     private final Map<ExecutableElement, List<Object>> paramsOf = new HashMap<>();
     private final Map<TypeElement, Optional<ExecutableElement>> functional = new HashMap<>();
     private final Map<String, TypeElement> named = new HashMap<>();
@@ -413,7 +414,8 @@ final class Project {
             for (ExecutableElement asked : asking.getKind().isInterface() ? erasedMembers(asking).values() : List.<ExecutableElement>of()) {
                 String erased = erased(asked);
                 // Its own method is the nearest, then that of the class next above it.
-                ExecutableElement taken = Stream.concat(Stream.of(info.element), classes.stream()).map(t -> erasedMembers(t).get(erased))
+                ExecutableElement taken = Stream.concat(Stream.of(info.element), classes.stream())
+                        .map(t -> erasedMembers(t).getOrDefault(erased, bridges(t).get(erased)))
                         .filter(Objects::nonNull).findFirst().orElse(null);
                 // An abstract one never runs: the classes below have the method that does.
                 if (taken != null && !taken.getModifiers().contains(Modifier.ABSTRACT) && !elements.overrides(taken, asked, info.element)) {
@@ -435,6 +437,33 @@ final class Project {
             }
             return all;
         });
+    }
+
+    /**
+     * The methods the compiler adds to a class: {@code greet(CharSequence)}
+     * is also there as {@code greet(Object)} where it overrides that of an
+     * {@code Fn<CharSequence>}.
+     */
+    private Map<String, ExecutableElement> bridges(TypeElement type) {
+        Map<String, ExecutableElement> known = bridges.get(type);
+        if (known == null) {
+            known = new HashMap<>();
+            bridges.put(type, known);
+            Set<TypeElement> above = supertypes(type);
+            List<TypeElement> classes = Stream.concat(Stream.of(type), above.stream().filter(t -> t.getKind().isClass() && t != object)).toList();
+            for (TypeElement asking : above) {
+                for (Map.Entry<String, ExecutableElement> asked : erasedMembers(asking).entrySet()) {
+                    String name = asked.getValue().getSimpleName().toString();
+                    ExecutableElement own = classes.stream().flatMap(t -> members(t).getOrDefault(name, List.of()).stream())
+                            .filter(m -> m != asked.getValue() && mayOverride(m, asked.getValue()) && elements.overrides(m, asked.getValue(), type))
+                            .findFirst().orElse(null);
+                    if (own != null && !erased(own).equals(asked.getKey())) {
+                        known.putIfAbsent(asked.getKey(), own);
+                    }
+                }
+            }
+        }
+        return known;
     }
 
     private String erased(ExecutableElement method) {

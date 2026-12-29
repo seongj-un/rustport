@@ -152,13 +152,12 @@ final class Shapes {
         TypeMirror core = core(type);
         int node = graph.node();
         if (depth > MAX_DEPTH && core.getKind() != TypeKind.ARRAY) {
-            graph.mark(node, Graph.NULL);
+            graph.mayBeNull(node);
             return new Shape(type, node, NO_ARGS, false);
         }
         switch (core.getKind()) {
             case ARRAY -> {
                 Shape element = fresh(((ArrayType) core).getComponentType(), depth + 1);
-                places.isPlace(element);
                 return new Shape(type, node, new Shape[] {element}, element.generic());
             }
             case TYPEVAR -> {
@@ -173,7 +172,6 @@ final class Shapes {
                 boolean generic = false;
                 for (int i = 0; i < args.length; i++) {
                     args[i] = fresh(written.get(i), depth + 1);
-                    places.isPlace(args[i]);
                     generic |= args[i].generic();
                 }
                 Shape made = new Shape(type, node, args, generic);
@@ -184,6 +182,13 @@ final class Shapes {
                 return new Shape(type, node, NO_ARGS, false);
             }
         }
+    }
+
+    /** A null. */
+    Shape none(TypeMirror type) {
+        Shape none = new Shape(type, graph.node(), NO_ARGS, false);
+        graph.mark(none.node(), Graph.NULL);
+        return none;
     }
 
     /** The node of every value a type parameter stands for. */
@@ -293,7 +298,7 @@ final class Shapes {
             return shape.as(type);
         }
         Shape other = fresh(type);
-        graph.mark(other.node(), Graph.NULL);
+        graph.mayBeNull(other.node());
         graph.edge(shape.node(), other.node());
         show(shape, other.node());
         recover(other.args(), null, other.node());
@@ -302,7 +307,7 @@ final class Shapes {
 
     /** A value that may be anything as far as the frontend can tell. */
     Shape unsure(Shape shape) {
-        graph.mark(shape.node(), Graph.NULL);
+        graph.mayBeNull(shape.node());
         for (Shape arg : shape.args()) {
             unsure(arg);
         }
@@ -328,11 +333,12 @@ final class Shapes {
     }
 
     /** All but the type parameters, which the value has arguments for. */
-    private void gather(Shape[] args, List<Integer> all) {
+    private void gather(Shape[] args, int held, List<Integer> all) {
         for (Shape arg : args) {
             if (core(arg.type()).getKind() != TypeKind.TYPEVAR) {
                 all.add(arg.node());
-                gather(arg.args(), all);
+                places.isHiddenIn(arg, held);
+                gather(arg.args(), held, all);
                 if (project.type(element(arg)) != null) {
                     all.add(written(element(arg)));
                 }
@@ -356,7 +362,7 @@ final class Shapes {
     private void recover(Shape[] args, Shape named, int value) {
         for (Shape arg : args) {
             if (named == null || !names(named, arg)) {
-                graph.mark(arg.node(), Graph.NULL);
+                graph.mayBeNull(arg.node());
                 graph.held(value, arg.node());
                 places.isFoundIn(arg, value);
                 recover(arg.args(), null, value);
@@ -567,21 +573,21 @@ final class Shapes {
             // Reading Comparable<Row> above Row already asks for it: the edges come when all are read.
             int held = graph.node();
             written.put(type, held);
+            places.isOfClass(held);
             for (TypeMirror above : project.types.directSupertypes(type.asType())) {
                 known.add(fresh(above));
             }
             List<Integer> all = new ArrayList<>();
             for (Shape above : known) {
-                if (!TAKES_ONLY.contains(element(above).getQualifiedName().toString())) {
-                    gather(above.args(), all);
-                }
+                boolean takesOnly = TAKES_ONLY.contains(element(above).getQualifiedName().toString());
+                gather(above.args(), held, takesOnly ? new ArrayList<>() : all);
                 if (project.type(element(above)) != null) {
                     all.add(written(element(above)));
                 }
             }
             all.removeIf(node -> node == Graph.NONE);
             all.forEach(node -> graph.edge(node, held, Graph.SHOWN));
-            if (all.isEmpty()) {
+            if (all.isEmpty() && known.stream().allMatch(above -> above.args().length == 0)) {
                 written.put(type, Graph.NONE);
             }
             reading--;
@@ -678,7 +684,7 @@ final class Shapes {
         // Where no argument in the IR can say that there is a null, the declaration does. The text and the order are of this use.
         int node = graph.node();
         graph.edge(node, declared.node());
-        graph.edge(node, stood.node(), Graph.SHOWN);
+        graph.alsoNamed(node, stood.node());
         return stood.at(node);
     }
 

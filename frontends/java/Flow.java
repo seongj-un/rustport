@@ -154,7 +154,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
             unit = each;
             scan(each.tree(), null);
         }
-        if (!shapes.places.close()) {
+        if (!shapes.places.close(project.types.getNullType())) {
             project.source.report.unsupported(project.source.units.get(0).file(), "too many values in containers that have several types");
         }
         uses.finish();
@@ -1022,13 +1022,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
 
     @Override
     public Shapes.Shape visitLiteral(LiteralTree tree, Void unused) {
-        Shapes.Shape shape = shapes.fresh(type(tree));
-        if (tree.getKind() == Tree.Kind.NULL_LITERAL) {
-            Shapes.Shape none = new Shapes.Shape(type(tree), graph.node(), new Shapes.Shape[0], false);
-            graph.mark(none.node(), Graph.NULL);
-            return none;
-        }
-        return shape.at(Graph.NONE);
+        return tree.getKind() == Tree.Kind.NULL_LITERAL ? shapes.none(type(tree)) : shapes.fresh(type(tree)).at(Graph.NONE);
     }
 
     @Override
@@ -1333,11 +1327,25 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         for (int i = 0; i < args.length; i++) {
             TypeMirror type = bound.get(params.get(i));
             boolean known = type != null && (own || !(type instanceof TypeVariable left && params.contains(left.asElement())));
-            args[i] = shapes.fresh(known ? type : project.named("java.lang.Object").asType());
+            args[i] = known ? shapes.fresh(type) : own ? null : shapes.fresh(project.named("java.lang.Object").asType());
         }
         Shapes.Env env = new Shapes.Env(params, args, args.length, ofClass);
+        for (int i = 0; i < args.length; i++) {
+            bounded(i, env);
+        }
         shapes.stands(env);
         return env;
+    }
+
+    /** {@code <A extends List<String>, B extends A> void add(B all)}: no argument says what A is, but its bound does. */
+    private void bounded(int i, Shapes.Env env) {
+        if (env.args()[i] == null) {
+            TypeMirror bound = env.params().get(i).getBounds().get(0);
+            if (bound instanceof TypeVariable other && env.params().contains(other.asElement())) {
+                bounded(env.params().indexOf(other.asElement()), env);
+            }
+            env.args()[i] = shapes.substitute(bound, env);
+        }
     }
 
     private void bind(TypeMirror formal, TypeMirror actual, Map<Element, TypeMirror> bound) {

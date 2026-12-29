@@ -6,6 +6,8 @@
 //! later on `PATH`; what a JDK writes does not depend on its version, but
 //! for the syntax of `modern`, which needs 21.
 
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -2333,6 +2335,267 @@ public class Main {
     assert_eq!(ending_in(&program, "NullPointerException"), all);
 }
 
+/// Ways to put `$N` in an array that is a `Box<..>[] a` by another of its
+/// names. On each line the class, what else it has, and the way.
+const BY_ANOTHER_NAME: &str = r#"ByDirect |  | Object[] o = a; o[0] = $N;
+ByWider |  | Box<?>[] o = a; o[0] = $N;
+ByObjectParam | static void put(Object[] b, Object t) { b[0] = t; } | put(a, $N);
+ByGeneric | static <T> void put(T[] b, T t) { b[0] = t; } | Object[] o = a; put(o, $N);
+ByExplicit | static <T> void put(T[] b, T t) { b[0] = t; } | ByExplicit.<Object>put(a, $N);
+ByTwice | static <T> void put(T[] b, T t) { b[0] = t; } static <T> void on(T[] b, T t) { put(b, t); } | Object[] o = a; on(o, $N);
+ByVarargs | @SafeVarargs static <T> void put(T[] b, T... s) { b[0] = s[0]; } | Object[] o = a; put(o, $N, "y");
+ByAsList |  | Object[] o = a; Arrays.asList(o).set(0, $N);
+ByInner | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } class Slot { void set(T t) { all[0] = t; } } } | new Pool<Object>(a).new Slot().set($N);
+ByPool | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } void set(T t) { all[0] = t; } } | new Pool<Object>(a).set($N);
+ByFill |  | Object[] o = a; Arrays.fill(o, $N);
+ByCopied |  | Object[] o = a; Object[] c = {$N}; System.arraycopy(c, 0, o, 0, 1);
+ByCopiedAny | static void copy(Object from, Object to) { System.arraycopy(from, 0, to, 0, 1); } | copy(new Object[] {$N}, a);
+ByToArray |  | List<Object> l = new ArrayList<>(); l.add($N); l.toArray(a);
+BySetAll |  | Object[] o = a; Arrays.setAll(o, i -> $N);
+ByLambda |  | Consumer<Object[]> c = x -> x[0] = $N; c.accept(a);
+ByLambdaTwo |  | BiConsumer<Object[], Object> c = (x, y) -> x[0] = y; c.accept(a, $N);
+ByReference | static void put(Object[] b, Object t) { b[0] = t; } | BiConsumer<Object[], Object> c = ByReference::put; c.accept(a, $N);
+ByGenericReference | static <T> void put(T[] b, T t) { b[0] = t; } | BiConsumer<Object[], Object> c = ByGenericReference::put; c.accept(a, $N);
+ByField | static Object[] kept; | kept = a; kept[0] = $N;
+ByRecord | record Held(Object[] all) { } | new Held(a).all()[0] = $N;
+ByGenericRecord | record Held<T>(T[] all) { } | new Held<Object>(a).all()[0] = $N;
+ByList |  | List<Object[]> l = new ArrayList<>(); l.add(a); l.get(0)[0] = $N;
+ByMap |  | Map<String, Object[]> m = new HashMap<>(); m.put("k", a); m.get("k")[0] = $N;
+ByAsObject |  | Object o = a; ((Object[]) o)[0] = $N;
+ByPattern |  | Object o = a; if (o instanceof Object[] b) { b[0] = $N; }
+ByReturned | static Object[] wide(Object[] b) { return b; } | wide(a)[0] = $N;
+BySame | static <T> T same(T t) { return t; } | Object[] o = same(a); o[0] = $N;
+ByTernary |  | Object[] o = a.length > 0 ? a : new Object[1]; o[0] = $N;
+ByEach |  | for (Object[] o : List.<Object[]>of(a)) { o[0] = $N; }
+ByOptional |  | Optional.<Object[]>of(a).get()[0] = $N;
+ByReplaceAll |  | Object[] o = a; Arrays.asList(o).replaceAll(x -> $N);
+ByListFill |  | Object[] o = a; Collections.fill(Arrays.asList(o), $N);
+ByAnonymous |  | new Object() { void go(Object[] b) { b[0] = $N; } }.go(a);
+ByNested |  | Object[] all = {a}; ((Object[]) all[0])[0] = $N;
+ByOwnFunction | interface Put<T> { void put(T[] b, T t); } | Put<Object> p = (b, t) -> b[0] = t; p.put(a, $N);
+BySubclass | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } void set(T t) { all[0] = t; } } static class Low extends Pool<Object> { Low(Object[] a) { super(a); } } | new Low(a).set($N);
+BySubclassWithin | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } } static class Low extends Pool<Object> { Low(Object[] a) { super(a); } void set(Object t) { all[0] = t; } } | new Low(a).set($N);
+BySwapped | static <T> void swap(T[] b, T[] c) { T t = b[0]; b[0] = c[0]; c[0] = t; } | Object[] o = a; swap(o, new Object[] {$N});
+BySupplied | static <T> void put(T[] b, Supplier<T> s) { b[0] = s.get(); } | Object[] o = a; put(o, () -> $N);
+ByFromList | static <T> void put(T[] b, List<T> s) { b[0] = s.get(0); } | Object[] o = a; List<Object> l = new ArrayList<>(); l.add($N); put(o, l);
+ByFromAny | static <T> void put(T[] b, List<? extends T> s) { b[0] = s.get(0); } | Object[] o = a; List<Object> l = new ArrayList<>(); l.add($N); put(o, l);
+ByBounded | static <T, U extends T> void put(T[] b, U t) { b[0] = t; } | Object[] o = a; put(o, $N);
+ByVarargsOnly | static <T> T[] all(T... t) { return t; } static void put(Object[] b, Object t) { b[0] = t; } | put(all(a), 0 == 1 ? "" : $N); Object[] o = a; o = all(o); o[0] = $N;
+ByInnerThis | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } class Slot { void set(T t) { Pool.this.all[0] = t; } } } | Pool<Object> p = new Pool<>(a); Pool<Object>.Slot s = p.new Slot(); s.set($N);
+ByInnerField | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } class Slot { T held; void put() { all[0] = held; } } } | Pool<Object>.Slot s = new Pool<Object>(a).new Slot(); s.held = $N; s.put();
+ByInnerMade | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } class Slot { Slot(T t) { all[0] = t; } } } | new Pool<Object>(a).new Slot($N);
+ByInnerGiven | static class Pool<T> { T one; class Slot { final T[] all; Slot(T[] all) { this.all = all; } void set(T t) { all[0] = t; } } } | new Pool<Object>().new Slot(a).set($N);
+ByInnerDeep | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } class Mid { class Slot { void set(T t) { all[0] = t; } } } } | new Pool<Object>(a).new Mid().new Slot().set($N);
+ByInnerMethod | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } Slot slot() { return new Slot(); } class Slot { void set(T t) { all[0] = t; } } } | new Pool<Object>(a).slot().set($N);
+ByLocalClass | static <T> void put(T[] b, T t) { class In { void go(T s) { b[0] = s; } } new In().go(t); } | Object[] o = a; put(o, $N);
+ByLambdaWithin | static <T> void put(T[] b, T t) { Runnable r = () -> b[0] = t; r.run(); } | Object[] o = a; put(o, $N);
+ByTwoGeneric | static class Pool<T> { <U extends T> void put(T[] b, U t) { b[0] = t; } } | new Pool<Object>().put(a, $N);
+ByConstructor | static class Put { <T> Put(T[] b, T t) { b[0] = t; } } | Object[] o = a; new Put(o, $N);
+BySuperCall | static class Pool<T> { Pool(T[] b, T t) { b[0] = t; } } static class Low extends Pool<Object> { Low(Object[] b, Object t) { super(b, t); } } | new Low(a, $N);
+ByInterfaceAbove | interface Put<T> { void put(T[] b, T t); } static class One implements Put<Object> { public void put(Object[] b, Object t) { b[0] = t; } } | Put<Object> p = new One(); p.put(a, $N);
+ByGenericAbove | interface Put { <T> void put(T[] b, T t); } static class One implements Put { public <T> void put(T[] b, T t) { b[0] = t; } } | Put p = new One(); Object[] o = a; p.put(o, $N);
+ByListOfAsList | static <T> void put(List<T> b, T t) { b.set(0, t); } | Object[] o = a; put(Arrays.asList(o), $N);
+ByCastUp | static <T> void put(T[] b, T t) { b[0] = t; } | put((Object[]) a, $N);
+ByRecursive | static <T> void put(T[] b, T t, int n) { if (n == 0) { b[0] = t; } else { put(b, t, n - 1); } } | Object[] o = a; put(o, $N, 3);
+ByInnerSuper | static class Base<U> { void set(U[] b, U u) { b[0] = u; } } static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } class Slot extends Base<T> { void go(T t) { set(all, t); } } } | new Pool<Object>(a).new Slot().go($N);
+ByInnerIterator | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } class At { int i; void set(T t) { all[i] = t; } } At at() { return new At(); } } | Pool<Object> p = new Pool<>(a); p.at().set($N);
+ByHolderParam | static class Hold<T> { T[] all; Hold(T[] all) { this.all = all; } } static <T> void put(Hold<T> h, T t) { h.all[0] = t; } | put(new Hold<Object>(a), $N);
+ByTemplate | static abstract class Fill<T> { abstract T make(); void go(T[] b) { b[0] = make(); } } | Object[] o = a; new Fill<Object>() { Object make() { return $N; } }.go(o);
+ByVarargsGeneric | @SafeVarargs static <T> void put(T t, T... b) { b[0] = t; } | Object[] o = a; put($N, o);
+ByRowOf | static <T> T[] row(T[][] b) { return b[0]; } | Object[][] all = {a}; row(all)[0] = $N;
+ByListRow | static <T> void put(List<T[]> l, T t) { l.get(0)[0] = t; } | List<Object[]> l = new ArrayList<>(); l.add(a); put(l, $N);
+ByReturnBack | static <T> T[] put(T[] b, T t) { b[0] = t; return b; } | Object[] o = put((Object[]) a, $N);"#;
+
+const BOX: &str = "static class Box<T> { T v; Box(T v) { this.v = v; } void set(T n) { v = n; } T get() { return v; } @Override public String toString() { return \"box\"; } }";
+
+fn ways(text: &'static str) -> Vec<Vec<&'static str>> {
+    text.lines().map(|way| way.split(" | ").collect()).collect()
+}
+
+/// A class with a file for each way, and all that is in it is its own: `go`
+/// puts in, and `read` uses it.
+fn a_file_for_each(classes: impl Iterator<Item = (String, String)>) -> Program {
+    let main = "class Odd { }\npublic class Main { public static void main(String[] args) { } }\n";
+    let mut files = vec![("Main.java".to_string(), main.to_string())];
+    for (name, members) in classes {
+        let text = format!(
+            "import java.util.*;\nimport java.util.function.*;\n\nclass {name} {{\n    {BOX}\n{members}}}\n"
+        );
+        files.push((format!("{name}.java"), text));
+    }
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    read_files(&files)
+}
+
+fn put_by_another_name(ty: &str, value: &str, reads: &str) -> Program {
+    a_file_for_each(ways(BY_ANOTHER_NAME).iter().map(|way| {
+        let [name, more, put] = way[..] else {
+            panic!("{way:?}")
+        };
+        let members = format!(
+            "    {more}\n    @SuppressWarnings(\"unchecked\") static Box<{ty}>[] a = new Box[] {{new Box<{ty}>(\"x\")}};\n    static void go() {{ {put} }}\n    static void read() {{ {reads} }}\n"
+        );
+        (name.to_string(), members.replace("$N", value))
+    }))
+}
+
+/// The `read` of each class can end in a `NullPointerException`.
+fn assert_each_reads_a_null(program: &Program, ways: &[Vec<&str>]) {
+    assert_eq!(unsupported(program), []);
+    let null = "java.lang.NullPointerException".to_string();
+    let reads = |name: &str| {
+        facts(&function(program, name, "read()"))
+            .traps
+            .contains(&null)
+    };
+    let without: Vec<_> = ways
+        .iter()
+        .map(|way| way[0])
+        .filter(|name| !reads(name))
+        .collect();
+    assert_eq!(without, [""; 0]);
+}
+
+/// What goes in an array by an `Object[]`, a `T[]` or a list of it is in it by
+/// its own name too: each of these ends in a `NullPointerException` on a JDK.
+#[test]
+fn what_goes_in_an_array_by_any_way_comes_out_by_its_own_type() {
+    let read = "System.out.println(a[0].v.length());";
+    let program = put_by_another_name("String", "new Box<String>(null)", read);
+    assert_each_reads_a_null(&program, &ways(BY_ANOTHER_NAME));
+
+    // The same ways with a text that differs from run to run.
+    let read = "System.out.println(a[0].v);";
+    let program = put_by_another_name("Object", "new Box<Object>(new Odd())", read);
+    let listed: BTreeSet<_> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.clone(), u.construct.as_str()))
+        .collect();
+    let why = "text that differs from run to run (toString of Odd)";
+    let ways = ways(BY_ANOTHER_NAME);
+    let all = ways.iter().map(|way| (format!("{}.java", way[0]), why));
+    assert_eq!(listed, all.collect());
+}
+
+/// Ways for a null into a container that the program has by a type that does
+/// not say what it holds. On each line the class, what else it has, the
+/// container, the way, and what is null then.
+const FOUND_AGAIN: &str = r#"InBoxInto | static <T> void into(Box<T> b, T t) { b.v = t; } | Box<String> c = new Box<>("x") | Object o = c; into((Box<?>) o, null); | c.v
+InBoxSet | static <T> void into(Box<T> b, T t) { b.set(t); } | Box<String> c = new Box<>("x") | Object o = c; into((Box<?>) o, null); | c.v
+InBoxPattern | static <T> void into(Box<T> b, T t) { b.set(t); } | Box<String> c = new Box<>("x") | Object o = c; if (o instanceof Box<?> b) { into(b, null); } | c.v
+InBoxWithin | static <T> void into(Box<T> b) { b.set(null); } | Box<String> c = new Box<>("x") | Object o = c; into((Box<?>) o); | c.v
+InBoxPlain | static <T> void into(Box<T> b, T t) { b.set(t); } | Box<String> c = new Box<>("x") | Box<?> o = c; into(o, null); | c.v
+InListFill |  | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; Collections.fill((List<?>) o, null); | c.get(0)
+InListAddAll |  | List<String> c = new ArrayList<>() | Object o = c; Collections.addAll((List<?>) o, null, null); | c.get(0)
+InListReplace |  | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; ((List<?>) o).replaceAll(x -> null); | c.get(0)
+InListSet |  | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; ((List<?>) o).set(0, null); | c.get(0)
+InListGeneric | static <T> void add(List<T> l) { l.add(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; add((List<?>) o); | c.get(0)
+InListGenericTwo | static <T> void add(List<T> l, T t) { l.add(0, t); } | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; add((List<?>) o, null); | c.get(0)
+InListSuper | static <T> void add(List<? super T> l, T t) { l.add(0, t); } | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; add((List<?>) o, null); | c.get(0)
+InListAdder | static class Adder<T> { final List<T> l; Adder(List<T> l) { this.l = l; } void go() { l.add(0, null); } } | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; new Adder<>((List<?>) o).go(); | c.get(0)
+InListAdderTwo | static class Adder<T> { final List<T> l; Adder(List<T> l) { this.l = l; } void go(T t) { l.add(0, t); } } | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; new Adder<>((List<?>) o).go(null); | c.get(0)
+InListInner | static class Adder<T> { final List<T> l; Adder(List<T> l) { this.l = l; } class In { void go(T t) { l.add(0, t); } } } | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; Adder<?> r = new Adder<>((List<?>) o); r.new In().go(null); | c.get(0)
+InSubList |  | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; ((List<?>) o).subList(0, 1).set(0, null); | c.get(0)
+InMapPut |  | Map<String, String> c = new HashMap<>() | Object o = c; ((Map<?, ?>) o).put(null, null); | c.keySet().iterator().next()
+InMapReplace |  | Map<String, String> c = new HashMap<>(Map.of("k", "v")) | Object o = c; ((Map<?, ?>) o).replaceAll((k, v) -> null); | c.values().iterator().next()
+InMapGeneric | static <K, V> void add(Map<K, V> m, K k, V v) { m.put(k, v); } | Map<String, String> c = new HashMap<>() | Object o = c; add((Map<?, ?>) o, null, null); | c.values().iterator().next()
+InMapEntry |  | Map<String, String> c = new HashMap<>(Map.of("k", "v")) | Object o = c; for (Map.Entry<?, ?> e : ((Map<?, ?>) o).entrySet()) { e.setValue(null); } | c.get("k")
+InSetAdd | static <T> void add(Collection<T> l, T t) { l.add(t); } | Set<String> c = new HashSet<>() | Object o = c; add((Set<?>) o, null); | c.iterator().next()
+InQueueOffer | static <T> void add(Collection<T> l, T t) { l.add(t); } | LinkedList<String> c = new LinkedList<>() | Object o = c; add((Deque<?>) o, null); | c.getFirst()
+InCopyObject | static void copy(Object from, Object to) { System.arraycopy(from, 0, to, 0, 1); } | String[] c = {"x"} | copy(new String[1], c); | c[0]
+InCopyObjectFrom | static void copy(Object from, String[] to) { System.arraycopy(from, 0, to, 0, 1); } | String[] c = {"x"} | copy(new String[1], c); | c[0]
+InCopyObjectTo | static void copy(String[] from, Object to) { System.arraycopy(from, 0, to, 0, 1); } | String[] c = {"x"} | copy(new String[1], c); | c[0]
+InCopyRows | static void copy(Object from, Object to) { System.arraycopy(from, 0, to, 0, 1); } | String[][] c = {{"x"}} | copy(new String[][] {{null}}, c); | c[0][0]
+InCopyGeneric | static <T> void copy(T from, T to) { System.arraycopy(from, 0, to, 0, 1); } | String[] c = {"x"} | copy(new String[1], c); | c[0]
+InUpperBound | static <A extends List<String>, B extends A> void add(B c) { c.add(null); } | List<String> c = new ArrayList<>() | add(c); | c.get(0)
+InUpperBoundTwo | static <E, A extends List<E>, B extends A> void add(B c, E e) { c.add(e); } | List<String> c = new ArrayList<>() | add(c, null); | c.get(0)
+InUpperBoundOne | static <A extends List<String>> void add(A c) { c.add(null); } | List<String> c = new ArrayList<>() | add(c); | c.get(0)
+InUpperBoundReturn | static <A extends List<String>> A make() { return null; } | List<String> c = make() |  | c.get(0)
+InSameTypeInner | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } class Slot { void set(T t) { all[0] = t; } } } | String[] c = {"x"} | new Pool<>(c).new Slot().set(null); | c[0]
+InSameTypeInnerList | static class Pool<T> { final List<T> all; Pool(List<T> all) { this.all = all; } class Slot { void set(T t) { all.set(0, t); } } } | List<String> c = new ArrayList<>(List.of("x")) | new Pool<>(c).new Slot().set(null); | c.get(0)
+InClearT | static <T> void clear(T[] b) { b[0] = null; } | String[] c = {"x"} | Object[] o = c; clear(o); | c[0]
+InClearTwice | static <T> void clear(T[] b) { b[0] = null; } static <T> void on(T[] b) { clear(b); } | String[] c = {"x"} | Object[] o = c; on(o); | c[0]
+InClearPool | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } void clear() { all[0] = null; } } | String[] c = {"x"} | new Pool<Object>(c).clear(); | c[0]
+InClearInner | static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } class Slot { void clear() { all[0] = null; } } } | String[] c = {"x"} | new Pool<Object>(c).new Slot().clear(); | c[0]
+InClearField | static class Pool<T> { T one; void put(T[] b) { b[0] = one; } } | String[] c = {"x"} | new Pool<Object>().put(c); | c[0]
+InClearList | static <T> void clear(List<T> b) { b.set(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; clear((List<?>) o); | c.get(0)
+InClearListField | static class Pool<T> { final List<T> all; Pool(List<T> all) { this.all = all; } void clear() { all.set(0, null); } } | List<String> c = new ArrayList<>(List.of("x")) | Object o = c; new Pool<>((List<?>) o).clear(); | c.get(0)
+InClearSub | static abstract class Pool<T> { abstract T[] all(); void clear() { all()[0] = null; } } static class Low extends Pool<Object> { final Object[] o; Low(Object[] o) { this.o = o; } Object[] all() { return o; } } | String[] c = {"x"} | new Low(c).clear(); | c[0]
+InClearLambda | static <T> void clear(T[] b) { Runnable r = () -> b[0] = null; r.run(); } | String[] c = {"x"} | Object[] o = c; clear(o); | c[0]
+InNoneT | static <T> T none() { return null; } | String[] c = {"x"} | Object[] o = c; o[0] = none(); | c[0]
+InPutNull | static <T> void put(T[] b, T t) { b[0] = t; } | String[] c = {"x"} | Object[] o = c; put(o, null); | c[0]
+InLastRow | static <T> void cut(T[] b, int n) { for (int i = n; i < b.length; i++) { b[i] = null; } } | String[] c = {"x", "y"} | Object[] o = c; cut(o, 1); | c[1]
+InSwapNull | static <T> void swap(T[] b, int i, int j) { T t = b[i]; b[i] = b[j]; b[j] = t; } | String[] c = {"x", "y"} | Object[] o = c; Object[] n = {null, "z"}; swap(n, 0, 1); System.arraycopy(n, 0, o, 0, 2); | c[1]
+InNestedBox |  | Box<List<String>> c = new Box<>(new ArrayList<>(List.of("x"))) | Object o = c; ((List<?>) ((Box<?>) o).get()).set(0, null); | c.get().get(0)
+InNestedBoxTwo | static void set(Object l) { ((List<?>) l).set(0, null); } | Box<List<String>> c = new Box<>(new ArrayList<>(List.of("x"))) | Object o = c; set(((Box<?>) o).get()); | c.get().get(0)
+InCollectionAdd | static <T> void add(Collection<T> l, T t) { l.add(t); } | List<String> c = new ArrayList<>() | Object o = c; if (o instanceof Collection<?> k) { add(k, null); } | c.get(0)
+InEntryGeneric | static <K, V> void cut(Map<K, V> m) { for (Map.Entry<K, V> e : m.entrySet()) { e.setValue(null); } } | Map<String, String> c = new HashMap<>(Map.of("k", "v")) | Object o = c; cut((Map<?, ?>) o); | c.values().iterator().next()
+InMapKeys | static <K, V> void cut(Map<K, V> m) { for (K k : m.keySet()) { m.put(k, null); } } | Map<String, String> c = new HashMap<>(Map.of("k", "v")) | Object o = c; cut((Map<?, ?>) o); | c.values().iterator().next()
+InBoundThree | static <A extends List<String>, B extends A, C extends B> void add(C c) { c.set(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | add(c); | c.get(0)
+InBoundInner | static <A extends Box<String>, B extends A> void add(List<B> l) { l.get(0).set(null); } | List<Box<String>> c = new ArrayList<>(List.of(new Box<>("x"))) | add(c); | c.get(0).get()
+InBoundLater | static <B extends A, A extends List<String>> void add(B c) { c.set(0, null); } | List<String> c = new ArrayList<>(List.of("x")) | add(c); | c.get(0)
+InCopyList | static void copy(Object from, Object to) { System.arraycopy(from, 0, to, 0, 1); } @SuppressWarnings("unchecked") static List<String>[] lists() { return new List[] {new ArrayList<>(List.of("x"))}; } | List<String>[] c = lists() | List<String> n = new ArrayList<>(); n.add(null); copy(new List<?>[] {n}, c); | c[0].get(0)
+InCopyField | static Object kept; | String[] c = {"x"} | kept = c; System.arraycopy(new String[1], 0, kept, 0, 1); | c[0]"#;
+
+/// The same where a class names what the container holds, and the type of the
+/// value does not.
+const NAMED_ABOVE: &str = r#"InDeclaredBox | static class Named extends Box<String> { Named(String s) { super(s); } } | Named c = new Named("x") | Object o = c; if (o instanceof Box<?> b) { b.set(null); } | c.get()
+InDeclaredCast | static class Named extends Box<String> { Named(String s) { super(s); } } | Named c = new Named("x") | Object o = c; ((Box<?>) o).set(null); | c.get()
+InDeclaredField | static class Named extends Box<String> { Named(String s) { super(s); } } | Named c = new Named("x") | Object o = c; ((Box<?>) o).v = null; | c.get()
+InDeclaredParam | static class Named extends Box<String> { Named(String s) { super(s); } } static void set(Object o) { ((Box<?>) o).set(null); } | Named c = new Named("x") | set(c); | c.get()
+InDeclaredTwice | static class Two<A, B> extends Box<B> { A a; Two(A a, B b) { super(b); this.a = a; } } static class Low extends Two<Integer, String> { Low(String s) { super(1, s); } } | Low c = new Low("x") | Object o = c; ((Box<?>) o).set(null); | c.get()
+InDeclaredTwiceA | static class Two<A, B> extends Box<B> { A a; Two(A a, B b) { super(b); this.a = a; } } static class Low extends Two<String, Integer> { Low(String s) { super(s, 1); } } | Low c = new Low("x") | Object o = c; ((Two<?, ?>) o).a = null; | c.a
+InDeclaredInterface | interface Holder<T> { void hold(T t); T held(); } static class Own implements Holder<String> { String s = "x"; public void hold(String t) { s = t; } public String held() { return s; } } | Own c = new Own() | Object o = c; ((Holder<?>) o).hold(null); | c.held()
+InDeclaredInArray | static class Named extends Box<String> { Named(String s) { super(s); } } | Named c = new Named("x") | Object[] o = {c}; ((Box<?>) o[0]).set(null); | c.get()
+InDeclaredGeneric | static class Named extends Box<String> { Named(String s) { super(s); } } static <T> void set(T o) { if (o instanceof Box<?> b) { b.set(null); } } | Named c = new Named("x") | set(c); | c.get()
+InDeclaredWithin | static class Named extends Box<List<String>> { Named(List<String> s) { super(s); } } | Named c = new Named(new ArrayList<>(List.of("x"))) | Object o = c; ((List<?>) ((Box<?>) o).get()).set(0, null); | c.get().get(0)
+InDeclaredWithinHidden | static class Named extends Box<List<String>> { Named(List<String> s) { super(s); } } static void set(Object l) { ((List<?>) l).set(0, null); } | Named c = new Named(new ArrayList<>(List.of("x"))) | Object o = c; if (o instanceof Box<?> b) { set(b.get()); } | c.get().get(0)
+InDeclaredHolder | static class Hold<T> { final List<T> l = new ArrayList<>(); } static class Named extends Hold<String> { } | Named c = new Named() | c.l.add("x"); Object o = c; ((Hold<?>) o).l.set(0, null); | c.l.get(0)
+InDeclaredInto | static class Named extends Box<String> { Named(String s) { super(s); } } static <T> void into(Box<T> b, T t) { b.set(t); } | Named c = new Named("x") | Object o = c; into((Box<?>) o, null); | c.get()
+InDeclaredPlain | static class Named extends Box<String> { Named(String s) { super(s); } } | Named c = new Named("x") | Box<?> o = c; o.set(null); | c.get()
+InDeclaredConsumer | static class Eat implements Consumer<String> { String s = "x"; public void accept(String t) { s = t; } } | Eat c = new Eat() | Object o = c; ((Consumer<?>) o).accept(null); | c.s
+InDeclaredInterfaceTwo | interface Holder<T> { void hold(T t); T held(); } interface Text extends Holder<String> { } static class Own implements Text { String s = "x"; public void hold(String t) { s = t; } public String held() { return s; } } | Own c = new Own() | Object o = c; ((Holder<?>) o).hold(null); | c.held()
+InDeclaredRecord | interface Holder<T> { List<T> held(); } record Own(List<String> held) implements Holder<String> { } | Own c = new Own(new ArrayList<>(List.of("x"))) | Object o = c; ((Holder<?>) o).held().set(0, null); | c.held().get(0)
+InDeclaredEnum | interface Holder<T> { void hold(T t); } enum Own implements Holder<String> { ONE; String s = "x"; public void hold(String t) { s = t; } } | Own c = Own.ONE | Object o = c; ((Holder<?>) o).hold(null); | c.s
+InDeclaredAnonymous |  | Box<String> c = new Box<String>("x") { } | Object o = c; ((Box<?>) o).set(null); | c.get()
+InDeclaredRow | static class Named extends Box<String[]> { Named(String[] s) { super(s); } } | Named c = new Named(new String[] {"x"}) | Object o = c; if (((Box<?>) o).get() instanceof Object[] b) { b[0] = null; } | c.get()[0]
+InDeclaredAbove | static class Named extends Box<String> { Named(String s) { super(s); } } static class Lower extends Named { Lower(String s) { super(s); } } | Lower c = new Lower("x") | Named n = c; Object o = n; ((Box<?>) o).set(null); | c.get()
+InDeclaredList | static class Named extends Box<String> { Named(String s) { super(s); } } | List<Named> c = new ArrayList<>(List.of(new Named("x"))) | Object o = c; for (Object e : (List<?>) o) { ((Box<?>) e).set(null); } | c.get(0).get()
+InDeclaredT | static class Named<T> extends Box<List<T>> { Named(List<T> s) { super(s); } } | Named<String> c = new Named<>(new ArrayList<>(List.of("x"))) | Object o = c; if (((Box<?>) o).get() instanceof List<?> l) { l.set(0, null); } | c.get().get(0)
+InDeclaredOwnT | static class Named<T> extends Box<T> { Named(T s) { super(s); } } | Named<String> c = new Named<>("x") | Object o = c; ((Box<?>) o).set(null); | c.get()
+InDeclaredBound | static class Named extends Box<String> { Named(String s) { super(s); } } static <A extends Box<?>, B extends A> void cut(B b) { b.set(null); } | Named c = new Named("x") | cut(c); | c.get()
+InDeclaredInner | static class Named extends Box<String> { Named(String s) { super(s); } } static class Any<T> { T v; Any(T v) { this.v = v; } class In { void cut() { if (v instanceof Box<?> b) { b.set(null); } } } } | Named c = new Named("x") | new Any<>(c).new In().cut(); | c.get()"#;
+
+fn put_in_what_is_found_again(ways: &[Vec<&str>]) -> Program {
+    a_file_for_each(ways.iter().map(|way| {
+        let [name, more, made, put, read] = way[..] else {
+            panic!("{way:?}")
+        };
+        let members = format!(
+            "    {more}\n    static {made};\n    static void go() {{ {put} }}\n    static void read() {{ System.out.println({read}.length()); }}\n"
+        );
+        (name.to_string(), members)
+    }))
+}
+
+/// Each ends in a `NullPointerException` on a JDK.
+#[test]
+fn a_null_put_in_what_came_out_of_an_object_is_in_it_by_its_own_type() {
+    let ways = ways(FOUND_AGAIN);
+    assert_each_reads_a_null(&put_in_what_is_found_again(&ways), &ways);
+}
+
+/// Each ends in a `NullPointerException` on a JDK.
+#[test]
+fn a_null_put_in_what_a_class_names_above_it_is_in_the_class() {
+    let ways = ways(NAMED_ABOVE);
+    assert_each_reads_a_null(&put_in_what_is_found_again(&ways), &ways);
+}
+
 /// An array that many methods get and many fill gives each value to each name
 /// once; where no two types are the same, that has an end.
 #[test]
@@ -2356,6 +2619,45 @@ fn what_goes_in_a_shared_array_is_read_in_proportion() {
     assert_eq!(unsupported(&program), []);
 
     let program = read_files(&[("Main.java", &text(1100, 1100))]);
+    let why = "too many values in containers that have several types";
+    assert_eq!(unsupported(&program), [(0, why)]);
+}
+
+/// So many values for so many names that their product is more than an `int`
+/// holds: what is left out is said also then.
+#[test]
+fn a_shared_array_with_far_too_many_values_is_listed_too() {
+    let (kinds, all) = (216, 46_400);
+    let mut text = String::from(
+        "public class Main {\n    static class P<A, B> { }\n    static class Q<T> { }\n",
+    );
+    for i in 0..kinds {
+        writeln!(text, "    static class B{i} {{ }}").unwrap();
+    }
+    // A method has no more than 64 KB.
+    for part in 0..all / 1000 + 1 {
+        writeln!(text, "    static void put{part}(Object[] all) {{").unwrap();
+        for i in (part * 1000..all).take(1000) {
+            writeln!(
+                text,
+                "        all[0] = new P<B{}, B{}>();",
+                i / kinds,
+                i % kinds
+            )
+            .unwrap();
+        }
+        writeln!(text, "    }}").unwrap();
+    }
+    text.push_str("    static void put(Object[] all) {\n");
+    for part in 0..all / 1000 + 1 {
+        writeln!(text, "        put{part}(all);").unwrap();
+    }
+    text.push_str("    }\n");
+    for i in 0..all {
+        writeln!(text, "    static void f{i}(Q<String>[] a) {{ put(a); }}").unwrap();
+    }
+    text.push_str("    public static void main(String[] args) { }\n}\n");
+    let program = read_files(&[("Main.java", &text)]);
     let why = "too many values in containers that have several types";
     assert_eq!(unsupported(&program), [(0, why)]);
 }
@@ -2870,6 +3172,58 @@ fn a_method_of_a_superclass_that_only_runs_for_an_interface_is_listed() {
     )]);
     let why = "a method of a superclass that takes the place of one of an interface only when it runs (Main.Base.greet(java.lang.Object) for Main.Greeter.greet(java.lang.Object))";
     assert_eq!(unsupported(&program), [(4, why)]);
+}
+
+/// A class has a method also by the erased type of each that it overrides: the
+/// JVM calls that one for a default method of the same erased type.
+#[test]
+fn a_bridge_of_a_superclass_that_only_runs_for_an_interface_is_listed() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    interface Greeter<T> { default String greet(T t) { return "greeter " + t; } }
+    interface Fn<T> { String greet(T t); }
+
+    static class Base implements Fn<CharSequence> { public String greet(CharSequence s) { return "base " + s; } }
+    static class Hello extends Base implements Greeter<String> { }
+    static class Mid extends Base { }
+    static class Two extends Mid implements Greeter<String> { }
+    static abstract class Up<T> { public abstract String greet(T t); }
+    static class Low extends Up<Integer> { public String greet(Integer i) { return "low " + i; } }
+    static class Three extends Low implements Greeter<String> { }
+    static class Plain { public String greet(CharSequence s) { return "plain " + s; } }
+    static class Between extends Plain implements Fn<CharSequence> { }
+    static class Five extends Between implements Greeter<String> { }
+
+    static class Same extends Base implements Greeter<CharSequence> { }
+    static class Apart extends Plain implements Greeter<String> { }
+    static class Item implements Comparable<Item> { public int compareTo(Item o) { return 0; } }
+    static class Sub extends Item implements Greeter<String> { }
+    interface Source<T> { T get(); }
+    interface Always<T> { default Object get() { return "always"; } }
+    static class Gives implements Source<String> { public String get() { return "gives"; } }
+    static class Six extends Gives implements Always<String> { }
+
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    let why = |taken: &str| {
+        format!(
+            "a method of a superclass that takes the place of one of an interface only when it runs (Main.{taken} for Main.Greeter.greet(java.lang.Object))"
+        )
+    };
+    let all = [
+        (6, why("Base.greet(java.lang.CharSequence)")),
+        (8, why("Base.greet(java.lang.CharSequence)")),
+        (11, why("Low.greet(java.lang.Integer)")),
+        (14, why("Plain.greet(java.lang.CharSequence)")),
+    ];
+    let all: Vec<_> = all
+        .iter()
+        .map(|(line, why)| (*line, why.as_str()))
+        .collect();
+    assert_eq!(unsupported(&program), all);
 }
 
 /// The class of a file that has only members has them as its source.

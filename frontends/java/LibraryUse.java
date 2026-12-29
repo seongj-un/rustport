@@ -471,10 +471,20 @@ final class LibraryUse {
         return name.equals("orElse") || name.equals("getOrDefault") || name.equals("toArray");
     }
 
+    /** The parameters of arraycopy are any objects: what is no array by its type is one when it runs. */
+    private Shapes.Shape array(Shapes.Shape given) {
+        if (shapes.core(given.type()).getKind() == TypeKind.ARRAY) {
+            return given;
+        }
+        Shapes.Shape array = shapes.fresh(project.types.getArrayType(project.named("java.lang.Object").asType()));
+        shapes.flow(given, array);
+        return array;
+    }
+
     /** Values that the parameter types do not tie together. */
     private void moves(Library.Member member, String name, Shapes.Shape receiver, List<Shapes.Shape> args) {
-        if (name.equals("arraycopy") && args.get(0).args().length == 1 && args.get(2).args().length == 1) {
-            shapes.flow(args.get(0).element(), args.get(2).element());
+        if (name.equals("arraycopy")) {
+            shapes.flow(array(args.get(0)).element(), array(args.get(2)).element());
         } else if (name.equals("fill") && isArrays(member) && args.get(0).args().length == 1) {
             shapes.flow(args.get(args.size() - 1), args.get(0).element());
         }
