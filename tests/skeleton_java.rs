@@ -5636,6 +5636,10 @@ public class Main {
         return all.filter(n -> n % 2 != 0);
     }
 
+    static String values(int[] row, Integer[] boxes) {
+        return Stream.of(row).map(r -> r.length).toList() + "" + Stream.of(boxes).toList();
+    }
+
     static List<String> part(String[] all, int from) {
         return Arrays.stream(all, from, all.length).toList();
     }
@@ -5647,7 +5651,7 @@ public class Main {
         System.out.println(shelf.sizes());
         System.out.println(shelf.all().collect(Shelf.bySize()));
         System.out.println(letters("b-a c") + share(new int[] {1, 2, 4}, 0.5, 0.25) + odd(IntStream.rangeClosed(1, 5)).boxed().toList()
-            + part(new String[] {"x", "y", "z"}, 1));
+            + part(new String[] {"x", "y", "z"}, 1) + values(new int[] {7, 8}, new Integer[] {7, 8}));
         try {
             shelf.all().map(w -> w.text().charAt(w.line() + 2)).forEach(c -> System.out.print(c));
         } catch (StringIndexOutOfBoundsException e) {
@@ -5698,12 +5702,16 @@ public class Main {
         ("Shelf::add", "a clone of each handle"),
         ("Shelf::by_size", "says the type of its parameter"),
         ("Main::letters", "`c as u16`"),
-        ("Main::share", "`int_stream(&a)`"),
+        ("Main::share", "`double_stream(&a)`"),
+        // An `int[]` is one element of a `Stream`, an `Integer[]` all of them.
+        ("Main::values", "`Stream::of([a.clone()])`"),
+        ("Main::values", "`jvm::arrays::stream(&a)`"),
     ] {
         assert!(said(id, word), "{id}: {:?}", made.slot(id).hints);
     }
     // Only what the source of the method shows.
     assert!(!said("Shelf::sizes", "clone") && !said("Main::share", "u16"));
+    assert!(!said("Main::values", "int_stream") && !said("Main::share", "clone"));
     let printed = made.runs(&[
         (
             "Main::letters",
@@ -5723,6 +5731,11 @@ public class Main {
             r#"Ok(all.filter(|n| Ok(n % 2 != 0)))"#,
         ),
         (
+            "Main::values",
+            r#"let row = jvm::Stream::of([row.clone()]).map(|r| Ok(r.length())).to_list()?;
+Ok(jvm::concat!(row, "", jvm::arrays::stream(boxes).to_list()?))"#,
+        ),
+        (
             "Main::part",
             r#"jvm::arrays::stream_range(all, from, all.length()).or_throw().to_list().or_throw()"#,
         ),
@@ -5738,7 +5751,8 @@ jvm::system::out_println(&jvm::concat!(
     Main::letters(&"b-a c".into()),
     Main::share(&jvm::Array::of([1, 2, 4]), &jvm::Array::of([0.5, 0.25]))?,
     odd,
-    Main::part(&jvm::Array::of(["x", "y", "z"].map(jvm::JString::from)), 1)
+    Main::part(&jvm::Array::of(["x", "y", "z"].map(jvm::JString::from)), 1),
+    Main::values(&jvm::Array::of([7, 8]), &jvm::Array::of([7, 8]))?
 ));
 let printed = jvm::attempt(|| {
     shelf.all().map(|w| w.text().char_at(w.line() + 2)).for_each(|c| {
@@ -5807,7 +5821,7 @@ left.count()"#,
         "[pear, banana, kiwi] OptionalInt[6]6 3
 IntSummaryStatistics{count=4, sum=17, min=3, average=4.250000, max=6}
 {3=[fig], 4=[pear, kiwi], 6=[banana]}
-<a|b|c>3.0833333333333335[1, 3, 5][y, z]
+<a|b|c>3.0833333333333335[1, 3, 5][y, z][2][7, 8]
 a!Index 3 out of bounds for length 3
 stream has already been operated upon or closed
 "

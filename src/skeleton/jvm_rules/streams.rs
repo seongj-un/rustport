@@ -37,10 +37,18 @@ pub(super) fn facts(program: &Program, source: &str) -> Vec<String> {
             "A closure of a collector says the type of its parameter: `jvm::collectors::grouping_by(|r: Row| Ok(r.city()))`.".to_string(),
         );
     }
-    let mut calls = tokens.windows(3);
-    if calls.any(|w| is_type(&w[0]) && w[1].is(".") && w[2].is("of")) {
+    let of = |stream: &str| {
+        let mut all = tokens.windows(3);
+        all.any(|w| w[0].is(stream) && w[1].is(".") && w[2].is("of"))
+    };
+    if of("Stream") {
         facts.push(
-            "`Stream::of([a, b])` takes the values. The stream of an array is `jvm::arrays::stream(&a)`, `int_stream(&a)`, `long_stream(&a)` or `double_stream(&a)`.".to_string(),
+            "`Stream::of([a, b])` takes the values. For an array of objects it is `jvm::arrays::stream(&a)`; an `int[]` is one value of it: `Stream::of([a.clone()])`.".to_string(),
+        );
+    }
+    if NUMBERS.iter().any(|name| of(name)) {
+        facts.push(
+            "`IntStream::of([a, b])` takes the values. For an array it is `jvm::arrays::int_stream(&a)`, `long_stream(&a)` or `double_stream(&a)`.".to_string(),
         );
     }
     if called("chars") {
