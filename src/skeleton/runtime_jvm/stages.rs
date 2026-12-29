@@ -25,7 +25,13 @@ impl<A: 'static, B: 'static, F> Link<A, B> for Through<F>
 where
     F: FnMut(A, &mut dyn Sink<B>) -> Result<bool, Throwable>,
 {
-    fn link<'s>(self, next: Box<dyn Sink<B> + 's>, size: Size, _how: &How) -> Box<dyn Sink<A> + 's>
+    fn link<'s>(
+        self,
+        next: Box<dyn Sink<B> + 's>,
+        size: Size,
+        _how: &How,
+        _varied: &Varied,
+    ) -> Box<dyn Sink<A> + 's>
     where
         Self: 's,
     {
@@ -66,7 +72,13 @@ where
 struct Nothing;
 
 impl<A: 'static> Link<A, A> for Nothing {
-    fn link<'s>(self, next: Box<dyn Sink<A> + 's>, _size: Size, _how: &How) -> Box<dyn Sink<A> + 's>
+    fn link<'s>(
+        self,
+        next: Box<dyn Sink<A> + 's>,
+        _size: Size,
+        _how: &How,
+        _varied: &Varied,
+    ) -> Box<dyn Sink<A> + 's>
     where
         Self: 's,
     {
@@ -99,7 +111,21 @@ impl<'a, T: Object> Pipe<'a, T> {
 
     /// The same elements as another type: `boxed()`, `asLongStream()`.
     pub(super) fn cast<B: 'static>(&self, cast: fn(T) -> B) -> Pipe<'a, B> {
-        self.through(self.facts(), Size::Same, Order::Kept, move |x, next| {
+        self.cast_with(self.facts(), cast)
+    }
+
+    /// The same for a type that has fewer values, in the same order:
+    /// elements that differ may be equal after it.
+    pub(super) fn cast_to_fewer<B: 'static>(&self, cast: fn(T) -> B) -> Pipe<'a, B> {
+        let facts = Facts {
+            distinct: false,
+            ..self.facts()
+        };
+        self.cast_with(facts, cast)
+    }
+
+    fn cast_with<B: 'static>(&self, facts: Facts, cast: fn(T) -> B) -> Pipe<'a, B> {
+        self.through(facts, Size::Same, Order::Kept, move |x, next| {
             next.accept(cast(x)).map(|()| true)
         })
     }
@@ -277,7 +303,13 @@ impl<'a, A: 'static, B: 'static, F> Link<A, B> for Flat<F>
 where
     F: FnMut(A) -> Result<Pipe<'a, B>, Throwable>,
 {
-    fn link<'s>(self, next: Box<dyn Sink<B> + 's>, _size: Size, how: &How) -> Box<dyn Sink<A> + 's>
+    fn link<'s>(
+        self,
+        next: Box<dyn Sink<B> + 's>,
+        _size: Size,
+        how: &How,
+        _varied: &Varied,
+    ) -> Box<dyn Sink<A> + 's>
     where
         Self: 's,
     {
@@ -337,13 +369,19 @@ struct SortSink<'s, T: Object> {
     /// Whether the source ever asked if this is done: then the next sinks
     /// are asked too.
     asked: bool,
-    /// Set where the order of equal elements would show that the source has
-    /// one that changes from run to run.
-    varied: Option<Varied>,
+    /// Whether the elements came in an order that changes from run to run.
+    varied: Varied,
+    how: How,
 }
 
 impl<T: Object> Link<T, T> for Sort<T> {
-    fn link<'s>(self, next: Box<dyn Sink<T> + 's>, _size: Size, how: &How) -> Box<dyn Sink<T> + 's>
+    fn link<'s>(
+        self,
+        next: Box<dyn Sink<T> + 's>,
+        _size: Size,
+        how: &How,
+        varied: &Varied,
+    ) -> Box<dyn Sink<T> + 's>
     where
         Self: 's,
     {
@@ -353,7 +391,8 @@ impl<T: Object> Link<T, T> for Sort<T> {
             kept: RefCell::default(),
             size: None,
             asked: false,
-            varied: (!how.any_order).then(|| how.varied.clone()),
+            varied: varied.clone(),
+            how: how.clone(),
         })
     }
 }
@@ -377,9 +416,13 @@ impl<T: Object> Sink<T> for SortSink<'_, T> {
         let n = self.kept.borrow().len();
         sorting::sort(&self.kept, 0, n, Some(&self.by), &|| ());
         let sorted = self.kept.take();
-        if self.varied.take().is_some_and(|varied| varied.get()) {
-            for two in sorted.windows(2) {
-                tie(self.by.compare(&two[0], &two[1]), &two[0], &two[1]);
+        if self.varied.get() {
+            let is_tie = |two: &[T]| is_tie(self.by.compare(&two[0], &two[1]), &two[0], &two[1]);
+            if sorted.windows(2).any(is_tie) {
+                match self.how.any_order {
+                    true => self.how.varied.set(true),
+                    false => unsupported(TIE),
+                }
             }
         }
         self.next.begin(Some(n as i64))?;
@@ -398,14 +441,29 @@ impl<T: Object> Sink<T> for SortSink<'_, T> {
     }
 }
 
-/// Stops the program for two elements of a source without a fixed order that
-/// a comparator takes for equal and `equals` does not: which of them is the
-/// first changes from run to run. An `equals` of the program is not asked: the
-/// JDK does not, and it can say so of two that the program tells apart.
-fn tie<T: Object>(order: i32, a: &T, b: &T) {
-    if order == 0 && !a.same(b) && (a.asks() || !a.equals(b)) {
-        unsupported("the order of equal elements of a Set or Map without a fixed order");
+/// Whether a comparator takes two elements for equal and `equals` does not:
+/// in a source without a fixed order it changes from run to run which of
+/// them is the first. An `equals` of the program is not asked: the JDK does
+/// not, and it can say so of two that the program tells apart.
+fn is_tie<T: Object>(order: i32, a: &T, b: &T) -> bool {
+    order == 0 && !a.same(b) && (a.asks() || !a.equals(b))
+}
+
+const TIE: &str = "the order of equal elements of a Set or Map without a fixed order";
+
+/// The better of two elements: the first one where `keeps` is true of their
+/// order.
+pub(super) fn better<T: Object>(
+    by: &Comparator<T>,
+    keeps: fn(i32) -> bool,
+    varied: &Varied,
+    (a, b): (T, T),
+) -> T {
+    let order = by.compare(&a, &b);
+    if varied.get() && is_tie(order, &a, &b) {
+        unsupported(TIE);
     }
+    if keeps(order) { a } else { b }
 }
 
 // ------------------------------------------------- the last operation
@@ -423,13 +481,7 @@ impl<T: Object> Pipe<'_, T> {
         self.each(&how, |x| {
             best = Some(match best.take() {
                 None => x,
-                Some(so_far) => {
-                    let order = by.compare(&so_far, &x);
-                    if how.varied.get() {
-                        tie(order, &so_far, &x);
-                    }
-                    if keeps(order) { so_far } else { x }
-                }
+                Some(so_far) => better(by, keeps, &how.varied, (so_far, x)),
             });
             Ok(())
         })?;

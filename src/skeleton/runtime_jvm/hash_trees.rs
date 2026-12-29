@@ -50,6 +50,12 @@ impl Trees {
         }
     }
 
+    /// Takes the trees of `other`.
+    pub(super) fn become_those_of(&self, other: &Trees) {
+        self.shape.become_that_of(&other.shape);
+        self.prevs.replace(other.prevs.take());
+    }
+
     pub(super) fn clear(&self) {
         self.prevs.borrow_mut().clear();
     }

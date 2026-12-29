@@ -2761,6 +2761,173 @@ fn a_field_that_starts_as_an_int_and_took_floats_is_a_number() {
     );
 }
 
+/// Issue #388: a program makes only the classes below its base exception,
+/// and an object is recorded by its own class, so the type of a field that
+/// the base class sets was not known, and every class below was refused with
+/// it. What was seen in the objects of the classes below counts for it, all
+/// of them together; a name that a class sets itself is its own. The class
+/// with a field of a type no struct can have keeps what its own objects
+/// showed.
+#[test]
+fn a_field_of_an_exception_has_the_type_seen_in_the_classes_below_it() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "class AppError(Exception):
+    def __init__(self, message, code, hint=None):
+        super().__init__(message)
+        self.code = code
+        self.hint = hint
+
+
+class NotFound(AppError):
+    pass
+
+
+class NoPage(NotFound):
+    pass
+
+
+class Invalid(AppError):
+    def __init__(self, name):
+        super().__init__(f\"bad name: {name}\", 400)
+
+
+class Own(AppError):
+    def __init__(self):
+        super().__init__(\"own\", 1)
+        self.code = \"E1\"
+
+
+class Held(Exception):
+    def __init__(self, what):
+        super().__init__(\"held\")
+        self.what = what
+
+
+class HeldError(Held):
+    pass
+",
+    )
+    .unwrap();
+    let app = |code: &str, hint: &str| serde_json::json!({"code": [code], "hint": [hint]});
+    let init =
+        |params: serde_json::Value| serde_json::json!({"params": params, "returns": ["None"]});
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {
+                "main.py:AppError.__init__": init(serde_json::json!({
+                    "message": ["str"], "code": ["int"], "hint": ["None", "str"]})),
+                "main.py:Invalid.__init__": init(serde_json::json!({"name": ["str"]})),
+                "main.py:Held.__init__": init(serde_json::json!({
+                    "what": ["int", "main.NotFound"]})),
+            },
+            "classes": {
+                "main.py:NoPage": app("int", "str"),
+                "main.py:Invalid": app("int", "None"),
+                "main.py:Own": app("str", "None"),
+                "main.py:Held": {"what": ["int"]},
+                "main.py:HeldError": {"what": ["main.NotFound"]},
+            }
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(dir.path(), Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let code = &skeleton.modules[0].header;
+    for (name, fields) in [
+        ("AppError", "code: i64,\n    pub hint: Option<String>"),
+        ("NotFound", "code: i64,\n    pub hint: Option<String>"),
+        ("NoPage", "code: i64,\n    pub hint: Option<String>"),
+        ("Invalid", "code: i64,\n    pub hint: Option<String>"),
+        ("Own", "code: String,\n    pub hint: Option<String>"),
+        ("Held", "what: i64"),
+        ("HeldError", "what: i64"),
+    ] {
+        let expect =
+            format!("pub struct {name} {{\n    pub message: String,\n    pub {fields},\n}}");
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+    let new = skeleton.slot("main_py::NoPage::new").unwrap();
+    assert_eq!(
+        new.signature.as_deref(),
+        Some("pub fn new(message: &str, code: i64, hint: Option<&str>) -> Self")
+    );
+    assert_eq!(
+        new.rule_body.as_deref(),
+        Some(
+            "{\n    let base = NotFound::new(message, code, hint);\n    NoPage {\n        message: base.message,\n        code: base.code,\n        hint: base.hint,\n    }\n}"
+        )
+    );
+    assert_eq!(
+        program.notes,
+        [
+            "main.py: Held.what: 상속한 클래스의 객체에서 본 타입까지 합치면(int, main.NotFound) 옮길 수 없어 이 클래스의 객체에서 본 타입만 씁니다"
+        ]
+    );
+}
+
+/// Review of PR #393: one field of a base exception whose type nothing says
+/// (`details or {}`, `len(message)`, a `dict` hint without its values) took
+/// every class below it out of the program, where each had been there
+/// without the field. They are there again, and say what they are without.
+#[test]
+fn the_classes_below_an_exception_stay_without_a_field_that_has_no_type() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "class AppError(Exception):
+    def __init__(self, message: str, code: int, details=None, extra: dict = None):
+        super().__init__(message)
+        self.code = code
+        self.details = details or {}
+        self.size = len(message)
+        self.extra = extra
+
+
+class NotFound(AppError):
+    pass
+
+
+class Invalid(AppError):
+    def __init__(self, name: str):
+        super().__init__(name, 400)
+        self.name = name
+",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let code = &skeleton.modules[0].header;
+    for expect in [
+        "pub struct NotFound {\n    pub message: String,\n    pub code: i64,\n}",
+        "pub struct Invalid {\n    pub message: String,\n    pub code: i64,\n    pub name: String,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let new = skeleton.slot("main_py::Invalid::new").unwrap();
+    assert_eq!(
+        new.signature.as_deref(),
+        Some("pub fn new(name: &str) -> Self")
+    );
+    let unknown = "타입 힌트도 실행 중 관찰한 타입도 없음";
+    for name in ["NotFound", "Invalid"] {
+        let note = format!(
+            "main.py: {name}: 상위 클래스의 필드를 struct에 넣지 못했습니다: details({unknown}), size({unknown}), extra({unknown})"
+        );
+        assert!(skeleton.notes.contains(&note), "{:?}", skeleton.notes);
+        let slot = skeleton.slot(&format!("main_py::{name}::new")).unwrap();
+        let hints = slot.hints.join("\n");
+        assert!(
+            hints.ends_with("The struct has no place for `details`, `size`, `extra`."),
+            "{hints}"
+        );
+    }
+}
+
 /// Issue #280: `rate = 0` in a class body stays the constant `0` that the
 /// rules write, also when an object got a float of that name. The report
 /// says so, where it said that the attribute took the number type.

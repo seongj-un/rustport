@@ -1,0 +1,58 @@
+called: fun take(f: () -> Int): Int = f() => return take { bad() }
+called_inside: fun take(f: () -> Int): Int = listOf(1).map { f() }[0] => return take { bad() }
+called_or_null: fun take(f: (() -> Int)?): Int = f?.invoke() ?: 0 => return take { bad() }
+called_of_many: fun take(vararg all: () -> Int): Int = all[0]() => return take({ bad() })
+field: class C(val f: () -> Int) => return C { bad() }.f()
+field_of_data: data class C(val name: String, val f: () -> Int) => val c = C("a") { bad() }; return c.f()
+field_of_enum: enum class C(val f: () -> Int) { A({ bad() }) } => return C.A.f()
+field_or_null: class C(val f: (() -> Int)?) => return C { bad() }.f?.invoke() ?: 0
+field_set_first: class C(f: () -> Int) { val g = f } => return C { bad() }.g()
+field_set_in_init: class C(f: () -> Int) { val g: () -> Int; init { g = f } } => return C { bad() }.g()
+field_set_later: class C { var g: () -> Int = { 0 }; fun on(f: () -> Int): C { g = f; return this } } => return C().on { bad() }.g()
+field_with_setter: class C { var g: () -> Int = { 0 }; set(v) { field = v } } => val c = C(); c.g = { bad() }; return c.g()
+field_above: open class Up(val f: () -> Int); class C(f: () -> Int) : Up(f) => return C { bad() }.f()
+field_by_this: class C(val f: () -> Int) { constructor(n: Int, g: () -> Int) : this(g) } => return C(1) { bad() }.f()
+field_of_file: var h: () -> Int = { 0 }; fun take(f: () -> Int) { h = f } => take { bad() }; return h()
+in_list: val all = mutableListOf<() -> Int>(); fun take(f: () -> Int) { all.add(f) } => take { bad() }; return all[0]()
+in_map: val all = HashMap<String, () -> Int>(); fun take(f: () -> Int) { all["a"] = f } => take { bad() }; return all.getValue("a")()
+in_new_list: fun take(f: () -> Int): List<() -> Int> = listOf(f) => return take { bad() }[0]()
+in_array: fun take(f: () -> Int): Array<() -> Int> = arrayOf(f) => return take { bad() }[0]()
+in_pair: fun take(f: () -> Int): Pair<String, () -> Int> = "a" to f => return take { bad() }.second()
+in_parts: fun take(f: () -> Int): Int { val (g, n) = Pair(f, 1); return g() + n } => return take { bad() }
+returned: fun same(f: () -> Int): () -> Int = f => return same { bad() }()
+returned_later: fun make(f: () -> Int): () -> () -> Int = { f } => return make { bad() }()()
+returned_as_any: fun <T> same(t: T): T = t; fun take(f: () -> Int): Int = same(f)() => return take { bad() }
+variable: fun take(f: () -> Int): Int { var g = f; g = g; return g() } => return take { bad() }
+value: fun take(f: () -> Int): Int { val g = f; val h = g; return h() } => return take { bad() }
+value_kept: class C(val f: () -> Int); fun take(f: () -> Int): C { val g = f; return C(g) } => return take { bad() }.f()
+value_later: fun take(f: () -> Int): Int { val g: () -> Int; g = f; return g() } => return take { bad() }
+or_another: fun take(f: (() -> Int)?): Int { val g = f ?: { 0 }; return g() } => return take { bad() }
+either: fun take(b: Boolean, f: () -> Int): Int { val g = if (b) f else { { 0 } }; return g() } => return take(true) { bad() }
+either_given: fun run(f: () -> Int): Int = f(); fun take(b: Boolean, f: () -> Int): Int = run(if (b) f else { { 0 } }) => return take(true) { bad() }
+tried: fun take(f: () -> Int): Int { val g = try { f } finally { }; return g() } => return take { bad() }
+cast: fun take(f: () -> Int): Any = f => return (take { bad() } as Function0<*>)() as Int
+asked: fun take(a: Any): Int = if (a is Function0<*>) a() as Int else 0 => return take { bad() }
+scoped_let: fun take(f: () -> Int): Int = f.let { it() } => return take { bad() }
+scoped_with: fun take(f: () -> Int): Int = with(f) { this() } => return take { bad() }
+scoped_also: var h: () -> Int = { 0 }; fun take(f: () -> Int) { f.also { h = it } } => take { bad() }; return h()
+by_default: fun take(f: () -> Int = { bad() }): Int = f() => return take()
+kept_by_default: class C(val f: () -> Int = { bad() }) => return C().f()
+of_interface: fun interface Act { fun act(): Int }; fun take(f: () -> Int): Act = Act(f) => return take { bad() }.act()
+of_interface_given: fun interface Act { fun act(): Int }; fun run(a: Act): Int = a.act(); fun take(f: () -> Int): Int = run(f) => return take { bad() }
+of_field_interface: fun interface Act { fun act(): Int }; class C(val f: () -> Int) { fun made(): Act = Act(f) } => return C { bad() }.made().act()
+of_library: fun take(f: (Int, Int) -> Int): List<Int> = listOf(2, 1).sortedWith(Comparator(f)) => return take { a, b -> bad() + a - b }[0]
+named: class C(val f: () -> Int) => return C(::bad).f()
+bound: class M { fun go(): Int = bad() }; class C(val f: () -> Int) => return C(M()::go).f()
+called_by_name: fun take(f: () -> Int): Int { val g = f::invoke; return g() } => return take { bad() }
+overridden: interface I { fun take(f: () -> Int): Int }; class C : I { override fun take(f: () -> Int): Int { val g = f; return listOf(g)[0]() } } => val i: I = C(); return i.take { bad() }
+overridden_twice: interface I { fun take(f: () -> Int): Int }; open class B : I { override fun take(f: () -> Int): Int = 0 }; class C : B() { override fun take(f: () -> Int): Int = f() } => val b: B = C(); return b.take { bad() }
+of_object: fun take(f: () -> Int): Int { val o = object { val g = f }; return o.g() } => return take { bad() }
+of_local_class: fun take(f: () -> Int): Int { class L(val g: () -> Int); return L(f).g() } => return take { bad() }
+of_local_function: fun take(f: () -> Int): Int { fun g(): () -> Int { return f }; return g()() } => return take { bad() }
+one_parameter: class C(val f: (Int) -> Int); fun take(f: (Int) -> Int): C = C(f) => return take { bad() + it }.f(1)
+on_a_receiver: class C(val f: Int.() -> Int) => val f = C { bad() + this }.f; return 1.f()
+given_to_a_function: class C(val f: (() -> Int) -> Int) => return C { it() }.f { bad() }
+to_receiver: fun (() -> Int).twice(): Int { val g = this; return g() + g() } => return ({ bad() }).twice()
+bounded: fun <F : () -> Int> take(f: F): Int = f() => return take { bad() }
+overridden_by_both: interface I { fun take(f: () -> Int): Int }; interface J { fun take(f: () -> Int): Int }; class C : I, J { override fun take(f: () -> Int): Int = f() } => val j: J = C(); return j.take { bad() }
+overridden_from_above: interface I { fun take(f: () -> Int): Int }; open class A { fun take(f: () -> Int): Int = f() }; class C : A(), I => val i: I = C(); return i.take { bad() }

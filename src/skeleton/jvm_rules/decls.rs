@@ -730,6 +730,7 @@ impl<'p> Decls<'p> {
                 JvmKind::Class if !decl.subs.is_empty() => Form::Closed,
                 JvmKind::Class if self.is_names(id, &used, &made) => Form::Names,
                 JvmKind::Class => Form::Handle,
+                JvmKind::Data => Form::Handle,
             };
             self.all[id].form = form;
         }
