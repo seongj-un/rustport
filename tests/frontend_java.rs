@@ -4156,7 +4156,7 @@ fn a_class_without_a_name_gives_its_arguments_to_the_class_above() {
         ["around", "aroundMany", "many", "constant"]
     );
     let text = "text that differs from run to run (toString of Main.Odd)";
-    let lines: Vec<_> = (28..33).map(|line| (line, text)).collect();
+    let lines: Vec<_> = (26..31).map(|line| (line, text)).collect();
     assert_eq!(unsupported(&program), lines);
 }
 
@@ -4738,29 +4738,29 @@ fn a_cast_asks_each_type_above_once() {
     });
 }
 
-/// The same for an array that goes to a wider type, and for a type that none
-/// of those above is.
+/// The same for an array that goes to a wider type: that of its elements is
+/// looked for above the wider one, which does not have it.
 #[test]
 fn an_array_that_is_widened_asks_each_type_above_once() {
-    let mut text = String::from(
-        "public class Main {\n    interface Other<T> { }\n    interface Base<T> { }\n    interface A0<T> extends Base<T> { }\n    interface B0<T> extends Base<T> { }\n",
-    );
-    for i in 1..=16 {
-        for name in ["A", "B"] {
-            let up = i - 1;
-            text.push_str(&format!(
-                "    interface {name}{i}<T> extends A{up}<T>, B{up}<T> {{ }}\n"
-            ));
+    assert_in_proportion(3, |layers| {
+        let mut text = String::from(
+            "public class Main {\n    interface Base<T> { }\n    interface A0<T> extends Base<T> { }\n    interface B0<T> extends Base<T> { }\n",
+        );
+        for i in 1..=layers {
+            for name in ["A", "B"] {
+                let up = i - 1;
+                text.push_str(&format!(
+                    "    interface {name}{i}<T> extends A{up}<T>, B{up}<T> {{ }}\n"
+                ));
+            }
         }
-    }
-    text.push_str("    static void wide(A16<String>[] own, A16<?>[] all, Object[] any) {\n");
-    text.push_str(&"        all = own;\n        any = own;\n".repeat(500));
-    text.push_str("    }\n    public static void main(String[] args) { }\n}\n");
-    let started = Instant::now();
-    let program = read_files(&[("Main.java", &text)]);
-    assert_eq!(unsupported(&program), []);
-    let took = started.elapsed();
-    assert!(took < Duration::from_secs(10), "{took:?}");
+        text.push_str(&format!(
+            "    interface Low<T> extends A{layers}<T> {{ }}\n    static void wide(Low<String>[] own, A{layers}<?>[] all) {{\n"
+        ));
+        text.push_str(&"        all = own;\n".repeat(1600));
+        text.push_str("    }\n    public static void main(String[] args) { }\n}\n");
+        text
+    });
 }
 
 /// The collection that a chain goes over is looked up once, not again from

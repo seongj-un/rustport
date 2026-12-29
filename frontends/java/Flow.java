@@ -1327,9 +1327,13 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
             bind(called.getParameters().get(i).asType(), given.get(i), bound);
         }
         Shapes.Shape[] args = new Shapes.Shape[params.size()];
+        // JDK 17 leaves the U of the inner call of nullsFirst(comparing(P::nick)) as
+        // it is. It is no type of the program, and all calls would have its values.
+        boolean own = project.isProject(called);
         for (int i = 0; i < args.length; i++) {
             TypeMirror type = bound.get(params.get(i));
-            args[i] = shapes.fresh(type != null ? type : project.named("java.lang.Object").asType());
+            boolean known = type != null && (own || !(type instanceof TypeVariable left && params.contains(left.asElement())));
+            args[i] = shapes.fresh(known ? type : project.named("java.lang.Object").asType());
         }
         Shapes.Env env = new Shapes.Env(params, args, args.length, ofClass);
         shapes.stands(env);
