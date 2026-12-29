@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustport::frontend::{extract_ts, ts_frontend_dir};
-use rustport::ir::{Accessor, CALLBACK_OUTSIDE_V1, Item, NODE_OUTSIDE_V1, Program, Type};
+use rustport::ir::{
+    Accessor, CALLBACK_OUTSIDE_V1, Item, NODE_OUTSIDE_V1, Program, SHARED_OUTSIDE_V1, Type,
+};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -434,6 +436,47 @@ const cfg = JSON.parse(text) as Config;
             false,
             "function f(c: Object): string { return JSON.stringify(c); } console.log(f(cfg));",
         ),
+        // Issue #373: a name set to `config.server ?? {}` has a type of its own.
+        (
+            "or_empty",
+            false,
+            "const t = cfg.tasks[key] ?? {}; console.log(JSON.stringify(t));",
+        ),
+        (
+            "or_empty_if",
+            false,
+            "const t = key ? cfg.server : {}; const all = [t]; console.log(JSON.stringify(all));",
+        ),
+        (
+            "or_empty_field",
+            false,
+            "class S { server = cfg.server || {}; show() { return JSON.stringify(this.server); } } console.log(new S().show());",
+        ),
+        (
+            "or_empty_parameter",
+            false,
+            "function f(server = cfg.server ?? {}): string { return JSON.stringify(server); } console.log(f());",
+        ),
+        (
+            "or_another",
+            true,
+            "const t = cfg.tasks[key] ?? { cmd: 'x' }; const held = { cmd: t.cmd }; console.log(t.cmd, JSON.stringify(held));",
+        ),
+        (
+            "assigned_by_name",
+            false,
+            "const { assign } = Object; const c: Named = { name: '' }; assign(c, cfg); console.log(JSON.stringify(c));",
+        ),
+        (
+            "keys_by_name",
+            false,
+            "const { keys } = Object; console.log(keys(cfg).length);",
+        ),
+        (
+            "frozen_by_name",
+            true,
+            "const { freeze } = Object; console.log(freeze(cfg).name);",
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let reads = |name: &str, modules: &[(&str, bool, &str)]| {
@@ -471,7 +514,8 @@ const cfg = JSON.parse(text) as Config;
 
     // The walk over the types is bounded (review of PR #217): 2,000 object
     // types in one value, and 100 of them inside each other where a value is
-    // used as another type. Past either every key counts as seen.
+    // used as another type, and 500,000 steps, which a union of 300 types used
+    // as another one takes. Past any of them every key counts as seen.
     let chain = |name: &str, n: usize| -> String {
         let field = |i: usize| match i + 1 < n {
             true => format!("next?: {name}{}", i + 1),
@@ -491,6 +535,17 @@ const cfg = JSON.parse(text) as Config;
             "{types}const a = JSON.parse(text) as A0; const b: B0 = a; console.log(b.next === undefined);"
         )
     };
+    let wide = |n: usize| {
+        let of = |name: &str| -> String {
+            let each = |i: usize| format!("interface {name}{i} {{ kind: {i}; v: number }}\n");
+            let all: Vec<String> = (0..n).map(|i| format!("{name}{i}")).collect();
+            (0..n).map(each).collect::<String>() + &format!("type {name} = {};\n", all.join(" | "))
+        };
+        let types = of("A") + &of("B");
+        format!(
+            "{types}const a = JSON.parse(text) as A; const b: B = a; console.log(b === undefined);"
+        )
+    };
     // A new type at every depth, without end.
     let grows = "interface G<T> { v: T; a?: G<T[]>; b?: G<{ of: T }> } interface H<T> { v: T; a?: H<T[]>; b?: H<{ of: T }> }
 const g = JSON.parse(text) as G<number>; const h: H<number> = g; console.log(h.v);";
@@ -499,6 +554,8 @@ const g = JSON.parse(text) as G<number>; const h: H<number> = g; console.log(h.v
         ("held_2001", false, held(2001)),
         ("deep_100", true, used_as(100)),
         ("deep_101", false, used_as(101)),
+        ("wide_250", true, wide(250)),
+        ("wide_300", false, wide(300)),
         ("grows", false, grows.to_string()),
     ] {
         let module = [(name, unseen, body.as_str())];
@@ -523,6 +580,9 @@ declare const lines: string[];
     let object = "const p: unknown = JSON.parse(text); if (typeof p !== 'object' || p === null) throw new Error('no object');";
     // More items than a JavaScript call takes arguments.
     let items = "1,".repeat(150_000);
+    let chain: String = (0..3000)
+        .map(|i| format!("type C{i} = string | {{ [k: string]: C{} }};", i + 1))
+        .collect();
     let cases: &[(&str, &str, String)] = &[
         ("array_cast", "Todo[]", format!("function f(): Todo[] {{ {array} return p as Todo[]; }}")),
         ("array_returned", "Todo[]", format!("function f(): Todo[] {{ {array} return p; }}")),
@@ -550,6 +610,12 @@ declare const lines: string[];
         ("default_value", "Todo[]", "function f(rows: unknown[] = JSON.parse(text)): number { return (rows as Todo[]).length; } console.log(f());".into()),
         ("in_map", "Todo[]", "const m = new Map<string, unknown[]>(); m.set('a', JSON.parse(text)); console.log((m.get('a') as Todo[]).length);".into()),
         ("assigned_into", "Config", "const c: Config = { todos: [], name: 'a' }; Object.assign(c, JSON.parse(text)); console.log(c.name);".into()),
+        // Issue #373: a type that is another one at every depth, 3,000 types in
+        // one another, and `JSON` with a signature of the program's.
+        ("json_type_that_grows", "G Todo[]", "type G<T> = string | T | { [k: string]: G<T[]> }; const raw = JSON.parse(text) as G<number>; console.log((raw as Todo[]).length);".into()),
+        ("json_type_of_3000", "C0 Todo[]", format!("{chain} type C3000 = string; const raw = JSON.parse(text) as C0; console.log((raw as unknown as Todo[]).length);")),
+        ("parse_declared_again", "Todo[]", "declare global { interface JSON { parse(text: string): unknown } } const { parse } = JSON; console.log((parse(text) as Todo[]).length);".into()),
+        ("assigned_by_name", "Config", "const extend = Object.assign; const c: Config = { todos: [], name: 'a' }; extend(c, JSON.parse(text)); console.log(c.name);".into()),
         ("json_type", "Json Todo[]", "type Json = string | number | boolean | null | Json[] | { [key: string]: Json }; const raw = JSON.parse(text) as Json; console.log((raw as Todo[]).length);".into()),
         ("instance", "Config", "const p: unknown = JSON.parse(text); if (p instanceof Object) console.log((p as Config).name);".into()),
         ("items_of_set", "Todo[]", "const s = new Set<Todo>(JSON.parse(text)); console.log(s.size);".into()),
@@ -4215,6 +4281,44 @@ fn top_level_destructuring_binds_a_constant_for_each_name() {
     );
 }
 
+/// Issue #373: a key that may be any of 500 static fields. A statement that
+/// sets one of them is listed once and not once for each field, which was
+/// 39.9 MB for this program.
+#[test]
+fn a_statement_that_sets_any_static_field_is_listed_once() {
+    let fields: String = (0..500).map(|i| format!("static f{i} = 0;\n")).collect();
+    let sets = "(Sub as any)[k] = 1;\n".repeat(500);
+    let program = read_main(&format!(
+        "class Shop {{\n{fields}}}\nclass Sub extends Shop {{}}\nconst k = process.argv[2] ?? \"f0\";\n{sets}"
+    ));
+    let lines: Vec<u32> = program.unsupported.iter().map(|u| u.line).collect();
+    assert_eq!(lines, (505..1005).collect::<Vec<u32>>());
+    let changed = constants(&program).iter().filter(|c| c.2).count();
+    assert_eq!(changed, 500);
+    let json = serde_json::to_string(&program).unwrap();
+    assert!(json.len() < 1 << 20, "{} bytes", json.len());
+}
+
+/// Issue #373: each of 600 top-level names may be any of 600 static fields.
+/// A link from every name to every field took 20 s.
+#[test]
+fn names_of_any_static_field_are_read_in_time() {
+    let fields: String = (0..600)
+        .map(|i| format!("static f{i} = [{i}];\n"))
+        .collect();
+    let names: String = (0..600)
+        .map(|i| format!("const {{ [k]: b{i} }} = Shop;\n"))
+        .collect();
+    let started = Instant::now();
+    let program = read_main(&format!(
+        "class Shop {{\n{fields}}}\nconst k = (process.argv[2] ?? \"f0\") as keyof typeof Shop;\n{names}Shop.f9.push(1);\nconsole.log(typeof b0, typeof b1);\n"
+    ));
+    let took = started.elapsed();
+    let lines: Vec<u32> = program.unsupported.iter().map(|u| u.line).collect();
+    assert_eq!(lines, (604..1204).collect::<Vec<u32>>());
+    assert!(took < Duration::from_secs(15), "{took:?}");
+}
+
 /// Issue #252: a static field changes also through a name a pattern gives
 /// it, `Object.assign` and the like, and a key or a cast that hides which
 /// field it is: then every one the key may name is state. Each program with
@@ -4274,6 +4378,43 @@ fn static_fields_change_by_whatever_way_they_are_reached() {
         (
             "(Shop as any).items.push(1);\ndelete (Shop as any).count;\n",
             &["Shop.items", "Shop.count"],
+            &[],
+        ),
+        // Any of the fields may have the second name.
+        (
+            "const k = (process.argv[2] ?? \"items\") as \"items\" | \"other\";\nconst { [k]: some } = Shop;\nconst { [k]: more } = Shop;\nShop.other.push(1);\nconsole.log(some.length, more.length);\n",
+            &["Shop.items", "Shop.other"],
+            &[9, 10],
+        ),
+        // Issue #373: by another name, and by a key in a field.
+        (
+            "const { assign } = Object;\nassign(Shop, { count: 5 });\nconst put = Reflect.set;\nput(Shop, \"label\", \"b\");\n",
+            &["Shop.count", "Shop.label"],
+            &[],
+        ),
+        (
+            "globalThis.Object.assign(Shop, { count: 5 });\nObject.assign.call(null, Shop, { label: \"b\" });\nObject.assign.apply(null, [Shop, { items: [] }]);\n",
+            &["Shop.items", "Shop.count", "Shop.label"],
+            &[],
+        ),
+        (
+            "class Setter { key = \"count\"; run(): void { (Shop as any)[this.key] = 5; } }\nnew Setter().run();\n",
+            &every,
+            &[],
+        ),
+        (
+            "class Keys { static readonly NAME = \"count\"; }\n(Shop as any)[Keys.NAME] = 5;\n",
+            &["Shop.count"],
+            &[],
+        ),
+        (
+            "declare global { interface ObjectConstructor { assign(a: object, b: object): object } }\nfunction f(): void { const { assign } = Object; assign(Shop, { count: 5 }); }\nf();\nexport {};\n",
+            &["Shop.count"],
+            &[8, 11],
+        ),
+        (
+            "function assign(a: object, b: object): boolean { return a === b; }\nassign(Shop, { count: 5 });\n",
+            &[],
             &[],
         ),
         (
@@ -6847,6 +6988,695 @@ fn a_kept_function_that_changes_its_copy_is_refused_whoever_made_the_object() {
     assert_eq!(found, expected);
 }
 
+/// Other names of an object that a kept function holds: an element of a list,
+/// what `Object.assign` changes, `this` by the name `self`, a field in a local
+/// name, and `this.add.bind(this)` (issue #232).
+const BY_OTHER_NAMES: &str = r#"interface Row { n: number }
+type Job = () => unknown;
+const jobs: Job[] = [];
+function keep(row: Row): Job { return () => row.n; }
+
+function loop(rows: Row[]): void {
+  for (const row of rows) jobs.push(keep(row)); // refused
+  for (const row of rows) row.n = 5;
+}
+function found(): void {
+  const rows: Row[] = [{ n: 1 }];
+  const one = rows.find((row) => row.n === 1);
+  if (one) jobs.push(keep(one)); // refused
+  rows[0].n = 5;
+}
+function next(): void {
+  const rows: Row[] = [{ n: 1 }];
+  const it = rows[Symbol.iterator]();
+  const { value } = it.next();
+  if (value) jobs.push(keep(value)); // refused
+  rows[0].n = 5;
+}
+function assigned(): void { const row: Row = { n: 1 }; jobs.push(keep(row)); Object.assign(row, { n: 2 }); } // refused
+function inside(): void { const row: Row = { n: 1 }; jobs.push(keepPart({ row, name: "a" })); row.n = 5; } // refused
+function field(): void { const row: Row = { n: 1 }; const adds = new Adds(row); jobs.push(keep(row)); adds.add(); } // refused
+function keepPart(part: { row: Row; name: string }): Job { return () => part.row.n; }
+class Adds { constructor(private row: Row) {} add(): void { this.row.n++; } }
+function before(rows: Row[]): void { for (const row of rows) { row.n = 5; jobs.push(keep(row)); } }
+function name(): void { const row: Row = { n: 1 }; jobs.push(keepName({ row, name: "a" })); row.n = 5; }
+function keepName(part: { row: Row; name: string }): Job { return () => part.name; }
+
+class Shell {
+  n = 0;
+  rows: number[] = [];
+  constructor(readonly name: string) { this.up = this.up.bind(this); }
+  up(): void { this.n++; }
+  add(): void { this.rows.push(1); }
+  hello(): string { return this.name; }
+  bound(): void { jobs.push(this.add.bind(this)); } // refused
+  given(): void { register(this.up.bind(this)); } // refused
+  arrow(): void { const self = this; jobs.push(() => { self.n++; }); } // refused
+  plain(): void { const self = this; jobs.push(function () { return self.n; }); } // refused
+  field(): void { const rows = this.rows; jobs.push(() => rows.length); } // refused
+  part(): void { const { rows } = this; jobs.push(() => rows.length); } // refused
+  fixed(): void { const self = this; jobs.push(() => self.name); }
+  atOnce(): void { this.add.bind(this)(); }
+}
+class Plain { constructor(readonly name: string) {} hello(): string { return this.name; } bound(): void { jobs.push(this.hello.bind(this)); } }
+class Anew { rows: number[] = []; field(): void { const rows = this.rows; jobs.push(() => rows.length); this.rows = []; } }
+function register(job: Job): void { jobs.push(job); }
+
+loop([{ n: 1 }]); found(); next(); assigned(); inside(); field(); before([{ n: 1 }]); name();
+const shell = new Shell("a");
+shell.up(); shell.add(); shell.bound(); shell.given(); shell.arrow(); shell.plain(); shell.field(); shell.part(); shell.fixed(); shell.atOnce();
+new Plain("b").bound(); new Anew().field();
+console.log(jobs.map((job) => job()).join(","), shell.hello());
+"#;
+
+#[test]
+fn a_kept_function_is_refused_by_whatever_name_its_object_changes() {
+    let (found, expected) = refused_lines(BY_OTHER_NAMES);
+    assert_eq!(expected.len(), 12);
+    assert_eq!(found, expected);
+}
+
+/// What a function does counts for its callers also where only the type of a
+/// constant or of a member names it: `const bump: Run = (store) => ..`, and a
+/// method that takes less than its type gives (issue #232).
+#[test]
+fn functions_named_by_a_type_change_and_throw_for_their_callers() {
+    let types = "interface Store { n: number }\ntype Run = (store: Store) => void;\ninterface Command { run: (store: Store, args: string[]) => void; help: string }\n";
+    for (callee, call) in [
+        (
+            r#"const bump: Run = (store) => { store.n++; if (store.n > 3) throw new Error("big"); };"#,
+            r#"bump(store)"#,
+        ),
+        (
+            r#"const bump: Run = function (store) { store.n++; if (store.n > 3) throw new Error("big"); };"#,
+            r#"bump(store)"#,
+        ),
+        (
+            r#"const all: Record<string, Command> = { bump: { run(store) { store.n++; if (store.n > 3) throw new Error("big"); }, help: "" } };"#,
+            r#"all["bump"].run(store, [])"#,
+        ),
+        (
+            r#"const command: Command = { run(store) { store.n++; if (store.n > 3) throw new Error("big"); }, help: "" };"#,
+            r#"command.run(store, [])"#,
+        ),
+    ] {
+        let source = format!(
+            "{types}{callee}\nfunction use(store: Store): void {{ {call}; }}\nconst store: Store = {{ n: 0 }};\nuse(store);\nconsole.log(store.n);\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.ts"), &source).unwrap();
+        let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+        let user = function(&program, "main.ts", "use");
+        assert_eq!(
+            (user.params[0].mutated, user.throws),
+            (true, true),
+            "{source}"
+        );
+    }
+}
+
+/// Objects that two places hold: a top-level value or an argument that gets
+/// into a field, and what a function gives inside an object or an array or
+/// from a member. In Rust each place has a value of its own, so a change by
+/// one name is missing in the other (issue #272).
+const HELD_TWICE: &str = r##"interface Store { items: string[] }
+class Repo { rows: number[] = []; add(n: number): void { this.rows.push(n); } }
+class Service { constructor(private repo: Repo) {} add(n: number): void { this.repo.add(n); } }
+
+// A top-level value that a first value, a constructor or an argument keeps.
+class Logger {
+  lines: string[] = [];
+  private static one = new Logger();
+  static getInstance(): Logger { return Logger.one; }
+  log(s: string): void { this.lines.push(s); }
+}
+class Logged { private logger = Logger.getInstance(); run(): void { this.logger.log("run"); } } // shared
+new Logged().run();
+console.log(Logger.getInstance().lines.length);
+
+const byField: Store = { items: [] };
+class Adds { private store: Store; constructor() { this.store = byField; } add(s: string): void { this.store.items.push(s); } } // shared
+new Adds().add("a");
+console.log(byField.items.length);
+
+const byName: Store = { items: [] };
+class Sizes { private store: Store; constructor() { this.store = byName; } size(): number { return this.store.items.length; } } // shared
+const sizes = new Sizes();
+byName.items.push("a");
+console.log(sizes.size());
+
+const byKey: Store = { items: [] };
+class Odd { "\uD800": Store; constructor(store: Store) { this["\uD800"] = store; } size(): number { return this["\uD800"].items.length; } }
+const odd = new Odd(byKey); // shared
+byKey.items.push("a");
+console.log(odd.size());
+
+const given: Store = { items: [] };
+class Given { constructor(private store: Store) {} add(s: string): void { this.store.items.push(s); } }
+new Given(given).add("a"); // shared
+console.log(given.items.length);
+
+// An object of a function that two others get, or that it uses itself later.
+class Writer { constructor(private repo: Repo) {} write(n: number): void { this.repo.add(n); } }
+class Reader { constructor(private repo: Repo) {} count(): number { return this.repo.rows.length; } }
+function twoHolders(): void {
+  const repo = new Repo();
+  const writer = new Writer(repo); // shared
+  const reader = new Reader(repo); // shared
+  writer.write(1);
+  console.log(reader.count());
+}
+function usedAfter(): void { const repo = new Repo(); new Service(repo).add(1); console.log(repo.rows.length); } // shared
+function make(repo: Repo): Service { return new Service(repo); }
+function throughFunction(): void { const repo = new Repo(); make(repo).add(1); console.log(repo.rows.length); } // shared
+class Counter { n = 0; up(): void { this.n++; } }
+class User { constructor(private counter: Counter) {} go(): number { this.counter.up(); return this.counter.n; } }
+function inLoop(): void {
+  const counter = new Counter();
+  const users: User[] = [];
+  for (const _ of [1, 2]) users.push(new User(counter)); // shared
+  for (const user of users) console.log(user.go());
+}
+class App {
+  private repo = new Repo();
+  private service: Service;
+  constructor() { const repo = this.repo; this.service = new Service(repo); } // shared
+  run(): void { this.service.add(1); console.log(this.repo.rows.length); }
+}
+interface Task { done: boolean }
+class View { constructor(private task: Task) {} show(): string { return this.task.done ? "x" : "-"; } }
+function element(): void {
+  const tasks: Task[] = [{ done: false }];
+  const views = tasks.map((task) => new View(task)); // shared
+  tasks[0].done = true;
+  console.log(views.map((view) => view.show()).join(""));
+}
+interface Deps { repo: Repo; name: string }
+class WithDeps { private repo: Repo; constructor({ repo }: Deps) { this.repo = repo; } add(n: number): void { this.repo.add(n); } }
+function options(): void { const repo = new Repo(); new WithDeps({ repo, name: "a" }).add(1); console.log(repo.rows.length); } // shared
+interface Context { args: string[]; lines: string[] }
+function fill(context: Context): void { for (const arg of context.args) context.lines.push(arg); }
+function changedByCallee(): void { const lines: string[] = []; fill({ args: ["a"], lines }); console.log(lines.length); } // shared
+
+// What a function in a member gives, and what is inside a result.
+class Box { store: Store = { items: [] }; get = (): Store => this.store; open() { return { items: this.store.items }; } } // shared
+const box = new Box();
+box.get().items.push("a"); // shared
+console.log(box.store.items.length);
+box.open().items.push("a");
+console.log(box.store.items.length);
+const inApi: Store = { items: [] };
+const api = { get: (): Store => inApi };
+api.get().items.push("a"); // shared
+console.log(inApi.items.length);
+const inside: Store = { items: [] };
+function open(): { store: Store; n: number } { return { store: inside, n: 1 }; } // shared
+const { store: got } = open();
+got.items.push("a");
+console.log(inside.items.length);
+const listed: Store = { items: [] };
+function pair(): [Store, number] { return [listed, 1]; }
+const [first] = pair(); // shared
+first.items.push("a");
+console.log(listed.items.length);
+function state() {
+  const kept: Store = { items: [] };
+  return { kept, add: (s: string): void => { kept.items.push(s); } }; // shared
+}
+const made = state();
+made.add("a");
+console.log(made.kept.items.length);
+
+twoHolders(); usedAfter(); throughFunction(); inLoop(); new App().run(); element(); options(); changedByCallee();
+"##;
+
+/// The same with one of the places alone in use after the change, with
+/// nothing changed, and with an object by its interface, which is one object.
+const HELD_ONCE: &str = r##"interface Config { name: string; tags: string[] }
+class Store { rows: number[] = []; add(n: number): void { this.rows.push(n); } }
+class App { constructor(private store: Store) {} run(): void { this.store.add(1); console.log(this.store.rows.length); } }
+const top = new Store();
+top.add(5);
+new App(top).run();
+function handedOver(): void { const store = new Store(); store.add(0); const app = new App(store); app.run(); }
+
+class Single {
+  private static one: Single | null = null;
+  rows: number[] = [];
+  static get(): Single { if (!Single.one) Single.one = new Single(); return Single.one; }
+  add(n: number): void { this.rows.push(n); }
+}
+class Holder { private single = Single.get(); run(): void { this.single.add(1); console.log(this.single.rows.length); } }
+new Holder().run();
+
+const config: Config = { name: "a", tags: [] };
+for (const arg of process.argv.slice(2)) config.tags.push(arg);
+class Names { constructor(private config: Config) {} show(): string { return this.config.name; } }
+class Tags { constructor(private config: Config) {} show(): number { return this.config.tags.length; } }
+console.log(new Names(config).show(), new Tags(config).show(), config.name);
+const readers = { get: (): Config => config, tags: (): string[] => [...config.tags] };
+readers.tags().push("b");
+console.log(readers.get().tags.length, config.tags.length);
+
+interface Sink { put(s: string): void; count(): number }
+class Memory implements Sink { lines: string[] = []; put(s: string): void { this.lines.push(s); } count(): number { return this.lines.length; } }
+class Puts { constructor(private sink: Sink) {} run(): void { this.sink.put("a"); } }
+class Counts { constructor(private sink: Sink) {} run(): void { console.log(this.sink.count()); } }
+function byInterface(): void { const sink: Sink = new Memory(); new Puts(sink).run(); new Counts(sink).run(); }
+
+class Item { constructor(public value: number, public next: Item | null = null) {} }
+class List {
+  private head: Item | null = null;
+  push(value: number): void { const item = new Item(value, this.head); this.head = item; }
+  reverse(): void { let prev: Item | null = null; let at = this.head; while (at) { const next = at.next; at.next = prev; prev = at; at = next; } this.head = prev; }
+}
+const list = new List(); list.push(1); list.push(2); list.reverse();
+
+interface State { log: string[]; config: Config }
+class Shows { constructor(private config: Config) {} show(): string { return this.config.name; } }
+function otherPart(): void { const state: State = { log: [], config: { name: "a", tags: [] } }; const shows = new Shows(state.config); state.log.push("x"); console.log(shows.show(), state.log.length); }
+
+interface Task { name: string; done: boolean }
+class View { constructor(private task: Task) {} finish(): void { this.task.done = true; } show(): string { return this.task.name + this.task.done; } }
+function views(): void {
+  const all: View[] = [];
+  for (const task of [{ name: "a", done: true }]) { task.done = false; all.push(new View(task)); }
+  for (const view of all) { view.finish(); console.log(view.show()); }
+}
+class Report { private rows: number[] = []; add(n: number): void { this.rows.push(n); } done(): { rows: number[]; total: number } { return { rows: this.rows, total: this.rows.length }; } }
+const report = new Report(); report.add(1);
+const { rows, total } = report.done();
+console.log(rows.join(","), total);
+interface Shape { width: number; lines: string[] }
+function render({ width, lines }: Shape): string { return lines.map((line) => line.padEnd(width)).join("|"); }
+function rendered(): void { const lines: string[] = []; lines.push("a"); console.log(render({ width: 3, lines })); lines.push("b"); console.log(render({ width: 3, lines }), lines.length); }
+interface Tree { name: string; kids: Tree[] }
+class Label { constructor(private tree: Tree) {} text(): string { return this.tree.name; } }
+function walk(tree: Tree): string {
+  const top: Tree = { name: "", kids: [] };
+  tree.kids.forEach((kid) => { top.name += walk(kid); });
+  const label = new Label(top);
+  return label.text() + tree.name;
+}
+handedOver(); byInterface(); otherPart(); views(); rendered();
+console.log(walk({ name: "a", kids: [{ name: "b", kids: [] }] }));
+"##;
+
+/// The same by what runs after what: code further down does not run after a
+/// `return`, a `throw`, a `break` or `process.exit`, nor one branch after the
+/// other. `finally`, a `case` below and the next round of a loop do.
+const ONE_AFTER_THE_OTHER: &str = r##"class View { constructor(readonly rows: string[]) {} size(): number { return this.rows.length; } }
+class Failed extends Error { constructor(readonly rows: string[]) { super("failed"); } }
+interface Box { rows: string[] }
+const words = process.argv.slice(2);
+const later: (() => number)[] = [];
+function on(rows: string[]): void { later.push(() => rows.length); }
+function told(box: Box): void { console.log(box.rows.length); }
+
+function inFinally(): Box { const rows: string[] = []; try { return { rows }; } finally { rows.push("a"); } } // shared
+function inCatch(): number { const rows: string[] = []; const all: View[] = []; try { all.push(new View(rows)); JSON.parse(words[0]); } catch { rows.push("a"); } return all[0].size(); } // shared
+function nextRound(): number { const rows: string[] = []; const all: View[] = []; for (const w of words) { rows.push(w); all.push(new View(rows)); } return all[0].size(); } // shared
+function byContinue(): number { const rows: string[] = []; const all: View[] = []; for (const w of words) { if (w === "a") { all.push(new View(rows)); continue; } rows.push(w); } return all[0].size(); } // shared
+function outerRound(): number { const rows: string[] = []; const all: View[] = []; next: for (const w of words) { for (const c of w) { if (c === "a") { all.push(new View(rows)); continue next; } } rows.push(w); } return all[0].size(); } // shared
+function afterBreak(): number { const rows: string[] = []; const all: View[] = []; for (const w of words) { if (w === "a") { all.push(new View(rows)); break; } } rows.push("z"); return all[0].size(); } // shared
+function nextCase(k: number): number { const rows: string[] = []; const all: View[] = []; switch (k) { case 1: all.push(new View(rows)); case 2: rows.push("a"); break; default: } return all[0].size(); } // shared
+function eachRound(): number { const rows: string[] = []; const all: View[] = []; words.forEach((w) => { rows.push(w); all.push(new View(rows)); }); return all[0].size(); } // shared
+function leavesRound(): number { const rows: string[] = []; const all: View[] = []; words.forEach((w) => { if (w === "a") { all.push(new View(rows)); return; } rows.push(w); }); return all[0].size(); } // shared
+function doRound(): number { const rows: string[] = []; const all: View[] = []; do { rows.push("a"); all.push(new View(rows)); } while (rows.length < 3); return all[0].size(); } // shared
+function belowIf(): number { const rows: string[] = []; const view = new View(rows); if (words.length > 9) return 0; rows.push("a"); return view.size(); } // shared
+function inHead(): number { const all: View[] = []; for (const box = new View([]); box.size() < 3; box.rows.push("a")) all.push(new View(box.rows)); return all[0].size(); } // shared
+function caught(): number { const rows: string[] = []; try { throw new Failed(rows); } catch (e) { rows.push("a"); return (e as Failed).rows.length; } } // shared
+function keptInRound(): void { const rows: string[] = []; words.forEach((w) => { rows.push(w); on(rows); }); } // shared
+function keptInTry(): number { const rows: string[] = []; try { on(rows); return 1; } finally { rows.push("a"); } } // shared
+
+function atReturn(): Box { const rows: string[] = []; for (const w of words) { if (w === "") return { rows }; rows.push(w); } return { rows }; }
+function atThrow(): Box { const rows: string[] = []; for (const w of words) { if (w === "") throw new Failed(rows); rows.push(w); } return { rows }; }
+function atBreak(): number { const rows: string[] = []; let view = new View([]); for (const w of words) { if (w === "a") { view = new View(rows); break; } rows.push(w); } return view.size(); }
+function atExit(): number { const rows: string[] = []; for (const w of words) { if (w === "") { told({ rows }); process.exit(1); } rows.push(w); } return rows.length; }
+function inElse(k: number): number { const rows: string[] = []; let view = new View([]); if (k === 1) { view = new View(rows); } else { rows.push("a"); } return view.size() + rows.length; }
+function byCase(k: number): number { const rows: string[] = []; let view = new View([]); switch (k) { case 1: view = new View(rows); break; case 2: rows.push("a"); break; default: } return view.size() + rows.length; }
+function eitherSide(k: number): number { const rows: string[] = []; const view = k === 1 ? new View(rows) : rows.push("a"); return typeof view === "number" ? rows.length : view.size(); }
+function endless(): Box { const rows: string[] = []; while (true) { rows.push("a"); if (rows.length > 3) return { rows }; } }
+function innerLoop(): Box { const rows: string[] = []; for (const w of words) { for (const c of w) { if (c === "a") return { rows }; } rows.push(w); } return { rows }; }
+function inTry(): Box { const rows: string[] = []; for (const w of words) { try { if (w === "") return { rows }; } catch { return { rows: [] }; } rows.push(w); } return { rows }; }
+function givenInTry(): Box { const rows: string[] = []; for (const w of words) { try { if (w === "") return { rows }; } catch { rows.push("bad"); } rows.push(w); } return { rows }; }
+function warned(): Box { const rows: string[] = []; try { JSON.parse(words[0]); return { rows }; } catch { rows.push("bad"); } return { rows }; }
+function keptAtReturn(): number { const rows: string[] = []; for (const w of words) { if (w === "") { on(rows); return 1; } rows.push(w); } return 0; }
+function keptAfterEach(): void { const rows: string[] = []; words.forEach((w) => { rows.push(w); }); on(rows); }
+
+// Changed in a callback, and used in a method that many call.
+function inEach(): number { const rows: string[] = []; const all: View[] = []; words.forEach((w) => { all.push(new View(rows)); rows.push(w); }); return all[0].size(); } // shared
+function byEach(): number { const rows: string[] = []; const all: View[] = []; for (const w of words) all.push(new View(rows)); words.forEach((w) => { rows.push(w); }); return all[0].size(); } // shared
+
+// A method in a member that gives back what it is given, and a new array.
+class Store { rows: string[] = []; n = 0; }
+const pass = { get: (store: Store): Store => store };
+function throughMember(): number { const store = new Store(); pass.get(store).n = 1; return store.n; } // shared
+function fresh(): number { pass.get(new Store()).n = 1; return pass.get(new Store()).n; }
+const one = new Store();
+function listed(): Store[] { return [one]; }
+function first(): number { listed()[0].n = 1; return one.n; } // shared
+function longer(): number { const all = listed(); all.push(new Store()); return all.length + one.n; }
+
+// What `...game` has put there already, text for a parameter of any type, and
+// the options of a library call.
+interface Game { id: number; kills: string[] }
+function addKill(games: Game[], name: string): void { const kills = games[games.length - 1].kills; kills.push(name); games[games.length - 1] = { ...games[games.length - 1], kills }; }
+function count(): number { const games: Game[] = [{ id: 1, kills: [] }]; addKill(games, "a"); addKill(games, "b"); return games[0].kills.length; }
+function withKills(from: Game[], to: Game): Game { const kills = from[0].kills; return { ...to, kills }; }
+function ofOther(): number { const games: Game[] = [{ id: 1, kills: [] }, { id: 2, kills: [] }]; const next = withKills(games, games[1]); games[0].kills.push("a"); return next.kills.length; } // shared
+class Param { constructor(readonly value: any, readonly type: string) {} show(): string { return `${this.value} ${this.type}`; } }
+function text(): string { let name = "a"; const param = new Param(name, "text"); name += "b"; return param.show() + name; }
+function define(on: object, key: string, value: string[]): void { Object.defineProperty(on, key, { value, enumerable: true }); }
+function defined(): number { const rows: string[] = []; const by: Record<string, string[]> = {}; define(by, "rows", rows); Object.getOwnPropertyDescriptor(by, "other")?.value.push("a"); return rows.length; }
+
+console.log(inFinally(), inCatch(), nextRound(), byContinue(), outerRound(), afterBreak(), nextCase(1), eachRound(), leavesRound(), doRound(), belowIf(), inHead(), caught(), keptInRound(), keptInTry());
+console.log(atReturn(), atThrow(), atBreak(), atExit(), inElse(1), byCase(1), eitherSide(1), endless(), innerLoop(), inTry(), givenInTry(), warned(), keptAtReturn(), keptAfterEach());
+console.log(inEach(), byEach(), throughMember(), fresh(), first(), longer(), count(), ofOther(), text(), defined(), later.length);
+"##;
+
+/// The same where a function gives the object to a caller that nothing tells
+/// who calls it. The code of the function before its `return` has run by
+/// then; a field, a top-level variable or a function that has the object too
+/// is used later. `undefined`, `NaN` and text are no objects.
+const GIVEN_TO_THE_CALLER: &str = r##"interface Args { files: string[]; extra: string[] | undefined; least: number[] | number }
+function args(argv: string[]): Args { return { files: argv.slice(1), extra: argv.length > 3 ? [] : undefined, least: argv.length > 4 ? [] : NaN }; }
+function told(): void { const given = args(process.argv); given.extra?.push("a"); if (Array.isArray(given.least)) given.least.push(1); if (given.files[0] === undefined || Number.isNaN(NaN)) console.log("none"); }
+class Rows { constructor(readonly rows: string[] | undefined) {} add(): void { this.rows?.push("a"); } }
+function named(undefined: string[]): number { const box = new Rows(undefined); box.add(); return undefined.length; } // shared
+function maybe(): number { const rows: string[] = []; const box = new Rows(process.argv.length > 2 ? rows : undefined); box.add(); return rows.length; } // shared
+
+interface Table { schema?: string; list: string | string[]; rows: string[] }
+const none: any = undefined;
+class Named { constructor(readonly schema: any, readonly list: any) {} text(): string { return `${this.schema}`; } size(): number { return this.list.length; } }
+function schemaOf(table: Table): Named { return new Named(table.schema ?? none, 0); }
+function listOf(table: Table): Named { return new Named("", table.list); }
+function add(table: Table, key: "rows"): void { table[key].push("a"); }
+class Titled { title: string; constructor(from: any) { this.title = from.list; } text(): string { return this.title; } }
+function ofField(): void { const table: Table = { list: "", rows: [] }; const from = new Titled(table); table.list = "b"; console.log(from.text()); }
+function ofText(): void { const table: Table = { list: "", rows: [] }; const from = schemaOf(table); add(table, "rows"); console.log(from.text(), table.rows.length); }
+function ofList(): void { const table: Table = { list: ["a"], rows: [] }; const from = listOf(table); (table.list as string[]).push("b"); console.log(from.size()); } // shared
+
+interface Page { lines: string[]; size: number }
+function page(): Page { const lines: string[] = []; lines.push("a"); return { lines, size: lines.length }; }
+function pair(): [string[], number] { const lines: string[] = []; ["a"].forEach((line) => { lines.push(line); }); return [lines, lines.length]; }
+interface Sized { lines: string[]; size: () => number }
+function sized(): Sized { const lines: string[] = []; return { lines, size: () => lines.length }; } // shared
+function counted(): Page { const lines: string[] = []; return { lines, size: lines.push("a") }; } // shared
+let last: string[] = [];
+let lastSize = 0;
+function atTop(): Page { const lines: string[] = []; last = lines; return { lines, size: 1 }; } // shared
+function sizeAtTop(): Page { const lines: string[] = []; lastSize = lines.length; return { lines, size: 1 }; }
+let lastPair: string[] = [];
+function pairAtTop(): [string[], number] { const lines: string[] = []; lastPair = lines; return [lines, 1]; }
+class Reader {
+  kept: string[] = [];
+  other: string[] = [];
+  page(): Page { const lines: string[] = []; this.kept = lines; return { lines, size: 1 }; } // shared
+  pair(): [string[], number] { const lines: string[] = []; this.other = lines; return [lines, 1]; }
+}
+const reader = new Reader();
+
+class Keep { constructor(readonly kept: string[]) {} count(): number { return this.kept.length; } }
+function same({ rows }: { rows: string[] }): [string[], number] { return [rows, 1]; }
+const commands: Record<string, () => void> = {
+  before: () => {
+    const [lines] = pair(); // shared
+    const keep = new Keep(lines); // shared
+    lines.push("b"); console.log(keep.count());
+  },
+  after: () => { const [lines] = pair(); lines.push("b"); const keep = new Keep(lines); console.log(keep.count()); },
+  twoNew: () => { const [a] = pair(); const [b] = pair(); const keep = new Keep(a); b.push("b"); console.log(keep.count()); },
+  twoOfOne: () => {
+    const rows: string[] = [];
+    const [a] = same({ rows });
+    const [b] = same({ rows }); // shared
+    const keep = new Keep(a);
+    b.push("b"); console.log(keep.count());
+  },
+  page: () => { const one = page(); one.lines.push("b"); console.log(one.lines.length, one.size); },
+  pair: () => { const [lines] = pair(); lines.push("b"); console.log(lines.length); },
+  sized: () => { const one = sized(); one.lines.push("b"); console.log(one.size()); },
+  counted: () => { const one = counted(); console.log(one.lines.length, one.size); },
+  atTop: () => { const one = atTop(); one.lines.push("b"); console.log(last.length); },
+  sizeAtTop: () => { const one = sizeAtTop(); one.lines.push("b"); console.log(lastSize); },
+  pairAtTop: () => { const [lines] = pairAtTop(); lines.push("b"); console.log(lastPair.length); }, // shared
+  kept: () => { const one = reader.page(); one.lines.push("b"); console.log(reader.kept.length); },
+  other: () => { const [lines] = reader.pair(); lines.push("b"); console.log(reader.other.length); }, // shared
+};
+told(); ofField(); ofText(); ofList();
+console.log(named([]), maybe());
+commands[process.argv[2]]();
+"##;
+
+/// An array that a method makes has the same objects in it: a change of one is
+/// seen where it is kept, one of the array itself is not. Neither is one of an
+/// object that `map` has made.
+const IN_A_NEW_LIST: &str = r##"class Item { n = 0; tags: string[] = []; }
+class View { constructor(readonly item: Item) {} text(): string { return JSON.stringify(this.item); } }
+class Shelf {
+  items: Item[] = [new Item(), new Item()];
+  sorted(): void { const view = new View(this.items[0]); const rows = this.items.filter((i) => i.n > 0); rows.sort((a, b) => a.n - b.n); console.log(view.text()); }
+  set(): void { const view = new View(this.items[0]); const rows = [...this.items]; rows[0] = new Item(); rows.length = 1; console.log(view.text()); }
+  inOne(): void { const view = new View(this.items[0]); this.items.slice().sort((a, b) => a.n - b.n).push(new Item()); console.log(view.text()); }
+  copied(): void { const view = new View(this.items[0]); const rows = this.items.map((i) => ({ ...i })); rows[0].n = 1; for (const row of rows) row.n += 1; console.log(view.text(), rows.length); }
+}
+class Store {
+  items: Item[] = [new Item(), new Item()];
+  changed(): void { const view = new View(this.items[0]); const rows = this.items.filter((i) => i.n > 0); rows[0].n = 1; console.log(view.text()); } // shared
+  tagged(): void { const view = new View(this.items[0]); const rows = this.items.map((i) => ({ ...i })); rows[0].tags.push("a"); console.log(view.text()); } // shared
+  inSort(): void { const first = this.items[0]; const view = new View(first); const all = this.items.sort((a, b) => a.n - b.n); all[0].n = 1; console.log(view.text()); } // shared
+  either(n: number): void { const view = new View(this.items[0]); const rows = n > 0 ? this.items.slice() : []; for (const row of rows) row.n = n; console.log(view.text()); } // shared
+}
+function sorted(items: Item[]): void { const view = new View(items[0]); const rows = items.slice(); rows.sort((a, b) => a.n - b.n); rows.push(new Item()); console.log(view.text()); }
+function copied(items: Item[]): void { const view = new View(items[0]); const rows = items.map((i) => ({ n: i.n })); rows[0].n = 1; console.log(view.text(), rows.length); }
+function changed(items: Item[]): void { const view = new View(items[0]); const rows = items.slice(); rows[0].n = 1; console.log(view.text()); } // shared
+function spread(items: Item[], more: Item[]): void { const view = new View(items[0]); for (const item of [...items, ...more]) item.n = 1; console.log(view.text()); } // shared
+function listed(items: Item[]): void { const view = new View(items[0]); for (const item of [items[0], items[1]]) item.n = 1; console.log(view.text()); } // shared
+function chained(items: Item[]): void { const view = new View(items[0]); items.filter((i) => i.n > 0).forEach((i) => { i.n = 1; }); console.log(view.text()); } // shared
+function tags(items: Item[]): void { const view = new View(items[0]); const lists = items.map((i) => i.tags); lists[0].push("a"); console.log(view.text()); } // shared
+function kept(items: Item[]): void { const rows = items.concat([]); const view = new View(rows[0]); items[0].n = 1; console.log(view.text()); } // shared
+const [shelf, store] = [new Shelf(), new Store()];
+shelf.sorted(); shelf.set(); shelf.inOne(); shelf.copied();
+store.changed(); store.tagged(); store.inSort(); store.either(1);
+for (const run of [sorted, copied, changed, listed, chained, tags, kept]) run([new Item(), new Item()]);
+spread([new Item()], []);
+"##;
+
+/// A method runs where it is called on an interface or on a class above its
+/// own, by a name that only the run knows, and where the language calls it. One
+/// that such a call runs only before the object is held changes nothing in it.
+const CALLED_BY_A_TYPE: &str = r##"interface Step { run(): void }
+interface Sized { size(): number }
+interface First { begin(): void }
+class Repo { rows: number[] = []; add(n: number): void { this.rows.push(n); } }
+class Service implements Sized { constructor(private repo: Repo) {} size(): number { return this.repo.rows.length; } }
+class Text { constructor(private repo: Repo) {} toString(): string { return "rows=" + this.repo.rows.length; } }
+class Json { constructor(private repo: Repo) {} toJSON(): unknown { return { n: this.repo.rows.length }; } }
+class Value { constructor(private repo: Repo) {} valueOf(): number { return this.repo.rows.length; } }
+class Rows { constructor(private repo: Repo) {} *[Symbol.iterator](): Generator<number> { for (const n of this.repo.rows) yield n; } }
+class Add implements Step { constructor(private repo: Repo) {} run(): void { this.repo.add(1); } }
+class Base { go(): void {} }
+class Grow extends Base { constructor(private repo: Repo) { super(); } go(): void { this.repo.add(1); } }
+interface Plugin { [name: string]: any; id: string; more?(): void }
+class More implements Plugin { [name: string]: any; id = "more"; constructor(private repo: Repo) {} more(): void { this.repo.add(1); } }
+class Steps {
+  private at = 0;
+  constructor(private repo: Repo) {}
+  next(): IteratorResult<number> { return this.at < this.repo.rows.length ? { done: false, value: this.repo.rows[this.at++] } : { done: true, value: undefined }; }
+  [Symbol.iterator](): Steps { return this; }
+}
+const early = new Repo();
+class Begin implements First { begin(): void { early.add(1); } }
+function before(): void { const first: First = new Begin(); first.begin(); const service = new Service(early); console.log(service.size()); }
+function idle(repo: Repo): void { const sized: Sized = new Service(repo); const text = new Text(repo); console.log(sized.size(), `${text}`); }
+function changes(repo: Repo): void {
+  const steps: Record<string, Step> = { add: new Add(repo) }; // shared
+  steps["add"].run(); console.log(repo.rows.length);
+}
+function above(repo: Repo): void {
+  const step: Base = new Grow(repo); // shared
+  step.go(); console.log(repo.rows.length);
+}
+function byKey(repo: Repo, name: string): void {
+  const plugins: Plugin[] = [new More(repo)]; // shared
+  for (const plugin of plugins) { const run = plugin[name]; if (run) run.call(plugin); }
+  console.log(repo.rows.length);
+}
+function uses(repo: Repo): void { const sized: Sized = new Service(repo); repo.add(1); console.log(sized.size()); } // shared
+function text(repo: Repo): void { const row = new Text(repo); repo.add(1); console.log(`${row}`); } // shared
+function json(repo: Repo): void { const row = new Json(repo); repo.add(1); console.log(JSON.stringify(row)); } // shared
+function value(repo: Repo): void { const row = new Value(repo); repo.add(1); console.log(+row); } // shared
+function all(repo: Repo): void { const rows = new Rows(repo); repo.add(1); for (const n of rows) console.log(n); } // shared
+function steps(repo: Repo): void { const rows = new Steps(repo); repo.add(1); for (const n of rows) console.log(n); } // shared
+before();
+byKey(new Repo(), "more");
+for (const run of [idle, changes, above, uses, text, json, value, all, steps]) run(new Repo());
+"##;
+
+/// A `forEach` or a `map` that the program has written may call its function
+/// more than once, or later.
+const A_FOREACH_OF_ITS_OWN: &str = r##"class Repo { rows: string[] = []; }
+class View { constructor(readonly repo: Repo) {} size(): number { return this.repo.rows.length; } }
+class Bag { items = ["a", "b"]; forEach(fn: (s: string) => void): void { for (const s of this.items) fn(s); } }
+class Later { kept: (() => void)[] = []; map(fn: () => void): void { this.kept.push(fn); } run(): void { for (const fn of this.kept) fn(); } }
+function read(bag: Bag, repo: Repo): void { const view = new View(repo); bag.forEach((s) => { console.log(s, view.size()); }); }
+function each(bag: Bag, repo: Repo): void {
+  const all: View[] = [];
+  bag.forEach((s) => { repo.rows.push(s); all.push(new View(repo)); }); // shared
+  console.log(all[0].size());
+}
+function twice(later: Later): void {
+  const repo = new Repo();
+  const view = new View(repo); // shared
+  later.map(() => { console.log(view.size()); });
+  later.map(() => { repo.rows.push("a"); });
+  later.run();
+  later.run();
+}
+read(new Bag(), new Repo());
+each(new Bag(), new Repo());
+twice(new Later());
+"##;
+
+#[test]
+fn an_object_that_two_places_hold_is_refused_where_one_changes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut stops = Vec::new();
+    for source in [
+        HELD_TWICE,
+        HELD_ONCE,
+        ONE_AFTER_THE_OTHER,
+        GIVEN_TO_THE_CALLER,
+        IN_A_NEW_LIST,
+        CALLED_BY_A_TYPE,
+        A_FOREACH_OF_ITS_OWN,
+    ] {
+        fs::write(dir.path().join("main.ts"), source).unwrap();
+        let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+        let found: Vec<(usize, String)> = program
+            .unsupported
+            .iter()
+            .map(|u| (u.line as usize, u.construct.clone()))
+            .filter(|(_, construct)| {
+                construct.starts_with(SHARED_OUTSIDE_V1)
+                    || construct.starts_with(CALLBACK_OUTSIDE_V1)
+            })
+            .collect();
+        let expected: Vec<usize> = (1..)
+            .zip(source.lines())
+            .filter(|(_, line)| line.ends_with("// shared"))
+            .map(|(n, _)| n)
+            .collect();
+        let lines: Vec<usize> = found.iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, expected, "{found:?}");
+        stops.push(found);
+    }
+    assert_eq!(
+        stops.iter().map(Vec::len).collect::<Vec<_>>(),
+        [20, 0, 20, 12, 10, 9, 2]
+    );
+    assert_eq!(
+        stops[0][0].1,
+        "shared object outside the v1 range (Logger.getInstance() is also Logged.logger)"
+    );
+    assert_eq!(
+        stops[0].last().unwrap().1,
+        "shared object outside the v1 range (kept is also kept)"
+    );
+}
+
+/// The code at the top of a file runs once, that of the file that makes an
+/// object before that of one that imports it. What is held in one file and
+/// changed in another ended the frontend in a `TypeError`.
+#[test]
+fn an_object_held_in_one_file_and_changed_in_another_is_refused() {
+    let types = "export interface Store { n: number; title: string }\n";
+    let store = "export const store: Store = { n: 0, title: \"list\" };\n";
+    let keep = "export const kept: (() => number)[] = [];\nfunction keep(s: Store): void { kept.push(() => s.n); }\nkeep(store);\nexport function show(): void { for (const each of kept) console.log(each()); }\n";
+    let import = "import { store, type Store } from \"./a\";\n";
+    let long: String = (0..9)
+        .map(|i| format!("const line{i} = \"what comes after it is further down in its file\";\n"))
+        .collect();
+    let show = "import { show } from \"./b\";\n";
+    for (a, b, main, stops) in [
+        // Held in `a.ts` or in `b.ts`, then changed in `main.ts`.
+        (
+            format!("{types}{store}{keep}{long}"),
+            "export { show } from \"./a\";\n".to_owned(),
+            format!("{import}{show}{long}store.n += 1;\nshow();\n"),
+            1,
+        ),
+        (
+            format!("{types}{store}"),
+            format!("{import}{keep}{long}"),
+            format!("{import}{show}{long}store.n += 1;\nshow();\n"),
+            1,
+        ),
+        // Another field changes.
+        (
+            format!("{types}{store}"),
+            format!("{import}{keep}{long}"),
+            format!("{import}{show}{long}store.title = \"\";\nshow();\n"),
+            0,
+        ),
+        // The file that makes it has changed it before `b.ts` holds it.
+        (
+            format!("{types}{store}{long}store.n += 1;\n"),
+            format!("{import}{keep}"),
+            format!("{show}show();\n"),
+            0,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [("a.ts", &a), ("b.ts", &b), ("main.ts", &main)] {
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+        let found = (program.unsupported.iter())
+            .filter(|u| u.construct.starts_with(CALLBACK_OUTSIDE_V1))
+            .count();
+        assert_eq!(found, stops, "{a}\n{b}\n{main}");
+    }
+}
+
+/// Where the entry point reaches no such code it is a note, and a change that
+/// nothing runs is none.
+#[test]
+fn an_object_that_two_places_hold_is_a_note_where_nothing_runs_that() {
+    let classes = "class Repo { rows: number[] = []; add(n: number): void { this.rows.push(n); } }\nclass Service { constructor(private repo: Repo) {} size(): number { return this.repo.rows.length; } }\n";
+    let note = "두 곳에 담겨 바뀌는 객체(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다";
+    for (rest, stops, notes) in [
+        (
+            "export function build(): number { const repo = new Repo(); const service = new Service(repo); repo.add(1); return service.size(); }\n",
+            0,
+            vec![format!("main.ts:3: repo: {note}")],
+        ),
+        (
+            "const repo = new Repo();\nconst service = new Service(repo);\nexport function never(): void { repo.add(1); }\nconsole.log(service.size());\n",
+            0,
+            vec![],
+        ),
+        (
+            "const repo = new Repo();\nconst service = new Service(repo);\nfunction add(): void { repo.add(1); }\nadd();\nconsole.log(service.size());\n",
+            1,
+            vec![],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.ts"), format!("{classes}{rest}")).unwrap();
+        let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+        let found = program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.starts_with(SHARED_OUTSIDE_V1))
+            .count();
+        assert_eq!(found, stops, "{rest}");
+        let told: Vec<&String> = program.notes.iter().filter(|n| n.contains(note)).collect();
+        assert_eq!(told, notes.iter().collect::<Vec<_>>(), "{rest}");
+    }
+}
+
 /// Functions given back that change an item of their parameter, or give
 /// back one more function: used at once by their caller, and still refused.
 const CHANGES_AN_ITEM: &str = r#"interface Item { id: number; done: boolean }
@@ -7325,7 +8155,9 @@ fn a_change_through_names_bound_to_each_other_is_followed() {
 /// each change was followed from its own variable, in the square of their
 /// number (over a minute for `again`, out of memory for `names`). `again`
 /// binds every variable twice, `ring` to two others, and `calls` asks for the
-/// class of the object at each of 40 calls.
+/// class of the object at each of 40 calls. `either` has two ways to each
+/// variable, `mixed` goes back by one or by two, and each of `starts` may be
+/// an object of its own, which are too many to follow from the 33rd on.
 #[test]
 fn chains_of_changed_names_read_in_time() {
     for (shape, n, stops) in [
@@ -7333,9 +8165,13 @@ fn chains_of_changed_names_read_in_time() {
         ("again", 2000, 1),
         ("ring", 1000, 1),
         ("calls", 40, 0),
+        ("either", 2000, 1),
+        ("same", 2000, 1),
+        ("mixed", 2000, 1),
+        ("starts", 2000, 0),
     ] {
         let mut main = String::from(
-            "class Link {\n  v = 0;\n  w = 0;\n  next: Link = this;\n  add(): Link { this.v += 1; return this; }\n}\nconst kept: (() => number)[] = [];\nfunction keep(a: Link): void { kept.push(() => a.w); }\nfunction main(a0: Link, other: Link): void {\n  keep(a0);\n  keep(other);\n  a0.v = 1;\n  other.v = 1;\n",
+            "class Link {\n  v = 0;\n  w = 0;\n  next: Link = this;\n  prev: Link = this;\n  add(): Link { this.v += 1; return this; }\n}\nconst kept: (() => number)[] = [];\nfunction keep(a: Link): void { kept.push(() => a.w); }\nfunction main(a0: Link, other: Link): void {\n  keep(a0);\n  keep(other);\n  a0.v = 1;\n  other.v = 1;\n",
         );
         if shape == "ring" {
             main.extend((1..=n).map(|i| format!("  let a{i} = a0;\n")));
@@ -7349,6 +8185,19 @@ fn chains_of_changed_names_read_in_time() {
                 "names" => main.push_str(&format!("  const a{i} = a{last}.next;\n  a{i}.v = 1;\n")),
                 "again" => main.push_str(&format!(
                     "  let a{i} = a{last}.next;\n  a{i} = a{last};\n  a{i}.next.v = 1;\n"
+                )),
+                "either" => main.push_str(&format!(
+                    "  const a{i} = kept.length > {i} ? a{last}.next : a{last}.prev;\n  a{i}.v = 1;\n"
+                )),
+                "same" => main.push_str(&format!(
+                    "  const a{i} = kept.length > {i} ? a{last} : a{last} || a{last};\n  a{i}.w = 1;\n"
+                )),
+                "mixed" => main.push_str(&format!(
+                    "  const a{i} = kept.length > {i} ? a{last}.next : a{}.prev;\n  a{i}.v = 1;\n",
+                    last.saturating_sub(1)
+                )),
+                "starts" => main.push_str(&format!(
+                    "  const b{i} = new Link();\n  const a{i} = kept.length > {i} ? a{last}.next : b{i};\n  a{i}.v = 1;\n"
                 )),
                 "ring" => main.push_str(&format!(
                     "  a{i} = a{}.next;\n  a{i} = a{};\n  a{i}.v = 1;\n",
@@ -7364,6 +8213,136 @@ fn chains_of_changed_names_read_in_time() {
         let took = started.elapsed();
         assert!(took.as_secs() < 30, "{shape}: {took:?}");
         assert_eq!(found.len(), stops, "{shape}: {found:?}");
+    }
+}
+
+/// How many of the lines of `source` are refused for an object that two
+/// places hold.
+fn shared_stops(source: &str) -> usize {
+    let program = read_main(source);
+    (program.unsupported.iter())
+        .filter(|u| u.construct.starts_with(SHARED_OUTSIDE_V1))
+        .count()
+}
+
+/// A member of a mapped type is declared nowhere, so the frontend had no place
+/// to name for an object in it and ended in a `TypeError`.
+#[test]
+fn an_object_in_a_member_of_a_mapped_type_is_refused() {
+    for (holder, made) in [
+        ("Partial<Table>", "{}"),
+        (
+            "Record<\"rows\" | \"more\", string[]>",
+            "{ rows: [], more: [] }",
+        ),
+        ("Pick<Table, \"rows\">", "{ rows: [] }"),
+    ] {
+        for (then, stops) in [("rows.push(\"a\");", 1), ("", 0)] {
+            let source = format!(
+                "interface Table {{ rows: string[]; name: string }}\nfunction put(table: {holder}, rows: string[]): void {{ table.rows = rows; }}\nfunction run(): void {{\n  const rows: string[] = [];\n  const table: {holder} = {made};\n  put(table, rows);\n  {then}\n  console.log(table.rows?.length);\n}}\nrun();\n"
+            );
+            assert_eq!(shared_stops(&source), stops, "{holder}: {then}");
+        }
+    }
+}
+
+/// 32 names of an object are told apart. Of a longer chain the nearest ones
+/// and the first are known, so a change is found on both sides of that, and
+/// one of another part is still none. 64 objects that a variable may have are
+/// followed; one of more is refused, as is a call too deep to follow.
+#[test]
+fn names_past_the_limit_are_followed_to_their_object() {
+    let straight = |i: usize| format!("a{}.next", i - 1);
+    let parting = |i: usize| format!("process.argv.length > 2 ? a{0}.next : a{0}.prev", i - 1);
+    let ways: [&dyn Fn(usize) -> String; 2] = [&straight, &parting];
+    for (held, way, stops) in [
+        ("a0", 0, 1),
+        ("a1", 0, 1),
+        ("a2.next", 0, 1),
+        ("a0.prev", 0, 0),
+        ("a1.prev", 0, 0),
+        ("a0.prev", 1, 1),
+        ("a1.prev", 1, 1),
+    ] {
+        for n in [3, 31, 32, 33, 34, 35, 100] {
+            let names: String = (1..=n)
+                .map(|i| format!("  const a{i} = {};\n", ways[way](i)))
+                .collect();
+            let source = format!(
+                "class Link {{ v = 0; next: Link = this; prev: Link = this; }}\nclass Keep {{ constructor(readonly link: Link) {{}} read(): string {{ return JSON.stringify(this.link); }} }}\nfunction run(): void {{\n  const a0 = new Link();\n{names}  const keep = new Keep({held});\n  a{n}.v = 1;\n  console.log(keep.read());\n}}\nrun();\n"
+            );
+            assert_eq!(shared_stops(&source), stops, "{held} way {way}, {n} names");
+        }
+    }
+    for (n, stops) in [(64, 0), (65, 1)] {
+        let made: String = (0..n)
+            .map(|i| format!("  const b{i} = new Link();\n"))
+            .collect();
+        let any: String = (1..n).map(|i| format!("k === {i} ? b{i} : ")).collect();
+        let source = format!(
+            "class Link {{ v = 0; }}\nfunction run(k: number): void {{\n{made}  const one = {any}b0;\n  one.v = 1;\n  console.log(b0.v);\n}}\nrun(1);\n"
+        );
+        assert_eq!(shared_stops(&source), stops, "one of {n} objects");
+    }
+    // An array of more is refused only where one of its items is changed.
+    let made: String = (0..100)
+        .map(|i| format!("  const b{i} = new Link();\n"))
+        .collect();
+    let all: Vec<String> = (0..100).map(|i| format!("b{i}")).collect();
+    let all = all.join(", ");
+    for (then, stops) in [
+        ("all.sort((a, b) => a.v - b.v); all.push(new Link());", 0),
+        ("all[k].v = 1;", 1),
+    ] {
+        let source = format!(
+            "class Link {{ v = 0; }}\nfunction run(k: number): void {{\n{made}  const all = [{all}];\n  {then}\n  console.log(all.length);\n}}\nrun(1);\n"
+        );
+        assert_eq!(shared_stops(&source), stops, "{then}");
+    }
+    // An array of what another one has keeps its items, not the array.
+    for n in [3, 33, 100] {
+        let lists: String = (1..=n)
+            .map(|i| format!("  const r{i} = r{}.filter((a) => a.v > {i});\n", i - 1))
+            .collect();
+        for (then, stops) in [
+            ("sort((a, b) => a.v - b.v)", 0),
+            ("forEach((a) => { a.v = 1; })", 1),
+        ] {
+            let source = format!(
+                "class Link {{ v = 0; }}\nclass Keep {{ constructor(readonly link: Link) {{}} read(): string {{ return JSON.stringify(this.link); }} }}\nfunction run(r0: Link[]): void {{\n  const keep = new Keep(r0[0]);\n{lists}  r{n}.{then};\n  console.log(keep.read());\n}}\nrun([new Link()]);\n"
+            );
+            assert_eq!(shared_stops(&source), stops, "{then} after {n} arrays");
+        }
+    }
+    for n in [1, 40, 300] {
+        let gives: String = (1..=n)
+            .map(|i| format!("function g{i}(): Store[] {{ return [g{}()[0]]; }}\n", i - 1))
+            .collect();
+        let source = format!(
+            "class Store {{ n = 0; }}\nconst one = new Store();\nfunction g0(): Store[] {{ return [one]; }}\n{gives}g{n}()[0].n = 1;\nconsole.log(one.n);\n"
+        );
+        assert_eq!(shared_stops(&source), 1, "given through {n} functions");
+    }
+}
+
+/// Many fields that hold one object of which other parts are changed than are
+/// used: the order of two places is asked once, not for each of the fields.
+#[test]
+fn an_object_that_many_fields_hold_is_asked_about_once() {
+    let n = 40;
+    let fields: String = (0..n).map(|i| format!("a{i}: 0, b{i}: 0, ")).collect();
+    let made: String = (0..n)
+        .map(|i| format!("const k{i} = new K(shared);\n"))
+        .collect();
+    let set: String = (0..n).map(|i| format!("k0.s.a{i} = {i};\n")).collect();
+    for (used, stops) in [("b", 0), ("a", n)] {
+        let uses: String = (0..n)
+            .map(|i| format!("total += k{i}.s.{used}{i};\n"))
+            .collect();
+        let source = format!(
+            "const shared = {{ {fields}}};\nclass K {{ s: typeof shared; constructor(s: typeof shared) {{ this.s = s; }} }}\n{made}{set}let total = 0;\n{uses}console.log(total);\n"
+        );
+        assert_eq!(shared_stops(&source), stops, "fields {used} are used");
     }
 }
 

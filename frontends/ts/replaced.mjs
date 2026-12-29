@@ -5,13 +5,14 @@
 
 import ts from "typescript";
 
-import { bare, isAccess, keyOf, wrapped } from "./syntax.mjs";
+import { libraryCalls } from "./library_calls.mjs";
+import { bare, isAccess, keyOf, shortened, wrapped } from "./syntax.mjs";
 
 /** Functions that write members of their first argument. */
-const WRITERS = {
-  Object: new Set(["assign", "defineProperties", "defineProperty", "setPrototypeOf"]),
-  Reflect: new Set(["defineProperty", "deleteProperty", "set", "setPrototypeOf"]),
-};
+const WRITERS = new Set([
+  "Object.assign", "Object.defineProperties", "Object.defineProperty", "Object.setPrototypeOf",
+  "Reflect.defineProperty", "Reflect.deleteProperty", "Reflect.set", "Reflect.setPrototypeOf",
+]);
 const DEFINERS = new Set(["__defineGetter__", "__defineSetter__"]);
 /** What a file gives to others the old way (`module.exports = ..`). */
 const EXPORTS = new Set(["exports", "module"]);
@@ -37,12 +38,32 @@ function isWritten(node) {
   return isAssigned || (ts.isForOfStatement(parent) && parent.initializer === e);
 }
 
+const TAKES_MISSING = new Set([ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken]);
+/** Whether writing to `node` leaves the function that is there: it is only
+ * set where there is none (`Array.prototype.at ??= ..`, `if
+ * (!Array.prototype.at) ..`), or bound to its object (`this.get =
+ * this.get.bind(this)`). */
+function keepsFunction(node) {
+  const e = wrapped(node);
+  const { parent } = e;
+  if (!ts.isBinaryExpression(parent) || parent.left !== e) return false;
+  if (TAKES_MISSING.has(parent.operatorToken.kind)) return true;
+  if (parent.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
+  const isSame = (other) => isAccess(other) && other.getText() === node.getText();
+  const value = bare(parent.right);
+  if (ts.isCallExpression(value) && isAccess(value.expression) && keyOf(value.expression) === "bind" && isSame(bare(value.expression.expression))) return true;
+  const guard = ts.findAncestor(parent, (n) => n.parent !== undefined && ts.isIfStatement(n.parent) && n.parent.thenStatement === n)?.parent;
+  const asked = guard && bare(guard.expression);
+  return asked !== undefined && ts.isPrefixUnaryExpression(asked) && asked.operator === ts.SyntaxKind.ExclamationToken && isSame(bare(asked.operand));
+}
+
 /** `(node) => name`: what the expression `node` replaces, `undefined` when
  * nothing. Setting what is no function (`process.exitCode`, `regex.lastIndex`,
  * `error.message`) replaces nothing. `objectOf` names the module of Node or
  * the global object that an expression is. */
 export function replacedFunctions({ checker, isProjectFile, symbolOf, isGlobal, objectOf }) {
   const isHere = (d) => isProjectFile(d.getSourceFile());
+  const libraryCall = libraryCalls(checker, isProjectFile);
   const typeAt = (e) => checker.getTypeAtLocation(e);
   /** The value a `const` stands for, else `e` itself. */
   const valueOf = (e, names = 0) => {
@@ -80,7 +101,8 @@ export function replacedFunctions({ checker, isProjectFile, symbolOf, isGlobal, 
   };
   const isFunction = (member) => (member.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Function)) !== 0;
   const nameOf = (e) => {
-    if (isAccess(e)) return `${nameOf(bare(e.expression))}${ts.isPropertyAccessExpression(e) ? `.${e.name.text}` : `[${keyOf(e) ?? ".."}]`}`;
+    const key = isAccess(e) ? keyOf(e) : undefined; // JSON escapes half a character, which the IR may not have
+    if (isAccess(e)) return `${nameOf(bare(e.expression))}${ts.isPropertyAccessExpression(e) ? `.${key}` : `[${key === undefined ? ".." : JSON.stringify(key)}]`}`;
     return ts.isIdentifier(e) ? e.text : ts.isCallExpression(e) ? `${nameOf(bare(e.expression))}(..)` : "(..)";
   };
 
@@ -91,17 +113,17 @@ export function replacedFunctions({ checker, isProjectFile, symbolOf, isGlobal, 
       // prototype, as `Object.setPrototypeOf(this, ..)` does.
       if (keyOf(node) === "__proto__" && !isPrototype(owner) && !isBuiltIn(owner)) return undefined;
       const member = declared(owner, keyOf(node));
+      if (member !== undefined && isFunction(member) && keepsFunction(node)) return undefined;
       const isReplaced = isPrototype(node) || isPrototype(owner)
         || (member !== undefined ? isFunction(member) : isBuiltIn(owner) && !SETTINGS.has(`${objectOf(owner) ?? nameOf(owner)}.${keyOf(node)}`));
-      return isReplaced ? `${nameOf(node)} set by the program` : undefined;
+      return isReplaced ? `${shortened(nameOf(node))} set by the program` : undefined;
     }
     const callee = ts.isCallExpression(node) ? bare(node.expression) : undefined;
-    if (callee === undefined || !isAccess(callee)) return undefined;
-    const [by, key] = [bare(callee.expression), keyOf(callee)];
-    const isWriter = Object.keys(WRITERS).some((name) => WRITERS[name].has(key) && isGlobal(by, name));
-    const target = isWriter ? node.arguments[0] : DEFINERS.has(key) ? by : undefined;
+    if (callee === undefined) return undefined;
+    const { name, args } = libraryCall(node);
+    const target = WRITERS.has(name) ? args[0] : isAccess(callee) && DEFINERS.has(keyOf(callee)) ? bare(callee.expression) : undefined;
     if (target === undefined) return undefined;
     const owner = valueOf(target);
-    return isPrototype(owner) || isBuiltIn(owner) ? `${nameOf(bare(target))} changed by ${nameOf(callee)}` : undefined;
+    return isPrototype(owner) || isBuiltIn(owner) ? `${shortened(nameOf(bare(target)))} changed by ${shortened(nameOf(callee))}` : undefined;
   };
 }

@@ -605,6 +605,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         names_twice: not_go(ir::NAME_DEFINED_TWICE),
         surrogates: not_go(ir::UNPAIRED_SURROGATE),
         callbacks: not_go(ir::CALLBACK_OUTSIDE_V1),
+        shared: not_go(ir::SHARED_OUTSIDE_V1),
         half_names: listed(ir::HALF_A_CHARACTER_NAME),
         uses: input.program.outside_names(),
         go: go_constructs,
@@ -704,6 +705,8 @@ struct Outside<'a> {
     surrogates: Vec<String>,
     /// [`ir::CALLBACK_OUTSIDE_V1`] (TypeScript and Python, issue #158).
     callbacks: Vec<String>,
+    /// [`ir::SHARED_OUTSIDE_V1`] (TypeScript, issue #272).
+    shared: Vec<String>,
     /// [`ir::HALF_A_CHARACTER_NAME`] (TypeScript).
     half_names: Vec<String>,
     /// Python: [`ir::Program::outside_uses`] (issue #271).
@@ -734,6 +737,7 @@ impl Outside<'_> {
             && self.names_twice.is_empty()
             && self.surrogates.is_empty()
             && self.callbacks.is_empty()
+            && self.shared.is_empty()
             && self.half_names.is_empty()
             && self.uses.is_empty()
             && self.go.is_empty()
@@ -769,6 +773,7 @@ fn stop_outside_v1(
     let names_twice = "한 파일이 같은 이름의 함수, 클래스, 값을 두 번 정해 모델을 부르지 않고 멈췄습니다(Rust 모듈에는 하나만 둘 수 있습니다. 하나의 이름을 바꾸거나 지우세요, docs/convert-python.md)";
     let surrogates = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나 UTF-8이 아닌 소스 파일 이름이 있어 멈췄습니다(Rust String에 담을 수 없는 값이라 뼈대도 쓰지 않습니다, docs/convert-python.md)";
     let callbacks = "담아 두는 콜백이 바뀌는 객체를 쓰고 있어 모델을 부르지 않고 멈췄습니다(Rust에서는 콜백이 그 객체의 사본만 담을 수 있어 바뀐 것이 서로 보이지 않습니다, docs/convert.md)";
+    let shared = "한 객체를 두 곳에 담고 한쪽에서 바꾸는 코드가 있어 모델을 부르지 않고 멈췄습니다(Rust에서는 두 곳이 저마다 사본을 가져 바뀐 것이 다른 쪽에 보이지 않습니다, docs/convert.md)";
     let half_names = "짝 없는 서러게이트가 든 멤버 이름이 있어 모델을 부르지 않고 멈췄습니다(Rust String에 담을 수 없어 JSON의 키로 쓸 수 없습니다, docs/convert.md)";
     let go = "Go 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(고루틴, 채널, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등, docs/convert-go.md)";
     let java = "Java 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(스레드, 리플렉션, 런타임에 아직 없는 JDK 멤버, 규칙이 뼈대로 쓰지 못하는 타입 등, docs/convert-java.md)";
@@ -789,6 +794,7 @@ fn stop_outside_v1(
         (names_twice, &outside.names_twice),
         (surrogates, &outside.surrogates),
         (callbacks, &outside.callbacks),
+        (shared, &outside.shared),
         (half_names, &outside.half_names),
         (go, &outside.go),
         (java, &outside.java),
@@ -867,6 +873,10 @@ fn stop_outside_v1(
     if !outside.callbacks.is_empty() {
         report["callbacks_outside_v1"] = serde_json::json!(outside.callbacks);
     }
+    // Only when there are some, as above (issue #272).
+    if !outside.shared.is_empty() {
+        report["shared_outside_v1"] = serde_json::json!(outside.shared);
+    }
     if !outside.half_names.is_empty() {
         report["half_a_character_names"] = serde_json::json!(outside.half_names);
     }
@@ -911,6 +921,7 @@ fn stop_outside_v1(
         .chain(&outside.names_twice)
         .chain(&outside.surrogates)
         .chain(&outside.callbacks)
+        .chain(&outside.shared)
         .chain(&outside.half_names)
         .chain(&outside.go)
         .chain(&outside.java)
