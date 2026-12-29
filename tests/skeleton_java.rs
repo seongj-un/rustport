@@ -4976,6 +4976,54 @@ task5 10\n";
     assert_eq!(printed, expected);
 }
 
+/// The `compareTo` of a class with others below it, which can get `null`.
+#[test]
+fn a_closed_type_is_compared_where_null_can_be() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static abstract class Item implements Comparable<Item> {
+        final int size;
+        Item(int size) { this.size = size; }
+        @Override public int compareTo(Item o) { return o == null ? 1 : size - o.size; }
+    }
+    static final class Tin extends Item {
+        Tin(int size) { super(size); }
+    }
+    static final class Bag extends Item {
+        Bag(int size) { super(size); }
+    }
+    public static void main(String[] args) {
+        List<Item> items = new ArrayList<>(List.of(new Bag(3), new Tin(1), new Bag(2)));
+        Collections.sort(items);
+        for (Item item : items) System.out.print(item.size + " ");
+        System.out.println(items.get(0).compareTo(null) + " " + items.get(0).compareTo(items.get(2)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let items: jvm::List<Item> = jvm::ArrayList::from(&jvm::List::of([Bag::new(3).into(), Tin::new(1).into(), Bag::new(2).into()]));
+jvm::collections::sort(&items);
+for item in &items { jvm::system::out_print(&jvm::concat!(item.size, " ")); }
+let first = items.at(0);
+jvm::system::out_println(&jvm::concat!(first.compare_to(&None), " ", first.compare_to(&Some(items.at(2)))));"#,
+        ),
+        ("ItemFields::new", "ItemFields { size }"),
+        (
+            "Item::compare_to",
+            "o.as_ref().map_or(1, |o| self.size - o.size)",
+        ),
+        ("Tin::new", "Tin(Rc::new(TinFields { base: ItemFields::new(size) }))"),
+        ("Bag::new", "Bag(Rc::new(BagFields { base: ItemFields::new(size) }))"),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "1 2 3 1 -2\n");
+}
+
 /// An object that other code has when its constructor ends in an exception stays
 /// as far as it came.
 #[test]

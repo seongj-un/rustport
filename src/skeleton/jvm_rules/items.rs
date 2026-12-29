@@ -373,7 +373,7 @@ impl<'p> Gen<'p> {
 
     /// `other`, a reference to a `from`, as the one parameter of the method
     /// at `at` wants it.
-    fn other(&self, id: Id, at: (Id, usize)) -> String {
+    pub(super) fn other(&self, id: Id, at: (Id, usize)) -> String {
         let param = self.decls[at.0].methods[at.1]
             .func
             .and_then(|f| f.params.first());

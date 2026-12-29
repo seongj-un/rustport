@@ -96,21 +96,7 @@ impl<'p> Gen<'p> {
             );
         }
         let equals = match self.special(id, "equals(java.lang.Object)") {
-            Some(at) => {
-                let wrapped = matches!(
-                    self.decls[at.0].methods[at.1]
-                        .func
-                        .and_then(|f| f.params.first())
-                        .map(|p| &p.ty),
-                    Some(Type::JvmNullable { .. })
-                );
-                let other = if wrapped {
-                    "&Some(jvm::v(other))"
-                } else {
-                    "&jvm::v(other)"
-                };
-                self.closed_call(id, at, other)
-            }
+            Some(at) => self.closed_call(id, at, &self.other(id, at)),
             None => "self.to_v().equals(&other.to_v())".into(),
         };
         let _ = write!(
@@ -120,16 +106,7 @@ impl<'p> Gen<'p> {
             indented(&arms(&|_| "x.to_v()".into()), 8),
         );
         if let Some(at) = self.comparison(id) {
-            let ty = self.decls[at.0].methods[at.1]
-                .func
-                .and_then(|f| f.params.first())
-                .map(|p| &p.ty);
-            let other = match ty.and_then(|ty| self.decls.named(ty)) {
-                Some((named, _)) if named == id => "other",
-                Some(_) => "&other.clone().into()",
-                None => "&jvm::v(other)",
-            };
-            let call = self.closed_call(id, at, other);
+            let call = self.closed_call(id, at, &self.other(id, at));
             let _ = write!(
                 text,
                 "\n    fn compare_to(&self, other: &Self) -> Option<i32> {{\n        Some({call})\n    }}\n"
