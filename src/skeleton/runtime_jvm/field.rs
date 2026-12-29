@@ -28,8 +28,8 @@ impl<T: Clone> Field<T> {
 
 /// A static field, one for the program. One without a value yet
 /// ([`Static::unset`]) is what Java reads as `null` while its class is being
-/// initialised, though its type says it never is; reading it stops the
-/// program.
+/// initialised, or while an object is being made ([`Late`]), though its type
+/// says it never is; reading it stops the program.
 pub struct Static<T>(RefCell<Option<T>>);
 
 impl<T: Clone> Static<T> {
@@ -44,7 +44,7 @@ impl<T: Clone> Static<T> {
     /// `Main.field`.
     pub fn get(&self) -> T {
         let value = self.0.borrow().clone();
-        value.unwrap_or_else(|| unsupported("a static field read before it has its first value"))
+        value.unwrap_or_else(|| unsupported("a field read before it has its first value"))
     }
 
     /// `Main.field = x`.
@@ -52,6 +52,10 @@ impl<T: Clone> Static<T> {
         drop(self.0.replace(Some(x)));
     }
 }
+
+/// A field of an object that others can see before its constructor has given
+/// the field a value.
+pub type Late<T> = Static<T>;
 
 /// The fields of the constants of an enum, by their place in it. They are
 /// made once and stay to the end of the program, as the constants do.

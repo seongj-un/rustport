@@ -19,6 +19,12 @@ pub trait Object: Clone + 'static {
     #[doc(hidden)]
     const PLAIN: bool = false;
 
+    /// The name of a class of the program with type parameters. Rust has a
+    /// type for every `Box<T>`, and Java one class: where the types differ
+    /// and the classes do not, the runtime does not know the answer.
+    #[doc(hidden)]
+    const GENERIC: &'static str = "";
+
     /// `x.getClass().getName()`: `shop.Main$Row`.
     fn class_name(&self) -> &str;
 
@@ -187,6 +193,7 @@ impl Object for () {
 /// is 0, and its text is `null`. Natural order has no place for it.
 impl<T: Object> Object for Option<T> {
     const PLAIN: bool = T::PLAIN;
+    const GENERIC: &'static str = T::GENERIC;
 
     fn class_name(&self) -> &str {
         self.as_ref().map_or("", Object::class_name)
@@ -285,7 +292,7 @@ impl<T: Object> AnyObject for T {
     }
 
     fn equals_any(&self, other: &V) -> bool {
-        match other.as_any().and_then(|o| o.downcast_ref()) {
+        match other.seen_as() {
             Some(other) => self.equals(other),
             None => both_erased(self, other).is_some_and(|(a, b)| a.equals(&b)),
         }
@@ -307,7 +314,7 @@ impl<T: Object> AnyObject for T {
     }
 
     fn compare_any(&self, other: &V) -> Option<i32> {
-        self.compare_to(other.as_any()?.downcast_ref()?)
+        self.compare_to(other.seen_as()?)
     }
 
     fn compared_to_none(&self) -> &'static str {
@@ -333,11 +340,20 @@ impl V {
     /// `List`, not an `ArrayList`) and with its own type of elements: the
     /// program stops for another one.
     pub fn downcast<T: Object>(&self) -> Option<T> {
-        let object = self.object()?;
-        match object.as_any().downcast_ref() {
+        match self.seen_as() {
             Some(x) => Some(T::clone(x)),
-            None => T::narrowed(&object.erased_any()?),
+            None => T::narrowed(&self.object()?.erased_any()?),
         }
+    }
+
+    /// This as a `T`. The program stops for a `Box<String>` that is asked
+    /// whether it is a `Box<Integer>`: in Java it is a `Box`.
+    fn seen_as<T: Object>(&self) -> Option<&T> {
+        let found = self.as_any()?.downcast_ref();
+        if found.is_none() && !T::GENERIC.is_empty() && self.class_name() == T::GENERIC {
+            super::unsupported(&format!("{} with other type arguments", T::GENERIC));
+        }
+        found
     }
 
     fn as_any(&self) -> Option<&dyn Any> {

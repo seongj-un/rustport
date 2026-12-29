@@ -778,10 +778,11 @@ impl<'p> Gen<'p> {
         }
         let java = self.decls[id].name.to_string();
         if plain.is_empty() {
-            let mut tries = Vec::new();
+            let (mut tries, mut generic) = (Vec::new(), Vec::new());
             for below in self.decls.below(id) {
                 let up = self.names.path(&self.decls, &self.module(id), below, "");
                 if !self.decls[below].type_params().is_empty() {
+                    generic.push(format!("{:?}", self.decls[below].jvm.binary_name));
                     continue;
                 }
                 if !matches!(self.decls[below].form, Form::Body(_) | Form::Names) {
@@ -797,6 +798,15 @@ impl<'p> Gen<'p> {
             let mut body = tries.first().cloned().unwrap_or("None".into());
             for t in tries.iter().skip(1) {
                 let _ = write!(body, "\n    .or_else(|| {t})");
+            }
+            if !generic.is_empty() {
+                // Java knows a `Box` whatever is in it, and Rust each one
+                // with what is in it.
+                body = format!(
+                    "if [{}].contains(&jvm::Object::class_name(v)) {{\n    jvm::unsupported(\"an object of a class with type parameters as {}\");\n}}\n{body}",
+                    generic.join(", "),
+                    self.decls[id].jvm.binary_name
+                );
             }
             let signature = format!("pub fn from_v(v: &jvm::V) -> Option<{name}>");
             self.put(id, Put::rule(&name, "from_v", &java, signature, &body));
