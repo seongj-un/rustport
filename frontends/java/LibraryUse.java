@@ -1,7 +1,5 @@
-import com.sun.source.tree.ArrayAccessTree;
 import com.sun.source.tree.AssignmentTree;
 import com.sun.source.tree.BlockTree;
-import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompoundAssignmentTree;
 import com.sun.source.tree.ExpressionStatementTree;
 import com.sun.source.tree.ExpressionTree;
@@ -20,15 +18,12 @@ import com.sun.source.util.TreePath;
 import com.sun.source.util.TreeScanner;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
-import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.element.VariableElement;
 import javax.lang.model.type.ArrayType;
@@ -61,11 +56,6 @@ final class LibraryUse {
     /** Collectors whose result does not depend on the order. */
     private static final Set<String> COLLECTORS = Set.of("toSet", "toUnmodifiableSet", "counting", "summingInt", "summingLong",
             "averagingInt", "averagingLong");
-    /** Calls into the JDK that change what they are called on, with those that {@link LibraryTable} says change a collection. */
-    private static final Set<String> CHANGES = Set.of("print", "println", "printf", "write", "newLine", "append", "appendCodePoint",
-            "insert", "setCharAt", "setLength", "deleteCharAt", "push", "pop", "offer", "offerFirst", "offerLast", "poll", "pollFirst",
-            "pollLast", "remove", "removeFirst", "removeLast", "addFirst", "addLast", "next", "nextInt", "nextLong", "nextDouble",
-            "nextFloat", "nextBoolean", "nextGaussian", "nextLine", "read", "readLine");
     /** Calls that take null for a parameter that is not a type variable or Object. */
     private static final Set<String> TAKES_NULL = Set.of("print", "println", "append", "equals", "equalsIgnoreCase", "exit",
             "toString", "deepToString", "hashCode", "deepEquals", "format", "formatted", "printf", "hash");
@@ -533,7 +523,7 @@ final class LibraryUse {
         if (OPTIONAL.contains(name) && args.size() <= 1 && element != null) {
             flow.needs(site, null, element);
         }
-        if (isLoud(trees)) {
+        if (Loud.isLoud(project, flow, trees)) {
             flow.order(site, receiver);
         } else if (STEPS.contains(name) || name.equals("sorted") && element != null && !isTotal(trees, 0, element)) {
             graph.edge(receiver.node(), result.node(), Graph.ORDER);
@@ -644,118 +634,6 @@ final class LibraryUse {
             case "groupingBy", "partitioningBy", "mapping", "filtering" -> args.size() > 1 && isFree(args.get(args.size() - 1));
             default -> COLLECTORS.contains(name);
         };
-    }
-
-    /**
-     * Whether a function of a stream surely shows in which order it is called: it prints, or changes what is outside of it.
-     * What a method of the program does that it calls, or a function that a variable holds, is not followed.
-     */
-    private boolean isLoud(List<? extends ExpressionTree> trees) {
-        if (trees == null) {
-            return false;
-        }
-        Set<Element> inside = new HashSet<>();
-        boolean[] loud = {false};
-        TreeScanner<Void, Void> scanner = new TreeScanner<>() {
-            /** How many functions are around: what is in none runs once, before the first element. */
-            private int depth;
-
-            @Override
-            public Void visitLambdaExpression(LambdaExpressionTree tree, Void unused) {
-                depth++;
-                super.visitLambdaExpression(tree, null);
-                depth--;
-                return null;
-            }
-
-            @Override
-            public Void visitClass(ClassTree tree, Void unused) {
-                depth++;
-                super.visitClass(tree, null);
-                depth--;
-                return null;
-            }
-
-            @Override
-            public Void visitVariable(VariableTree tree, Void unused) {
-                inside.add(flow.element(tree));
-                return super.visitVariable(tree, null);
-            }
-
-            @Override
-            public Void visitAssignment(AssignmentTree tree, Void unused) {
-                changed(tree.getVariable());
-                return super.visitAssignment(tree, null);
-            }
-
-            @Override
-            public Void visitCompoundAssignment(CompoundAssignmentTree tree, Void unused) {
-                changed(tree.getVariable());
-                return super.visitCompoundAssignment(tree, null);
-            }
-
-            @Override
-            public Void visitUnary(UnaryTree tree, Void unused) {
-                if (tree.getKind().name().contains("CREMENT")) {
-                    changed(tree.getExpression());
-                }
-                return super.visitUnary(tree, null);
-            }
-
-            @Override
-            public Void visitMethodInvocation(MethodInvocationTree tree, Void unused) {
-                if (tree.getMethodSelect() instanceof MemberSelectTree select) {
-                    called(select, select.getExpression(), tree.getArguments());
-                }
-                return super.visitMethodInvocation(tree, null);
-            }
-
-            @Override
-            public Void visitMemberReference(MemberReferenceTree tree, Void unused) {
-                super.visitMemberReference(tree, null);
-                depth++;
-                called(tree, tree.getQualifierExpression(), List.of());
-                depth--;
-                return null;
-            }
-
-            private void called(Tree method, ExpressionTree on, List<? extends ExpressionTree> args) {
-                if (!(flow.element(method) instanceof ExecutableElement called)) {
-                    return;
-                }
-                Library.Member member = project.library.method(Project.owner(called), called);
-                if (member == null || !member.is("changes") && !CHANGES.contains(called.getSimpleName().toString())) {
-                    return;
-                }
-                // Collections.addAll changes its first argument.
-                if (!called.getModifiers().contains(Modifier.STATIC)) {
-                    changed(on);
-                } else if (!args.isEmpty()) {
-                    changed(args.get(0));
-                }
-            }
-
-            private void changed(ExpressionTree place) {
-                loud[0] |= depth > 0 && isOutside(place);
-            }
-
-            /** Whether a place is a variable that the functions do not make, a field of one or an element. */
-            private boolean isOutside(ExpressionTree place) {
-                if (place instanceof ParenthesizedTree inner) {
-                    return isOutside(inner.getExpression());
-                }
-                if (place instanceof ArrayAccessTree array) {
-                    return isOutside(array.getExpression());
-                }
-                Element element = flow.element(place);
-                if (place instanceof MemberSelectTree select && !(element != null && element.getModifiers().contains(Modifier.STATIC))) {
-                    return isOutside(select.getExpression());
-                }
-                return element instanceof VariableElement && !inside.contains(element);
-            }
-        };
-        scanner.scan(trees, null);
-        return loud[0];
     }
 
     /** A function that changes nothing the order could show in. */

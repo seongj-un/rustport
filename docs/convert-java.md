@@ -115,7 +115,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 실행마다 달라지는 값: 씨앗 없는 `new Random()`, `Math.random()`, 지금 시각. 출력이 실행마다 달라 똑같이 실행되는지 확인할 수 없습니다. 씨앗을 주거나(`new Random(42L)`) 인자로 받게 고치면 됩니다.
 - 스트림
   - 변환 전에 멈추는 것: `parallel()`과 `parallelStream()`, 허용 목록에 없는 멤버(`Collectors.teeing`, `mapMulti`, `Stream.builder`, `onClose`).
-  - 순서가 실행마다 달라지는 원천(`Set.of(1, 2).stream()`)에서 그 순서가 드러나는 것. 끝 연산이 순서와 상관없어도(`count`, `sum`, `sorted`) 스트림에 준 함수가 출력하거나, 함수 밖의 변수·필드·배열·컬렉션·`StringBuilder`를 바꾸거나, 밖의 `Iterator`나 `Random`에서 다음 값을 꺼내면 멈춥니다.
+  - 순서가 실행마다 달라지는 원천(`Set.of(1, 2).stream()`)에서 그 순서가 드러나는 것. 끝 연산이 순서와 상관없어도(`count`, `sum`, `sorted`) 스트림에 준 함수가 출력하거나 자기 것이 아닌 것을 바꾸면 멈춥니다. 자기 것으로 보는 것은 그 함수 안에서 `new`나 배열로 만든 것(그것을 담은 지역 변수, `subList`나 `keySet`처럼 그것의 한 부분도)과 받은 원소 자체뿐입니다. 필드, 매개변수, 메서드가 돌려준 것(`groups.get(k).add(x)`), `for`가 꺼낸 것, 배열 안의 배열은 바꾸면 멈춥니다. `Iterator`나 `Random`에서 다음 값을 꺼내는 것도 바꾸는 것입니다.
   - 실행 중에 이유를 말하고 멈추는 것: 스트림이 도는 동안 바뀐 `LinkedList`, `TreeSet`, `TreeMap`, 비어 있지 않은 맵에 모으는 `groupingBy`, 그 맵을 다 채우기 전이나 도중에 난 예외 뒤에 쓰는 것, `Collector`끼리의 `equals`. JDK의 결과가 내부 구조에 달려 있습니다.
   - 순서가 실행마다 달라지는 원천에서 모은 결과에 그 순서가 드러나면 실행 중에 멈춥니다: 목록과 `joining`, 원소가 둘 이상인 `LinkedHashMap`과 `LinkedHashSet`, 한 칸에 열쇠가 둘 이상이거나 표의 크기가 순서에 달린 `HashMap`(도는 순간), 직접 쓴 `equals`나 `compareTo`가 같다고 하는 두 객체 가운데 하나만 남는 것.
 - `StackOverflowError`, `OutOfMemoryError`, `VirtualMachineError`를 잡는 `catch`. Rust에서는 스택이 넘치거나 메모리가 모자라면 잡을 수 없이 끝납니다.
@@ -142,7 +142,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - Java는 `o instanceof Box<?>`에서 클래스만 보고, Rust는 `Box<String>`과 `Box<Integer>`를 다른 타입으로 봅니다. `Object`에 담긴 제네릭 클래스를 다른 타입 인자로 묻거나 비교하면, 또는 제네릭 클래스가 구현한 인터페이스인지 물으면(`o instanceof Shown`) 거짓이라고 하지 않고 이유를 말하며 멈춥니다. 뼈대가 제네릭 클래스에 적는 `GENERIC`(Java 이름)으로 알아봅니다.
 
-- 순서가 실행마다 달라지는 스트림에서, 스트림에 준 함수가 부르는 프로그램의 메서드나 변수에 담긴 함수가 출력하거나 값을 바꾸는 것(`Set.of(1, 2).stream().map(this::show).count()`)과, 원소마다 다른 예외를 던지는 것은 알아보지 못합니다. 원본도 실행마다 다르게 출력하는 프로그램이고, 옮긴 프로그램은 언제나 한 순서로 돕니다. 원소의 일부만 보는 `equals`로 `distinct()`를 부른 뒤 나머지를 쓰는 것도 같습니다.
+- 순서가 실행마다 달라지는 스트림에서, 스트림에 준 함수가 부르는 프로그램의 메서드나 변수에 담긴 함수가 출력하거나 값을 바꾸는 것(`Set.of(1, 2).stream().map(this::show).count()`)과, 원소마다 다른 예외를 던지는 것은 알아보지 못합니다. 원본도 실행마다 다르게 출력하는 프로그램이고, 옮긴 프로그램은 언제나 한 순서로 돕니다. 원소의 일부만 보는 `equals`로 `distinct()`를 부른 뒤 나머지를 쓰는 것과, 꺼낸 순서를 기억하는 `LinkedHashMap`(`new LinkedHashMap<>(16, 0.75f, true)`)에서 `get`을 부르는 것도 같습니다.
 
 - 스트림의 크기를 미리 알고 배열에 다 담을 수 없으면(2,147,483,639개부터) Java처럼 원소를 하나도 만들지 않고 던집니다: `sorted()`는 `IllegalArgumentException`, `toArray()`와 `toList()`는 `OutOfMemoryError`. 이보다 적어도 Java는 JVM의 메모리에 다 들어가지 않으면 던지지만, 옮긴 프로그램은 컴퓨터의 메모리를 씁니다.
 

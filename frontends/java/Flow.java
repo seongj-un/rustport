@@ -248,7 +248,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
 
     // Trees.
 
-    private TypeMirror type(Tree tree) {
+    TypeMirror type(Tree tree) {
         return project.source.trees.getTypeMirror(new TreePath(getCurrentPath(), tree));
     }
 
