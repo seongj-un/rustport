@@ -6,6 +6,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use super::exceptions::out_of_memory;
 use super::{Array, Throwable, character, tables};
 
 /// A Java `String`: a sequence of UTF-16 units (`char`), which may hold an
@@ -401,10 +402,8 @@ impl JString {
         let wide = matches!(&self.0, Repr::Wide(units) if units.iter().any(|u| *u > 0xFF));
         let bytes = self.len() * if wide { 2 } else { 1 };
         if bytes.saturating_mul(times) > i32::MAX as usize {
-            return Err(Throwable::new(
-                "java.lang.OutOfMemoryError",
-                "Required length exceeds implementation limit",
-            ));
+            let message = "Required length exceeds implementation limit";
+            return Err(out_of_memory(message));
         }
         Ok(match &self.0 {
             Repr::Ascii(s) => JString(Repr::Ascii(s.repeat(times).into())),

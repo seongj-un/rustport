@@ -48,6 +48,9 @@ mod files;
 #[path = "tests_io.rs"]
 mod io;
 
+#[path = "tests_streams.rs"]
+mod streams;
+
 /// A string of the tables: U+10D800 to U+10DFFF stand for the unpaired
 /// surrogates, which a Rust string cannot hold.
 fn js(text: &str) -> JString {

@@ -112,7 +112,7 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
 - 문서
   - `main_class`: 시작하는 클래스(`name`, `file`). `entry`는 그 파일입니다. `public static void main(String[])`만 봅니다. 하나도 없거나 여럿인데 고를 수 없으면 거절합니다(이름을 받았거나 `MANIFEST.MF`의 `Main-Class`가 있으면 그것).
   - `library_calls`: 프로그램이 쓰는 JDK 멤버 전부. 허용 목록(`frontends/java/LibraryTable.java`)의 표기입니다(`java.util.List.get(int)`). 목록에 있다는 것은 프런트엔드가 동작을 안다는 뜻이고, 런타임에 있다는 뜻은 아닙니다.
-  - `library_uses`: 그 멤버를 쓰는 자리의 `member`, `file`, `line`. 멤버마다 앞의 세 곳까지 적고, `line`은 멤버의 이름이 있는 줄입니다(여러 줄에 걸친 이어 부르기에서도). 정규식을 받는 멤버(`split`, `replaceAll`, `replaceFirst`, `matches`)에는 `regex`에 그 값이 있고(`"\\s+"`가 아니라 `\s+`), 이때는 정규식마다 세 곳까지 적으므로 쓰인 정규식이 모두 나옵니다. 순서는 멤버, 정규식, 자리입니다. 값을 모르거나 1000자가 넘으면 `unsupported`이고 `regex`는 비웁니다.
+  - `library_uses`: 그 멤버를 쓰는 자리의 `member`, `file`, `line`. 멤버마다 앞의 세 곳까지 적고, `line`은 멤버의 이름이 있는 줄입니다(여러 줄에 걸친 이어 부르기에서도). 정규식을 받는 멤버(`split`, `replaceAll`, `replaceFirst`, `matches`)에는 `regex`에 그 값이 있고(`"\\s+"`가 아니라 `\s+`), 이때는 정규식마다 세 곳까지 적으므로 쓰인 정규식이 모두 나옵니다. 순서는 멤버, 정규식, 자리입니다. 값을 모르거나, 1000자가 넘거나, 서로 다른 것을 모두 합쳐 100000자가 넘으면 `unsupported`이고 `regex`는 비웁니다.
   - `unsupported`: 범위 밖 구문, 목록에 없는 라이브러리, 실행마다 달라지는 순서와 글(`Set.of`, `Map.of`, 키에 자기 `hashCode`가 없는 `HashMap`, `Object`의 `toString`), 원문의 낱말을 바꾸는 유니코드 이스케이프([convert-java.md](convert-java.md)의 범위 밖). 한 파일에서 같은 구문은 5개까지 적고 나머지는 `notes`에 셉니다. 이런 구문 때문에 분석이 끝까지 가지 못하면 `modules`가 비고 `main_class`가 없습니다.
 - 항목: 클래스, 레코드, 열거형은 `class`, 인터페이스는 `interface`이고 둘 다 `jvm`이 있습니다. 이름은 바깥 클래스를 붙여 적습니다(`Main.Row`). 메서드 안의 클래스는 `Main.1Local`, 이름 없는 클래스는 `Main.1`입니다. `constructor`는 언제나 `null`이고, 인터페이스의 상수는 `fields`가 아니라 `jvm.fields`에 있습니다. `error_chain`은 `java.lang.Throwable`에서 끝나는 바이너리 이름입니다.
 - `jvm`(클래스와 인터페이스)
@@ -138,7 +138,7 @@ Java 프런트엔드만 채우고(issue #344), 비어 있거나 거짓이면 JSO
     - 쓰는 쪽이 넣으면 쓰는 쪽의 타입 인자에 붙습니다: `Box<String?>`, `extends Base<String?>`, `implements Visitor<String?>`, `<B extends Base<String?>>`. `T`로 적힌 멤버에 null이 오는지는 `T` 자리의 인자까지 봐야 압니다. 하위 클래스는 `extends`와 `implements`의 인자를 봅니다.
     - 재정의한 메서드와 재정의된 메서드의 타입은 언제나 서로 맞습니다. 재정의한 쪽 하나가 null을 만들면 위의 메서드에도 붙습니다.
     - 안쪽 클래스의 타입에는 바깥 클래스의 인자가 적히지 않습니다. 그래서 다른 객체의 안쪽 객체에 null을 넣으면(`b.new In(..).kept = null`) 안쪽 클래스의 `T`에 붙습니다.
-    - 값이 `Object`처럼 안에 든 것을 말하지 않는 타입을 거쳐 `Box<?>`나 `List<?>`로 되돌아오면(`instanceof`, 형 변환, 레코드 패턴) 안에 든 것에는 언제나 null이 올 수 있다고 봅니다. 실행마다 달라지는 순서와 글은 그 값을 따라가므로 되돌아온 뒤에도 `unsupported`에 적힙니다.
+    - 값이 `Object`처럼 안에 든 것을 말하지 않는 타입을 거쳐 `Box<?>`나 `List<?>`로 되돌아오면(`instanceof`, 형 변환, 레코드 패턴, `Object[]`로도 쓰인 `Box<?>[]`) 안에 든 것에는 언제나 null이 올 수 있다고 봅니다. 실행마다 달라지는 순서와 글은 그 값을 따라가므로 되돌아온 뒤에도 `unsupported`에 적힙니다.
   - JDK의 클래스는 `runtime`(`java.util.List`), `String`은 `string`입니다.
 - 알려진 빈틈(적지 않습니다): `StackOverflowError`와 `OutOfMemoryError`, 더 좁은 타입의 배열을 넓은 타입으로 받아 넣을 때의 `ArrayStoreException`, 도는 중인 컬렉션을 다른 메서드가 바꾸거나 다른 이름으로 바꿀 때의 `ConcurrentModificationException`, 기본 로캘에 따라 달라지는 서식(C 로캘로 봅니다).
 

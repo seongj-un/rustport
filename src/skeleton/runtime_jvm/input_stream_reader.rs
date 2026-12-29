@@ -20,7 +20,7 @@ impl InputStreamReader {
 
     /// One with this name of its class. A `strict` one has a
     /// `MalformedInputException` for what is not UTF-8.
-    pub(crate) fn made(from: InputStream, class: &'static str, strict: bool) -> Reader {
+    pub(super) fn made(from: InputStream, class: &'static str, strict: bool) -> Reader {
         Reader(Rc::new(Decoder {
             from,
             class,

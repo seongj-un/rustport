@@ -20,11 +20,11 @@
 pub mod names;
 pub mod types;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::ir::{self, Item, Program, Type};
-use crate::text::escape_controls;
+use crate::text::{cut, escape_controls};
 
 mod c_rules;
 mod go_rules;
@@ -180,6 +180,14 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     ("src/jvm/deque.rs", include_str!("runtime_jvm/deque.rs")),
     ("src/jvm/disk.rs", include_str!("runtime_jvm/disk.rs")),
     ("src/jvm/double.rs", include_str!("runtime_jvm/double.rs")),
+    (
+        "src/jvm/double_stream.rs",
+        include_str!("runtime_jvm/double_stream.rs"),
+    ),
+    (
+        "src/jvm/double_summary_statistics.rs",
+        include_str!("runtime_jvm/double_summary_statistics.rs"),
+    ),
     ("src/jvm/entry.rs", include_str!("runtime_jvm/entry.rs")),
     (
         "src/jvm/enum_map.rs",
@@ -257,6 +265,14 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/input_stream_reader.rs",
         include_str!("runtime_jvm/input_stream_reader.rs"),
     ),
+    (
+        "src/jvm/int_stream.rs",
+        include_str!("runtime_jvm/int_stream.rs"),
+    ),
+    (
+        "src/jvm/int_summary_statistics.rs",
+        include_str!("runtime_jvm/int_summary_statistics.rs"),
+    ),
     ("src/jvm/integer.rs", include_str!("runtime_jvm/integer.rs")),
     (
         "src/jvm/iterator.rs",
@@ -272,13 +288,37 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/list_iterator.rs"),
     ),
     ("src/jvm/long.rs", include_str!("runtime_jvm/long.rs")),
+    (
+        "src/jvm/long_stream.rs",
+        include_str!("runtime_jvm/long_stream.rs"),
+    ),
+    (
+        "src/jvm/long_summary_statistics.rs",
+        include_str!("runtime_jvm/long_summary_statistics.rs"),
+    ),
     ("src/jvm/map.rs", include_str!("runtime_jvm/map.rs")),
     ("src/jvm/math.rs", include_str!("runtime_jvm/math.rs")),
+    (
+        "src/jvm/number_stream.rs",
+        include_str!("runtime_jvm/number_stream.rs"),
+    ),
     ("src/jvm/object.rs", include_str!("runtime_jvm/object.rs")),
     ("src/jvm/objects.rs", include_str!("runtime_jvm/objects.rs")),
     (
         "src/jvm/optional.rs",
         include_str!("runtime_jvm/optional.rs"),
+    ),
+    (
+        "src/jvm/optional_double.rs",
+        include_str!("runtime_jvm/optional_double.rs"),
+    ),
+    (
+        "src/jvm/optional_int.rs",
+        include_str!("runtime_jvm/optional_int.rs"),
+    ),
+    (
+        "src/jvm/optional_long.rs",
+        include_str!("runtime_jvm/optional_long.rs"),
     ),
     (
         "src/jvm/output_stream.rs",
@@ -293,6 +333,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/past_arrays.rs"),
     ),
     ("src/jvm/path.rs", include_str!("runtime_jvm/path.rs")),
+    (
+        "src/jvm/pipeline.rs",
+        include_str!("runtime_jvm/pipeline.rs"),
+    ),
     (
         "src/jvm/print_stream.rs",
         include_str!("runtime_jvm/print_stream.rs"),
@@ -327,9 +371,15 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     ),
     ("src/jvm/sorting.rs", include_str!("runtime_jvm/sorting.rs")),
     ("src/jvm/stack.rs", include_str!("runtime_jvm/stack.rs")),
+    ("src/jvm/stages.rs", include_str!("runtime_jvm/stages.rs")),
     (
         "src/jvm/standard_open_option.rs",
         include_str!("runtime_jvm/standard_open_option.rs"),
+    ),
+    ("src/jvm/stream.rs", include_str!("runtime_jvm/stream.rs")),
+    (
+        "src/jvm/stream_sources.rs",
+        include_str!("runtime_jvm/stream_sources.rs"),
     ),
     (
         "src/jvm/strict_math.rs",
@@ -607,10 +657,66 @@ pub struct Skeleton {
     /// (Rust module, struct name). Partial conversion reads its records'
     /// fields there. Empty for C and Go.
     pub classes: BTreeMap<(String, String), (String, String)>,
+    /// The project classes above the error classes, for the prompts.
+    pub above: ClassesAbove,
     /// The line of the crate's root that lets rustc follow types that hold
     /// each other in a long chain or a large circle ([`recursion_limit`]).
     /// Empty for every other program, and for C and Go.
     pub recursion_limit: String,
+}
+
+/// The project classes above the error classes whose constructor the model
+/// writes, each once with its source (issue #388): what a class inherits is
+/// said there, maybe in a file the prompt does not show.
+#[derive(Debug, Clone, Default)]
+pub struct ClassesAbove {
+    classes: Vec<ClassAbove>,
+    /// The place in `classes` of the nearest one, by the constructor's slot.
+    nearest: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClassAbove {
+    /// The file of the class.
+    pub file: String,
+    pub source: String,
+    /// The place of the class above this one.
+    above: Option<usize>,
+}
+
+impl ClassesAbove {
+    /// How many bytes of these classes one prompt shows.
+    pub const SHOWN_BYTES: usize = 256 << 10;
+
+    /// The classes above those that `slots` construct, each once, without
+    /// the ones the prompt has `already`; and how many more there are that
+    /// [`ClassesAbove::SHOWN_BYTES`] leaves no place for.
+    pub fn of(
+        &self,
+        slots: &[&Slot],
+        already: impl Fn(&ClassAbove) -> bool,
+    ) -> (Vec<&ClassAbove>, usize) {
+        let (mut shown, mut more, mut bytes) = (Vec::new(), 0, 0);
+        let mut met = BTreeSet::new();
+        for slot in slots {
+            let mut at = self.nearest.get(&slot.id).copied();
+            // What is above a class that was met was met with it.
+            while let Some(place) = at.filter(|place| met.insert(*place)) {
+                let class = &self.classes[place];
+                at = class.above;
+                if already(class) {
+                    continue;
+                }
+                if bytes + class.source.len() > Self::SHOWN_BYTES {
+                    more += 1;
+                    continue;
+                }
+                bytes += class.source.len();
+                shown.push(class);
+            }
+        }
+        (shown, more)
+    }
 }
 
 /// How a C crate starts (see [`Skeleton::main_rs`]).
@@ -902,6 +1008,9 @@ fn generate_as(program: &Program, package: &str, partial: bool, unnamed_most: us
         states: BTreeMap::new(),
         pattern_names: vec![String::new(); program.regex_patterns.len()],
         class_states: BTreeMap::new(),
+        above: ClassesAbove::default(),
+        above_places: BTreeMap::new(),
+        alike: BTreeMap::new(),
         python,
     };
     builder.name_values();
@@ -959,6 +1068,7 @@ fn generate_as(program: &Program, package: &str, partial: bool, unnamed_most: us
         mode_caps_widened: Vec::new(),
         model_types: Vec::new(),
         classes,
+        above: builder.above,
         recursion_limit: recursion_limit(builder.types.depth),
     }
 }
@@ -1156,6 +1266,12 @@ struct Gen<'p> {
     /// Python: the thread-local of each class attribute the program
     /// changes, by (file, class, attribute).
     class_states: BTreeMap<(String, String, String), String>,
+    /// What [`Gen::show_above`] found, with the place of each class by
+    /// (file, name).
+    above: ClassesAbove,
+    above_places: BTreeMap<(String, String), usize>,
+    /// [`alike_below`] of the error classes, by (file, name).
+    alike: BTreeMap<(String, String), bool>,
     python: bool,
 }
 
@@ -2495,9 +2611,13 @@ impl Gen<'_> {
                 .methods
                 .iter()
                 .any(|m| m.function.name == "__post_init__");
+        let above = self.types.above(class);
+        let unknown = types::constructor_unknown(class, &above);
+        self.note_left_out(module, rust_mod, &owner, class, above.len());
         match &class.constructor {
             Some(ctor)
                 if dataclass
+                    && unknown.is_none()
                     && self.dataclass_constructor(module, rust_mod, &owner, class, ctor) => {}
             Some(ctor) => {
                 let mut slot = self.function_slot(
@@ -2514,7 +2634,12 @@ impl Gen<'_> {
                     // class's, whose methods are slots of their own.
                     slot.regex_helper = self.class_body_regex_helper(&module.file, class);
                 }
-                slot.hints.extend(self.shown_above(class));
+                if let Some(reason) = unknown {
+                    self.notes.push(constructor_note(module, class, &reason));
+                    (slot.signature, slot.unmapped) = (None, Some(reason));
+                }
+                slot.hints
+                    .extend(self.show_above(&slot.id, rust_mod, &owner, class));
                 self.slots.push(slot);
             }
             None => self.default_constructor(module, rust_mod, &owner, class),
@@ -2641,11 +2766,14 @@ impl Gen<'_> {
         rust_mod: &str,
         class: &ir::Class,
     ) -> Option<Result<FunctionForm, String>> {
-        let program = self.program;
-        let above = types::classes_above(class, |file, name| program.item(file, name));
+        let above = self.types.above(class);
+        if let Some(reason) = types::constructor_unknown(class, &above) {
+            return Some(Err(reason));
+        }
         let (file, ctor) =
             (above.iter()).find_map(|(file, c)| Some((*file, c.constructor.as_ref()?)))?;
-        Some((self.types).function_form(ctor, file, rust_mod, false))
+        let form = (self.types).function_form(ctor, file, rust_mod, false);
+        Some(form.map_err(|reason| cut(&reason, types::CAUSE)))
     }
 
     /// The class above `class` as the code of `rust_mod` names it, and its
@@ -2655,19 +2783,23 @@ impl Gen<'_> {
     /// `message` of Python is `str(exc)`, which a `__str__` may make of what
     /// the class below has.
     fn made_above(
-        &self,
+        &mut self,
         rust_mod: &str,
         class: &ir::Class,
         form: &FunctionForm,
         fields: &[ClassField],
     ) -> Option<(String, Vec<ClassField>)> {
-        let above = types::classes_above(class, |file, name| self.program.item(file, name));
+        let above = self.types.above(class);
         let worded = |c: &ir::Class| c.methods.iter().any(|m| m.function.name == "__str__");
         let passed = (form.params.iter()).all(|p| is_plain_value(&p.ty))
             && (fields.iter())
                 .filter(|f| matches!(f.first, FirstValue::Above))
                 .all(|f| is_plain_value(&f.ty))
-            && (above.iter()).all(|(_, c)| alike_below(c, self.python))
+            && (above.iter()).all(|(file, c)| {
+                let key = (file.to_string(), c.name.clone());
+                let known = self.alike.entry(key);
+                *known.or_insert_with(|| alike_below(c, self.python))
+            })
             && !(self.python && (above.iter().map(|(_, c)| *c)).chain([class]).any(worded));
         let (file, parent) = above.first().filter(|_| passed)?;
         let declared = (self.types.declared).get(&(file.to_string(), parent.name.clone()))?;
@@ -2683,23 +2815,79 @@ impl Gen<'_> {
         Some((path, theirs))
     }
 
-    /// For the model: the classes above the error class `class` that have
-    /// fields or a constructor, as written. They may be in another file,
-    /// which the prompt does not show.
-    fn shown_above(&self, class: &ir::Class) -> Option<String> {
-        let above = types::classes_above(class, |file, name| self.program.item(file, name));
-        let shown: Vec<&str> = (above.iter())
-            .filter(|(_, c)| c.constructor.is_some() || c.fields.iter().any(|f| !f.is_static))
-            .map(|(_, c)| c.snippet.source.as_str())
-            .collect();
-        if shown.is_empty() {
-            return None;
+    /// For the model, which writes the constructor `slot` of the error class
+    /// `class`: where its values come from. The prompt shows the classes
+    /// above it once, however many constructors need them
+    /// ([`ClassesAbove`]).
+    fn show_above(
+        &mut self,
+        slot: &str,
+        rust_mod: &str,
+        owner: &str,
+        class: &ir::Class,
+    ) -> Option<String> {
+        let above = self.types.above(class);
+        let mut nearest = None;
+        for (file, class) in above.iter().rev() {
+            let classes = &mut self.above.classes;
+            let key = (file.to_string(), class.name.clone());
+            let place = self.above_places.entry(key).or_insert_with(|| {
+                classes.push(ClassAbove {
+                    file: file.to_string(),
+                    source: class.snippet.source.clone(),
+                    above: nearest,
+                });
+                classes.len() - 1
+            });
+            nearest = Some(*place);
         }
-        let (fence, name) = (if self.python { "python" } else { "ts" }, &class.name);
+        self.above.nearest.insert(slot.to_string(), nearest?);
+        let key = (rust_mod.to_string(), owner.to_string());
+        let left_out = self.types.left_out.get(&key).into_iter();
+        let names: Vec<String> = (left_out.flat_map(|fields| &fields.first))
+            .map(|(field, _)| format!("`{}`", escape_controls(field)))
+            .collect();
+        let left_out = match names.is_empty() {
+            true => String::new(),
+            false => format!(" The struct has no place for {}.", names.join(", ")),
+        };
         Some(format!(
-            "`{name}` has the fields of the classes it extends, with the values they get there, and their constructor when it has none of its own:\n```{fence}\n{}\n```",
-            shown.join("\n\n")
+            "`{owner}` has the fields of the classes it extends, shown above, with the values they get there, and their constructor when it has none of its own.{left_out}"
         ))
+    }
+
+    /// Says which fields of the classes above it the struct of the error
+    /// class `class` is without. `found`: how many of those the program has.
+    fn note_left_out(
+        &mut self,
+        module: &ir::Module,
+        rust_mod: &str,
+        owner: &str,
+        class: &ir::Class,
+        found: usize,
+    ) {
+        let (file, name) = (&module.file, cut(&class.name, types::CAUSE));
+        if let Some(missing) = types::missing_above(class, found) {
+            self.notes.push(format!(
+                "{file}: {name}: 상위 클래스 {}을(를) 찾지 못해 그 필드를 struct에 넣지 못했습니다",
+                cut(missing, types::CAUSE)
+            ));
+        }
+        let key = (rust_mod.to_string(), owner.to_string());
+        let Some(fields) = self.types.left_out.get(&key) else {
+            return;
+        };
+        let shown: Vec<String> = (fields.first.iter().take(5))
+            .map(|(field, reason)| format!("{field}({reason})"))
+            .collect();
+        let more = match fields.count - shown.len() {
+            0 => String::new(),
+            more => format!(" 외 {more}개"),
+        };
+        self.notes.push(format!(
+            "{file}: {name}: 상위 클래스의 필드를 struct에 넣지 못했습니다: {}{more}",
+            shown.join(", ")
+        ));
     }
 
     /// `new()` for a class without a constructor: the field initializers,
@@ -2727,10 +2915,7 @@ impl Gen<'_> {
         let (form, unmapped) = match self.inherited_form(rust_mod, class) {
             Some(Ok(form)) => (Some(form), None),
             Some(Err(reason)) => {
-                self.notes.push(format!(
-                    "{}: {}이(가) 물려받은 생성자의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: {reason}",
-                    module.file, class.name
-                ));
+                self.notes.push(constructor_note(module, class, &reason));
                 (None, Some(reason))
             }
             None => (None, None),
@@ -2738,6 +2923,10 @@ impl Gen<'_> {
         let above = form
             .as_ref()
             .and_then(|form| self.made_above(rust_mod, class, form, &fields));
+        let theirs: HashMap<&str, &str> = (above.iter())
+            .flat_map(|(_, theirs)| theirs)
+            .map(|f| (f.ts_name.as_str(), f.rust_name.as_str()))
+            .collect();
         let mut inits = Vec::new();
         let mut all_rules = unmapped.is_none() && form.is_some() == above.is_some();
         for (i, field) in fields.iter().enumerate() {
@@ -2753,10 +2942,7 @@ impl Gen<'_> {
                     {
                         rule_initializer(ty, Some(&name))
                     }
-                    _ => (above.iter())
-                        .flat_map(|(_, theirs)| theirs)
-                        .find(|f| f.ts_name == field.ts_name)
-                        .map(|f| format!("base.{}", f.rust_name)),
+                    _ => (theirs.get(field.ts_name.as_str())).map(|name| format!("base.{name}")),
                 },
                 FirstValue::Written(init)
                     if error && field.builtin && (self.python || init.is_none()) =>
@@ -2810,12 +2996,13 @@ impl Gen<'_> {
         let mut hints = self.enum_values(&module.file, |line| {
             (class.snippet.span.line..=class.snippet.span.end_line).contains(line)
         });
+        let id = format!("{rust_mod}::{owner}::new");
         if rule_body.is_none() {
-            hints.extend(self.shown_above(class));
+            hints.extend(self.show_above(&id, rust_mod, owner, class));
         }
         self.slots.push(Slot {
             state: None,
-            id: format!("{rust_mod}::{owner}::new"),
+            id,
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
             owner: Some(owner.to_string()),
@@ -3164,6 +3351,15 @@ fn is_plain_value(ty: &RTy) -> bool {
     }
 }
 
+/// Why the model writes the constructor of `class` whole.
+fn constructor_note(module: &ir::Module, class: &ir::Class, reason: &str) -> String {
+    format!(
+        "{}: {}의 생성자의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: {reason}",
+        module.file,
+        cut(&class.name, types::CAUSE)
+    )
+}
+
 /// Whether making a class that extends `class` gives the fields of `class`
 /// the values that making a `class` gives them. Read from the source: its
 /// constructor only assigns to fields of `this` (`self`). What it reads
@@ -3194,11 +3390,15 @@ fn alike_below(class: &ir::Class, python: bool) -> bool {
             return false;
         };
         let rest = rest.trim_start_matches(word).trim_start_matches(' ');
-        let Some((hint, value)) = rest.split_once('=') else {
-            return false;
+        // What follows a hint is on its line.
+        let rest = match python && rest.starts_with(':') {
+            true => rest
+                .split('\n')
+                .next()
+                .and_then(|line| line.split_once('=')),
+            false => rest.strip_prefix('=').map(|value| ("", value)),
         };
-        let hinted = python && hint.starts_with(':') && !hint.contains('\n');
-        (hint.is_empty() || hinted) && !value.starts_with(['=', '>'])
+        rest.is_some_and(|(_, value)| !value.starts_with(['=', '>']))
     };
     let alone = |text: &str| {
         text.match_indices(this).all(|(at, _)| {

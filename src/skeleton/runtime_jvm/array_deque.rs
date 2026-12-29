@@ -8,7 +8,9 @@ use super::collection::{Action, CollectionOps, Test};
 use super::deque::DequeOps;
 use super::exceptions::{concurrent_modification, illegal_state, no_such_element, null_pointer};
 use super::past_arrays::{PastArrays, Work};
+use super::pipeline::{Facts, Source, Step};
 use super::queue::QueueOps;
+use super::stream_sources::Start;
 use super::{
     Collection, Deque, Iterate, Iterator, Object, OrThrow, Throwable, ToCollection, unsupported,
 };
@@ -194,9 +196,13 @@ impl<T: Object> Ring<T> {
 
     /// The places from `from` on to the end as they are now.
     fn places(&self, from: usize) -> Vec<usize> {
+        self.places_to(from, self.tail.get())
+    }
+
+    fn places_to(&self, from: usize, to: usize) -> Vec<usize> {
         let mut places = Vec::new();
         let mut i = from;
-        while i != self.tail.get() {
+        while i != to {
             places.push(i);
             i = self.after(i);
         }
@@ -316,6 +322,14 @@ impl<T: Object> CollectionOps<T> for Ring<T> {
         self.tail.set(0);
     }
 
+    fn source(self: Rc<Self>) -> Start<T> {
+        let source = Streamed {
+            ring: self,
+            left: None,
+        };
+        (Box::new(source), Facts::default())
+    }
+
     fn for_each(self: Rc<Self>, action: &mut Action<'_, T>) -> Result<(), Throwable> {
         let (places, work) = (self.places(self.head.get()), self.arrays.work());
         let end = self.tail.get();
@@ -367,6 +381,55 @@ impl<T: Object> DequeOps<T> for Ring<T> {
 
     fn descending_iterator(self: Rc<Self>) -> Iterator<T> {
         Iterator::new(Places::new(self, true))
+    }
+}
+
+/// A stream over the places. It sees a change only where it meets a free
+/// place.
+struct Streamed<T> {
+    ring: Rc<Ring<T>>,
+    /// The next place and the end, since it was looked at.
+    left: Option<(usize, usize)>,
+}
+
+impl<T: Object> Streamed<T> {
+    fn left(&mut self) -> (usize, usize) {
+        let ring = &self.ring;
+        *self
+            .left
+            .get_or_insert_with(|| (ring.head.get(), ring.tail.get()))
+    }
+}
+
+impl<T: Object> Source<T> for Streamed<T> {
+    fn size(&mut self) -> Option<i64> {
+        let (at, end) = self.left();
+        Some(self.ring.distance(at, end) as i64)
+    }
+
+    fn all(&mut self, to: &mut Action<'_, T>) -> Step {
+        let (at, end) = self.left();
+        self.left = Some((end, end));
+        let (places, work) = (self.ring.places_to(at, end), self.ring.arrays.work());
+        let is_free = |i: Option<&usize>| i.is_some_and(|i| self.ring.at(*i).is_none());
+        if is_free(places.first()) || is_free(places.last()) {
+            return Err(concurrent_modification());
+        }
+        for i in places {
+            to(self.ring.seen(&work, i))?;
+        }
+        Ok(())
+    }
+
+    fn one(&mut self, to: &mut Action<'_, T>) -> Result<bool, Throwable> {
+        let (at, end) = self.left();
+        if at == end {
+            return Ok(false);
+        }
+        let x = self.ring.at(at).ok_or_else(concurrent_modification)?;
+        self.left = Some((self.ring.after(at), end));
+        to(x)?;
+        Ok(true)
     }
 }
 

@@ -6,7 +6,9 @@ use super::collection::{Action, CollectionOps, Sort, Test, remove_one, remove_wh
 use super::entry::Pair;
 use super::exceptions::unsupported_operation;
 use super::map::{MapOps, Refusal, View};
+use super::pipeline::{Facts, Source, Step, Varied};
 use super::set::{remove_all_of_set, retain_all};
+use super::stream_sources::Start;
 use super::{
     Collection, Comparator, Entry, Iterate, Iterator, Object, OrThrow, SimpleEntry, Throwable,
 };
@@ -185,6 +187,16 @@ impl<K: Object, V: Object, T: Object> CollectionOps<T> for MapView<K, V, T> {
         self.map.clone().clear();
     }
 
+    fn source(self: Rc<Self>) -> Start<T> {
+        let (pairs, facts) = self.map.clone().source(self.view);
+        let facts = Facts {
+            natural: facts.natural && self.view == View::Keys,
+            distinct: self.view != View::Values,
+            short: false,
+        };
+        (Box::new(OfPairs { pairs, view: self }), facts)
+    }
+
     fn for_each(self: Rc<Self>, action: &mut Action<'_, T>) -> Result<(), Throwable> {
         let map = self.map.clone();
         map.each_of_view(&mut |pair| action((self.of)(&self.map, pair)))
@@ -197,6 +209,32 @@ impl<K: Object, V: Object, T: Object> MapView<K, V, T> {
         if self.map.refusal() == Some(Refusal::Always) {
             unsupported_operation();
         }
+    }
+}
+
+/// The source of a stream of a view.
+struct OfPairs<K: Object, V: Object, T: Object> {
+    pairs: Box<dyn Source<Rc<Pair<K, V>>>>,
+    view: Rc<MapView<K, V, T>>,
+}
+
+impl<K: Object, V: Object, T: Object> Source<T> for OfPairs<K, V, T> {
+    fn size(&mut self) -> Option<i64> {
+        self.pairs.size()
+    }
+
+    fn all(&mut self, to: &mut Action<'_, T>) -> Step {
+        let view = &self.view;
+        self.pairs.all(&mut |pair| to((view.of)(&view.map, pair)))
+    }
+
+    fn one(&mut self, to: &mut Action<'_, T>) -> Result<bool, Throwable> {
+        let view = &self.view;
+        self.pairs.one(&mut |pair| to((view.of)(&view.map, pair)))
+    }
+
+    fn in_any_order(&mut self, varied: &Varied) {
+        self.pairs.in_any_order(varied);
     }
 }
 

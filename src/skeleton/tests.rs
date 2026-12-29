@@ -5409,6 +5409,13 @@ fn an_error_class_has_the_fields_and_the_constructor_of_those_above_it() {
         error("Moved", 11, &["Placed", "Error"], vec![]),
         hidden("Hides", 12, &["Error"]),
         hidden("HidesToo", 13, &["Hides", "Error"]),
+        // `declare message: string`: the constructor above takes no message.
+        error(
+            "Told",
+            14,
+            &["Named", "Error"],
+            vec![ir_class_field("message", text(), None)],
+        ),
     ];
     let program = Program::from_json(
         &serde_json::json!({
@@ -5436,6 +5443,7 @@ fn an_error_class_has_the_fields_and_the_constructor_of_those_above_it() {
         ("Gone", "    pub code: f64,\n"),
         ("Again", "    pub code: f64,\n"),
         ("Moved", "    pub place: MovedPlace,\n"),
+        ("HidesToo", "    #[serde(skip)]\n    pub seen: f64,\n"),
     ] {
         let expect = format!("pub struct {name} {{\n{builtin}{own}}}");
         assert!(code.contains(&expect), "{expect}\n{code}");
@@ -5494,6 +5502,11 @@ fn an_error_class_has_the_fields_and_the_constructor_of_those_above_it() {
             "pub fn new(message: &str, place: &ConstructorPlace) -> Self",
             None,
         ),
+        (
+            "Told",
+            "pub fn new(limit: f64) -> Result<Self, Exception>",
+            None,
+        ),
     ] {
         let id = format!("a::{name}::new");
         assert_eq!(constructor(&s, &id), (signature, body), "{name}");
@@ -5509,7 +5522,7 @@ fn an_error_class_has_the_fields_and_the_constructor_of_those_above_it() {
     assert_eq!(
         s.notes,
         [
-            "a.ts: HidesToo: 클래스 HidesToo: 상위 클래스 Hides에도 있는 비공개 필드 seen는 지원하지 않습니다"
+            "a.ts: HidesToo: 상위 클래스의 필드를 struct에 넣지 못했습니다: seen(HidesToo에도 같은 이름이 있고 한쪽이 비공개임)"
         ]
     );
     let (passed, report) = cargo_check(&s);
@@ -5519,7 +5532,7 @@ fn an_error_class_has_the_fields_and_the_constructor_of_those_above_it() {
 /// Issue #388, Python: the same rules, but a field is there once `__init__`
 /// has run, so a class whose own does not call the one above has only the
 /// class attributes of those above it. The `__init__` made for a dataclass
-/// takes the fields of the dataclasses above it too, which is refused.
+/// takes the fields of the dataclasses above it too: the model writes it.
 #[test]
 fn a_python_exception_has_the_fields_its_init_gives_it() {
     let (text, int) = (|| ir_kind("string"), || ir_kind("int"));
@@ -5608,6 +5621,13 @@ fn a_python_exception_has_the_fields_its_init_gives_it() {
         ),
         dataclass(error("Data", 13, &["Exception"], vec![code(None)]), "code"),
         error("Same", 14, &["Data", "Exception"], vec![]),
+        // `message: str = "own"`, which hides `str(exc)` of the class above.
+        error(
+            "Own",
+            18,
+            &["AppError", "Exception"],
+            vec![ir_class_field("message", text(), Some("\"own\""))],
+        ),
         dataclass(
             error(
                 "More",
@@ -5627,6 +5647,7 @@ fn a_python_exception_has_the_fields_its_init_gives_it() {
         ("Below", "    pub path: String,\n"),
         ("Keeps", "    pub code: i64,\n    pub path: String,\n"),
         ("Same", "    pub code: i64,\n"),
+        ("More", "    pub code: i64,\n    pub line: i64,\n"),
     ] {
         let expect = format!("pub struct {name} {{\n    pub message: String,\n{own}}}");
         assert!(code.contains(&expect), "{expect}\n{code}");
@@ -5641,6 +5662,7 @@ fn a_python_exception_has_the_fields_its_init_gives_it() {
             ),
         ),
         ("Fixed", app, None),
+        ("Own", app, None),
         ("Worded", app, None),
         ("Reworded", app, None),
         (
@@ -5666,27 +5688,219 @@ fn a_python_exception_has_the_fields_its_init_gives_it() {
     assert_eq!(
         s.notes,
         [
-            "a.py: More: 클래스 More: dataclass인 오류 클래스 Data을(를) 상속한 dataclass는 지원하지 않습니다"
+            "a.py: More의 생성자의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: dataclass More의 __init__은 상위 dataclass Data의 필드도 받음"
         ]
     );
+    assert_eq!(s.slot("a::More::new").unwrap().signature, None);
     let (passed, report) = cargo_check(&s);
     assert!(passed, "{report}");
 }
 
 /// Issue #388: the core of a partial conversion may leave out the module of
-/// the class above. What that one has is not known then.
+/// the class above. What that one has is not known then: the notes say so,
+/// and the model writes the constructor.
 #[test]
-fn an_error_class_whose_parent_is_not_there_is_refused() {
+fn an_error_class_whose_parent_is_not_there_says_what_it_is_without() {
     let class = ir_error("NotFound", 1, ("gone.ts", &["AppError", "Error"]), vec![]);
     let s = generate(
         &ir_program_unchecked("typescript", "a.ts", vec![class]),
         "demo",
     );
+    assert!(
+        declarations(&s)
+            .contains("pub struct NotFound {\n    pub name: String,\n    pub message: String,\n}")
+    );
+    let slot = s.slot("a::NotFound::new").unwrap();
+    assert_eq!((&slot.signature, &slot.rule_body), (&None, &None));
     assert_eq!(
         s.notes,
         [
-            "a.ts: NotFound: 클래스 NotFound: 상위 클래스 AppError을(를) 찾지 못해 물려받는 필드를 알 수 없습니다"
+            "a.ts: NotFound: 상위 클래스 AppError을(를) 찾지 못해 그 필드를 struct에 넣지 못했습니다",
+            "a.ts: NotFound의 생성자의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 상위 클래스 AppError을(를) 찾지 못함"
         ]
+    );
+}
+
+/// Issue #388: a field of an error class whose type is not known
+/// (`self.details = details or {}`) refused every class below, which had a
+/// struct before they had its fields. They have one without that field, and
+/// the notes and the request say so. The same when the type is refused only
+/// later, and when a class of the program is what holds the exception.
+#[test]
+fn an_error_class_is_there_without_a_field_above_it_that_has_no_type() {
+    let error =
+        |name: &str, line, above: &[&str], fields| ir_error(name, line, ("a.py", above), fields);
+    let list = |name: &str| ir_array(ir_named("a.py", name));
+    let app = with_constructor(
+        error(
+            "AppError",
+            1,
+            &["Exception"],
+            vec![
+                ir_class_field("code", ir_kind("int"), None),
+                ir_class_field("details", ir_kind("unknown"), None),
+                ir_class_field("batch", ir_named("a.py", "Batch"), None),
+            ],
+        ),
+        &[("message", ir_kind("string")), ("code", ir_kind("int"))],
+        "def __init__(self, message: str, code: int):\n    super().__init__(message)\n    self.code = code\n    self.details = {}",
+    );
+    let items = vec![
+        app,
+        error("Late", 2, &["AppError", "Exception"], vec![]),
+        with_constructor(
+            error("Missing", 3, &["Late", "AppError", "Exception"], vec![]),
+            &[("name", ir_kind("string"))],
+            "def __init__(self, name: str):\n    super().__init__(name, 404)",
+        ),
+        ir_class(
+            "Batch",
+            4,
+            vec![
+                ir_class_field("errors", list("Late"), None),
+                ir_class_field("raw", ir_kind("unknown"), None),
+            ],
+        ),
+    ];
+    let s = generate(&ir_program("python", "a.py", items), "demo");
+    let code = declarations(&s);
+    for name in ["Late", "Missing"] {
+        let expect =
+            format!("pub struct {name} {{\n    pub message: String,\n    pub code: i64,\n}}");
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+    assert!(!code.contains("pub struct AppError"), "{code}");
+    let app = "pub fn new(message: &str, code: i64) -> Self";
+    assert_eq!(constructor(&s, "a::Late::new"), (app, None));
+    let unknown = "타입 힌트도 실행 중 관찰한 타입도 없음";
+    let of_batch = format!("필드 raw: {unknown}");
+    let left_out = |name: &str| {
+        format!(
+            "a.py: {name}: 상위 클래스의 필드를 struct에 넣지 못했습니다: details({unknown}), batch({of_batch})"
+        )
+    };
+    assert_eq!(
+        s.notes,
+        [
+            format!("a.py: AppError: 필드 details: {unknown}"),
+            format!("a.py: Batch: {of_batch}"),
+            left_out("Late"),
+            left_out("Missing"),
+        ]
+    );
+    for name in ["Late", "Missing"] {
+        let hints = s.slot(&format!("a::{name}::new")).unwrap().hints.join("\n");
+        assert!(
+            hints.ends_with("The struct has no place for `details`, `batch`."),
+            "{hints}"
+        );
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
+/// Review of PR #393: 2,000 fields and 2,000 classes below them, a source of
+/// 74 KB, gave 156 MB of Rust in 20 s. The inherited fields of a program
+/// have a limit, and a class past it says what it is without. A name of the
+/// source is cut in a reason that stands at every class below.
+#[test]
+fn the_fields_that_error_classes_inherit_have_a_limit() {
+    let program = |classes: usize| {
+        let long = "x".repeat(10_000);
+        let fields = (0..300).map(|n| ir_class_field(&format!("f{n}"), ir_kind("int"), None));
+        let mut items = vec![with_constructor(
+            ir_error("App", 1, ("a.py", &["Exception"]), fields.collect()),
+            &[(long.as_str(), ir_kind("unknown"))],
+            "def __init__(self, x): ...",
+        )];
+        items.extend((0..classes).map(|n| {
+            let above: &[&str] = &["App", "Exception"];
+            ir_error(&format!("E{n}"), n + 2, ("a.py", above), vec![])
+        }));
+        generate(&ir_program_unchecked("python", "a.py", items), "demo")
+    };
+    let few = program(2);
+    assert_eq!(few.modules[0].header.matches("pub f299: i64").count(), 3);
+    assert!(few.notes.iter().all(|note| note.contains("시그니처")));
+    let many = program(400);
+    let header = &many.modules[0].header;
+    assert!(header.len() < 2 * super::types::INHERITED_BYTES);
+    let whole = header.matches("pub f299: i64").count();
+    assert!((100..400).contains(&whole), "{whole}");
+    let last = "a.py: E399: 상위 클래스의 필드를 struct에 넣지 못했습니다: f0(프로그램의 물려받은 필드가 너무 많음(4MiB까지)), ";
+    let note = many.notes.iter().find(|note| note.starts_with(last));
+    assert!(
+        note.is_some_and(|note| note.ends_with(" 외 295개")),
+        "{note:?}"
+    );
+    assert!(header.contains("pub struct E399 {\n    pub message: String,\n}"));
+    let below = many.notes.iter().filter(|note| note.starts_with("a.py: E"));
+    let longest = below.map(String::len).max();
+    assert!(longest < Some(1_000), "{longest:?}");
+}
+
+/// Review of PR #393: the class between two others that has only a method
+/// was left out of the request, and the constructor two classes up gives
+/// `status` what that method returns. Every class above is shown, once for
+/// all that extend it, and not again in the file that is shown whole.
+#[test]
+fn a_request_shows_the_classes_above_in_other_files_once() {
+    let source = |mut class: serde_json::Value, source: &str| {
+        class["snippet"]["source"] = source.into();
+        class
+    };
+    let error =
+        |name: &str, line, file: &str, above: &[&str]| ir_error(name, line, (file, above), vec![]);
+    let base = "class AppError extends Error {\n  status: number;\n  constructor(message: string) {\n    super(message);\n    this.status = this.statusCode();\n  }\n  statusCode() { return 500; }\n}";
+    let http = "class NotFoundError extends AppError {\n  override statusCode() { return 404; }\n}";
+    let user = "class UserNotFound extends NotFoundError {}\n";
+    let mut app = with_constructor(
+        source(error("AppError", 1, "base.ts", &["Error"]), base),
+        &[("message", ir_kind("string"))],
+        "constructor(message: string) {\n    super(message);\n    this.status = this.statusCode();\n  }",
+    );
+    app["fields"] = serde_json::json!([ir_class_field("status", ir_kind("number"), None)]);
+    let above: &[&str] = &["NotFoundError", "AppError", "Error"];
+    let below = |name: &str, line| source(error(name, line, "http.ts", above), user);
+    let program = Program::from_json(
+        &serde_json::json!({
+            "schema_version": 2, "lang": "typescript", "frontend": "typescript",
+            "modules": [
+                {"file": "base.ts", "statements": [], "imports": [], "items": [app]},
+                {"file": "http.ts", "statements": [], "imports": [],
+                    "items": [source(error("NotFoundError", 1, "base.ts", &["AppError", "Error"]), http)]},
+                {"file": "main.ts", "statements": [], "imports": [], "items": [
+                    below("UserNotFound", 1), below("PageNotFound", 2),
+                    source(error("Own", 3, "main.ts", &["UserNotFound", "NotFoundError", "AppError", "Error"]), "class Own")]},
+            ],
+            "unsupported": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let s = generate(&program, "demo");
+    let main: BTreeMap<String, String> = [("main.ts".to_string(), user.to_string())].into();
+    let prompt = |ids: &[&str], sources: &BTreeMap<String, String>| {
+        let slots: Vec<&Slot> = ids.iter().map(|id| s.slot(id).unwrap()).collect();
+        crate::fill::prompt::fill(&s, &Filled::default(), "main_ts", sources, &slots, &[])
+    };
+    let new = |name: &str| format!("main_ts::{name}::new");
+    let (user_new, page_new, own_new) = (new("UserNotFound"), new("PageNotFound"), new("Own"));
+    let all = prompt(&[&user_new, &page_new, &own_new], &main);
+    let shown = format!(
+        "The classes that classes of these functions extend:\n\nTypeScript `http.ts`:\n\n```ts\n{http}\n```\n\nTypeScript `base.ts`:\n\n```ts\n{base}\n```\n\n"
+    );
+    assert!(all.contains(&shown), "{all}");
+    for text in [http, base, user.trim_end()] {
+        assert_eq!(all.matches(text).count(), 1, "{text}\n{all}");
+    }
+    // One constructor asked for again still has them, and without the file
+    // the class in it is shown too.
+    assert!(prompt(&[&own_new], &main).contains(&shown));
+    let alone = prompt(&[&own_new], &BTreeMap::new());
+    assert!(
+        alone.contains("extend:\n\nTypeScript `main.ts`:\n\n```ts\nclass UserNotFound"),
+        "{alone}"
     );
 }
 
