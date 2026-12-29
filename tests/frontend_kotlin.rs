@@ -2031,6 +2031,25 @@ fn a_null_of_the_jdk_is_followed_into_what_holds_it() {
         .collect();
     assert_eq!(found, expected);
 }
+
+/// With a default of another type than the values it is no member of `Map`,
+/// but an extension of the library.
+#[test]
+fn a_default_of_another_type_is_read() {
+    let program = read(
+        r#"fun named(all: MutableMap<String, Int>, key: String): Any = all.getOrDefault(key, "none")
+
+fun main() {
+    println(named(mutableMapOf("a" to 1), "b"))
+}
+"#,
+    );
+    assert_eq!(unsupported(&program), []);
+    let main = part(&program, "MainKt");
+    let line = "  named(all: Map<String, Box(i32)>, key: String) Object";
+    assert!(main.lines().any(|l| l == line), "{main}");
+}
+
 /// After `x is String` the value is a text, whatever else `x` can be: the
 /// object that has none of its own is not shown.
 #[test]

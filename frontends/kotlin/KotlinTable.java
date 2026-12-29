@@ -220,6 +220,7 @@ final class KotlinTable {
         [Map]
         isNotEmpty() free; isNullOrEmpty() free; ifEmpty(Function0); orEmpty(); iterator(); get(Object) free hash; contains(Object) free hash
         containsKey(Object) free hash; containsValue(Object) free equals; getOrElse(Object,Function0) free hash; getOrPut(Object,Function0) free changes hash
+        getOrDefault(Object,Object) free hash
         getValue(Object) free hash NoSuchElementException; set(Object,Object) changes hash; remove(Object) free changes hash
         plusAssign(Pair) changes hash; plusAssign(Map) changes hash; plusAssign(Iterable) changes hash; minusAssign(Object) changes hash
         putAll(Iterable) changes hash; putAll(Pair[]) changes hash
