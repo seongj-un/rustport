@@ -988,6 +988,11 @@ func results(fd *ast.FuncDecl, stack []ast.Node, info *types.Info) (all []*types
 	return all
 }
 
+// manyReturned is how many values of named results the bare returns of one
+// function may give back to be read one by one. No public program has more
+// than 171; 3,000 results and 3,000 returns took all the memory (issue #231).
+const manyReturned = 1 << 14
+
 // keptLocals are the places in a function where a slice or map one of its
 // variables holds is given to a value package variables may hold, and is
 // used again after that, when either of the two changes it. The variables
@@ -996,6 +1001,7 @@ func results(fd *ast.FuncDecl, stack []ast.Node, info *types.Info) (all []*types
 func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 	same := x.sameIn(fd.Body, info)
 	uses := map[*types.Var][]localUse{}
+	returned, unread := 0, map[*types.Var]bool{} // the sets with a result beyond manyReturned
 	note := func(u localUse, stack []ast.Node) {
 		for k, p := range stack[:len(stack)-1] {
 			switch p := p.(type) {
@@ -1037,7 +1043,12 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 	withStack(fd.Body, func(n ast.Node, stack []ast.Node) {
 		if ret, ok := n.(*ast.ReturnStmt); ok && len(ret.Results) == 0 {
 			for _, v := range results(fd, stack, info) {
-				if x.mayShare(v.Type()) {
+				if !x.mayShare(v.Type()) {
+					continue
+				}
+				if returned++; returned > manyReturned {
+					unread[same.find(v)] = true
+				} else {
 					note(localUse{v: v, pos: ret.Pos(), flags: useFlags{returned: true}, touches: x.reached(v.Type(), false), of: v.Type()}, stack)
 				}
 			}
@@ -1106,6 +1117,9 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 				}
 				if same.callers[one] {
 					c.elsewhere.used++
+				}
+				if unread[one] {
+					c.elsewhere = c.elsewhere.plus(done{1, 1})
 				}
 				for _, v := range same.global[one] {
 					if x.reached(v.Type(), false).meets(given) {
