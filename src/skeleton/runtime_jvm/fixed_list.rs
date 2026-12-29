@@ -10,6 +10,7 @@ use super::exceptions::{
 use super::iterator::Iterate;
 use super::list::{Change, ListOps, check_range, no_element, outside};
 use super::list_iterator::{Manner, Walk};
+use super::object::same_or_equal;
 use super::{
     Array, Collection, Comparator, Iterator, List, Object, Throwable, ToCollection, sorting,
 };
@@ -60,6 +61,26 @@ impl<T: Object> FixedList<T> {
         matches!(self.made_by, Fixed::Of | Fixed::PartOf)
     }
 
+    /// The first or the last element that `x` equals. Copies of one object
+    /// are asked once.
+    fn place(&self, x: &T, last: bool) -> i32 {
+        let n = self.elements.len();
+        let mut places = 0..match self.made_by {
+            Fixed::Copies => n.min(1),
+            _ => n,
+        };
+        let is_there = |i: &usize| self.is_it(x, &self.elements[*i]);
+        let at = match last {
+            false => places.find(is_there),
+            true => places.rfind(is_there),
+        };
+        match at {
+            None => -1,
+            Some(_) if last && self.made_by == Fixed::Copies => n as i32 - 1,
+            Some(i) => i as i32,
+        }
+    }
+
     /// Whether `x` equals `y`, an element. All but the smallest lists of
     /// `List.of` do not ask an object that is `y` itself.
     fn is_it(&self, x: &T, y: &T) -> bool {
@@ -67,7 +88,10 @@ impl<T: Object> FixedList<T> {
             Fixed::Of => self.elements.len() < 3,
             made_by => made_by != Fixed::PartOf,
         };
-        !asks && x.same(y) || x.equals(y)
+        match asks {
+            true => x.equals(y),
+            false => same_or_equal(x, y),
+        }
     }
 
     fn null_free(&self, x: &T) {
@@ -211,14 +235,12 @@ impl<T: Object> ListOps<T> for FixedList<T> {
 
     fn index_of(self: Rc<Self>, x: &T) -> i32 {
         self.null_free(x);
-        let at = self.elements.iter().position(|y| self.is_it(x, y));
-        at.map_or(-1, |i| i as i32)
+        self.place(x, false)
     }
 
     fn last_index_of(self: Rc<Self>, x: &T) -> i32 {
         self.null_free(x);
-        let at = self.elements.iter().rposition(|y| self.is_it(x, y));
-        at.map_or(-1, |i| i as i32)
+        self.place(x, true)
     }
 
     fn sort(self: Rc<Self>, by: Option<&Comparator<T>>) {

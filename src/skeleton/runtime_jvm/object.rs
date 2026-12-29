@@ -1,6 +1,7 @@
 //! What every object can do, and `java.lang.Object` itself as a value.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -18,6 +19,12 @@ pub trait Object: Clone + 'static {
     /// saves some work with such elements.
     #[doc(hidden)]
     const PLAIN: bool = false;
+
+    /// The name of a class of the program with type parameters. Rust has a
+    /// type for every `Box<T>`, and Java one class: where the types differ
+    /// and the classes do not, the runtime does not know the answer.
+    #[doc(hidden)]
+    const GENERIC: &'static str = "";
 
     /// `x.getClass().getName()`: `shop.Main$Row`.
     fn class_name(&self) -> &str;
@@ -42,7 +49,9 @@ pub trait Object: Clone + 'static {
     /// copies are handles of one object writes it; for a value that never
     /// changes it is [`equals`](Object::equals).
     fn same(&self, other: &Self) -> bool {
-        self.equals(other)
+        let equal = self.equals(other);
+        SAME_ASKED_EQUALS.set(true);
+        equal
     }
 
     /// The object where the program has it as a `java.lang.Object`. An enum
@@ -96,6 +105,22 @@ pub trait Object: Clone + 'static {
     fn deep_equals(&self, other: &Self) -> bool {
         self.equals(other)
     }
+}
+
+thread_local! {
+    /// Whether the last `same` was that of a value: its `equals`.
+    static SAME_ASKED_EQUALS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `x == y || x.equals(y)`, the question of most collections. A value has no
+/// `==` of its own, and its `equals` is asked once: with twice at every
+/// level, a tree of records would take twice as long for each level.
+pub(super) fn same_or_equal<T: Object>(x: &T, y: &T) -> bool {
+    if T::PLAIN {
+        return x.equals(y);
+    }
+    SAME_ASKED_EQUALS.set(false);
+    x.same(y) || !SAME_ASKED_EQUALS.get() && x.equals(y)
 }
 
 macro_rules! plain_object {
@@ -187,6 +212,7 @@ impl Object for () {
 /// is 0, and its text is `null`. Natural order has no place for it.
 impl<T: Object> Object for Option<T> {
     const PLAIN: bool = T::PLAIN;
+    const GENERIC: &'static str = T::GENERIC;
 
     fn class_name(&self) -> &str {
         self.as_ref().map_or("", Object::class_name)
@@ -285,7 +311,7 @@ impl<T: Object> AnyObject for T {
     }
 
     fn equals_any(&self, other: &V) -> bool {
-        match other.as_any().and_then(|o| o.downcast_ref()) {
+        match other.seen_as() {
             Some(other) => self.equals(other),
             None => both_erased(self, other).is_some_and(|(a, b)| a.equals(&b)),
         }
@@ -307,7 +333,7 @@ impl<T: Object> AnyObject for T {
     }
 
     fn compare_any(&self, other: &V) -> Option<i32> {
-        self.compare_to(other.as_any()?.downcast_ref()?)
+        self.compare_to(other.seen_as()?)
     }
 
     fn compared_to_none(&self) -> &'static str {
@@ -333,11 +359,20 @@ impl V {
     /// `List`, not an `ArrayList`) and with its own type of elements: the
     /// program stops for another one.
     pub fn downcast<T: Object>(&self) -> Option<T> {
-        let object = self.object()?;
-        match object.as_any().downcast_ref() {
+        match self.seen_as() {
             Some(x) => Some(T::clone(x)),
-            None => T::narrowed(&object.erased_any()?),
+            None => T::narrowed(&self.object()?.erased_any()?),
         }
+    }
+
+    /// This as a `T`. The program stops for a `Box<String>` that is asked
+    /// whether it is a `Box<Integer>`: in Java it is a `Box`.
+    fn seen_as<T: Object>(&self) -> Option<&T> {
+        let found = self.as_any()?.downcast_ref();
+        if found.is_none() && !T::GENERIC.is_empty() && self.class_name() == T::GENERIC {
+            super::unsupported(&format!("{} with other type arguments", T::GENERIC));
+        }
+        found
     }
 
     fn as_any(&self) -> Option<&dyn Any> {

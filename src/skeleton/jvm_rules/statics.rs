@@ -100,7 +100,7 @@ impl<'p> Gen<'p> {
         for field in self.decls[id].statics() {
             if is_constant(field) && self.decls[id].static_step(&field.name).is_none() {
                 let name = given.give(names::value(names::screaming(&field.name)), |_| vec![]);
-                let (ty, value) = constant(field)?;
+                let (ty, value) = constant(&field.ty, field)?;
                 let _ = writeln!(consts, "    pub const {name}: {ty} = {value};");
                 continue;
             }
@@ -479,8 +479,8 @@ fn is_constant(field: &ClassField) -> bool {
     field.readonly && field.initializer.is_some()
 }
 
-/// The type and the value of a compile-time constant.
-fn constant(field: &ClassField) -> Result<(String, String), String> {
+/// The type and the value of a compile-time constant of the type `ty`.
+pub(super) fn constant(ty: &Type, field: &ClassField) -> Result<(String, String), String> {
     let known = |ty: &str, value: String| Ok((ty.to_string(), value));
     let missing = || format!("the value of the constant {}", field.name);
     let Some(value) = &field.literal else {
@@ -489,7 +489,7 @@ fn constant(field: &ClassField) -> Result<(String, String), String> {
             .as_deref()
             .unwrap_or_default()
             .replace(char::is_whitespace, "");
-        let bits = match &field.ty {
+        let bits = match ty {
             Type::JvmFloat { bits } => *bits,
             _ => return Err(missing()),
         };
@@ -511,7 +511,7 @@ fn constant(field: &ClassField) -> Result<(String, String), String> {
         };
         return known(&format!("f{bits}"), format!("f{bits}::{name}"));
     };
-    match (&field.ty, value) {
+    match (ty, value) {
         (Type::JvmInt { bits }, Value::Number(n)) if n.is_i64() => {
             known(&format!("i{bits}"), n.to_string())
         }

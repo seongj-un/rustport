@@ -50,6 +50,8 @@ pub(super) struct Names {
     /// The Rust name of each method.
     pub methods: Vec<Vec<String>>,
     pub constructors: Vec<Vec<String>>,
+    /// The same constructors for an object that is there already.
+    pub late: Vec<Vec<String>>,
     /// The types a module brings in with `use`: the name there (`Tab`,
     /// `ShapeFields`) to the module it is from.
     pub imports: BTreeMap<String, BTreeMap<String, String>>,
@@ -233,23 +235,32 @@ impl Names {
     }
 
     fn name_constructors(&mut self, decls: &Decls) {
-        self.constructors = decls
-            .ids()
-            .map(|id| {
-                let all = &decls[id].jvm.constructors;
-                let mut given = Given::default();
-                for name in &self.methods[id] {
-                    given.reserve(name.clone());
-                }
-                all.iter()
-                    .map(|c| {
-                        let signature = c.jvm.as_ref().map(|j| j.signature.as_str());
-                        let types = signature.filter(|_| all.len() > 1).map(suffix);
-                        given.give(format!("new{}", types.unwrap_or_default()), |_| vec![])
-                    })
-                    .collect()
-            })
-            .collect();
+        let named = |word: &str, id: Id, taken: Vec<String>| {
+            let all = &decls[id].jvm.constructors;
+            let mut given = Given::default();
+            for name in taken {
+                given.reserve(name);
+            }
+            all.iter()
+                .map(|c| {
+                    let signature = c.jvm.as_ref().map(|j| j.signature.as_str());
+                    let types = signature.filter(|_| all.len() > 1).map(suffix);
+                    given.give(format!("{word}{}", types.unwrap_or_default()), |_| vec![])
+                })
+                .collect::<Vec<_>>()
+        };
+        let new = |id| named("new", id, self.methods[id].clone());
+        let constructors = decls.ids().map(new).collect();
+        let construct = |id| {
+            let methods = self.of_type(decls, id);
+            named(
+                "construct",
+                id,
+                methods.into_iter().map(str::to_string).collect(),
+            )
+        };
+        self.late = decls.ids().map(construct).collect();
+        self.constructors = constructors;
     }
 
     /// Every method name of an object of the type, inherited ones included.
@@ -342,7 +353,7 @@ fn modules(program: &Program) -> BTreeMap<String, String> {
     for module in &program.modules {
         let path = module.file[skipped..].trim_end_matches(".java");
         let mut name = names::module(path);
-        let reserved = RESERVED_MODULES.contains(&name.as_str()) || name == "jvm";
+        let reserved = RESERVED_MODULES.contains(&name.as_str());
         if reserved || !names::is_plain_ident(&name) {
             name.push_str("_java");
         }
