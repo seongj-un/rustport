@@ -1,6 +1,7 @@
 //! The classes, records, enums and interfaces of the program: what each one
 //! becomes in Rust, and which method overrides which.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{self, Function, Item, JvmKind, JvmType, Program, Type, TypeBound};
@@ -198,6 +199,8 @@ pub(super) struct Decls<'p> {
     pub refused: Vec<(Id, String)>,
     /// The first type with more than [`MOST_ABOVE`] in a line above it.
     pub too_long: Option<Id>,
+    /// What [`Decls::overridden`] found: each class below asks again.
+    overridden: RefCell<BTreeMap<(Id, usize), bool>>,
 }
 
 impl<'p> std::ops::Index<Id> for Decls<'p> {
@@ -215,6 +218,7 @@ impl<'p> Decls<'p> {
             by_name: BTreeMap::new(),
             refused: Vec::new(),
             too_long: None,
+            overridden: RefCell::default(),
         };
         for module in &program.modules {
             for item in &module.items {
@@ -730,6 +734,9 @@ impl<'p> Decls<'p> {
     /// knows nothing of the interface `id`. In `class B extends A implements
     /// I` the method of `A` comes before the default one of `I`.
     pub fn overridden(&self, id: Id, group: usize) -> bool {
+        if let Some(found) = self.overridden.borrow().get(&(id, group)) {
+            return *found;
+        }
         let of = |d: &Decl| d.methods.iter().any(|m| m.group == group && !m.is_abstract);
         let below = self.below(id);
         let other = |b: &Id| {
@@ -737,8 +744,10 @@ impl<'p> Decls<'p> {
             let code = above.and_then(|_| self.implementation(*b, group));
             code.is_some_and(|(at, _)| at != id)
         };
-        below.iter().any(|b| of(&self.all[*b]))
-            || self.all[id].jvm.kind == JvmKind::Interface && below.iter().any(other)
+        let found = below.iter().any(|b| of(&self.all[*b]))
+            || self.all[id].jvm.kind == JvmKind::Interface && below.iter().any(other);
+        self.overridden.borrow_mut().insert((id, group), found);
+        found
     }
 
     /// The one method a lambda for the interface would be, when it is a
