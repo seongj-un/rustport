@@ -192,7 +192,7 @@ public class Main {
     made.has(&[
         "/// Java record `Main$Row`: a value that never changes.\n#[derive(Clone)]\npub struct Row {\n    pub name: jvm::JString,\n    pub amount: i32,\n    pub tags: jvm::List<jvm::JString>,\n}\n",
         "        \"Main$Row\"\n",
-        "        jvm::Object::equals(&self.name, &other.name)\n            && jvm::Object::equals(&self.amount, &other.amount)\n",
+        "        jvm::objects::equals(&self.name, &other.name)\n            && jvm::objects::equals(&self.amount, &other.amount)\n",
         "        jvm::concat!(\"Row[name=\", self.name, \", amount=\", self.amount, \", tags=\", self.tags, \"]\")\n",
         "    pub fn new(name: jvm::JString, amount: i32, tags: jvm::List<jvm::JString>) -> Row {\n        Row {\n            name,\n            amount,\n            tags,\n        }\n    }\n",
         "    pub fn name(&self) -> jvm::JString {\n        self.name.clone()\n    }\n",
@@ -243,7 +243,7 @@ public class Main {
         "pub struct Node(pub Rc<NodeFields>);",
         "    pub next: Option<Node>,\n",
         // Its equality is still that of a record.
-        "    fn equals(&self, other: &Self) -> bool {\n        jvm::Object::equals(&self.value, &other.value)\n            && jvm::Object::equals(&self.next, &other.next)\n    }\n",
+        "    fn equals(&self, other: &Self) -> bool {\n        jvm::objects::equals(&self.value, &other.value)\n            && jvm::objects::equals(&self.next, &other.next)\n    }\n",
         "    fn same(&self, other: &Self) -> bool {\n        Rc::ptr_eq(&self.0, &other.0)\n    }\n",
         "        Node(Rc::new(NodeFields {\n            value,\n            next,\n        }))\n",
         "pub struct Asked(pub Rc<AskedFields>);",
@@ -1670,7 +1670,7 @@ Ok(())"##),
         ("Note::cents", r##"self.c"##),
         ("Range::new_int_int", r##"if from > to { return Err(jvm::Throwable::new("java.lang.IllegalArgumentException", jvm::concat!("bad ", from))); }
 Range::set_made(Range::made() + 1);
-Ok(Range { from, to })"##),
+Ok(Range(Rc::new(RangeFields { from, to })))"##),
         ("Range::new_int", r##"Range::new_int_int(0, to)"##),
         ("Range::size", r##"self.to - self.from"##),
         ("Range::equals", r##"o.as_ref().and_then(|o| o.downcast::<Range>()).is_some_and(|r| r.size() == self.size())"##),
@@ -3399,6 +3399,827 @@ match word.to_string().as_str() {
     assert!(printed.contains(reason), "{printed}");
 }
 
+/// `equals(Object)` of the program answers for every object, also for one of
+/// another class and for `null`, and the object on the left is the one that
+/// is asked. What each collection asks whom is printed after its answer.
+#[test]
+fn an_equals_of_the_program_answers_for_every_object() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static final StringBuilder LOG = new StringBuilder();
+    static boolean asked(Object x, Object y, boolean answer) {
+        LOG.append(' ').append(x).append('?').append(y);
+        return answer;
+    }
+    static abstract class Base {
+        final int x;
+        Base(int x) { this.x = x; }
+        @Override public boolean equals(Object o) { return asked(this, o, o instanceof Base b && b.x == x); }
+        @Override public int hashCode() { return x; }
+        @Override public abstract String toString();
+    }
+    static final class A extends Base {
+        A(int x) { super(x); }
+        @Override public String toString() { return "A" + x; }
+    }
+    static final class B extends Base {
+        B(int x) { super(x); }
+        @Override public String toString() { return "B" + x; }
+    }
+    /** Equal to an Other, which is not equal to it. */
+    record Id(int n) {
+        @Override public boolean equals(Object o) { return asked(this, o, o instanceof Id i && i.n == n || o instanceof Other t && t.n == n); }
+        @Override public int hashCode() { return n; }
+        @Override public String toString() { return "I" + n; }
+    }
+    static final class Other {
+        final int n;
+        Other(int n) { this.n = n; }
+        @Override public boolean equals(Object o) { return asked(this, o, o instanceof Other t && t.n == n); }
+        @Override public int hashCode() { return n; }
+        @Override public String toString() { return "O" + n; }
+    }
+    /** Fails for null and for another class, as many do. */
+    static final class Rash {
+        final int n;
+        Rash(int n) { this.n = n; }
+        @Override public boolean equals(Object o) {
+            Rash r = (Rash) o;
+            return asked(this, o, r.n == n);
+        }
+        @Override public int hashCode() { return n; }
+        @Override public String toString() { return "R" + n; }
+    }
+    record Wrap(Object held) { }
+    static void tell(String what, Object answer) {
+        System.out.println(what + ":" + answer + LOG);
+        LOG.setLength(0);
+    }
+    static List<Object> list(Object... all) { return new ArrayList<>(Arrays.asList(all)); }
+    static void any(Object a, Object b) {
+        System.out.println("== " + a + " " + b);
+        tell("equals", Objects.equals(a, b));
+        tell("array list", list("z", b).contains(a));
+        tell("last", list(b, "z").lastIndexOf(a));
+        tell("linked", new LinkedList<>(list(b)).indexOf(a));
+        List<Object> left = list(b, b);
+        tell("remove", left.remove(a));
+        tell("size", left.size());
+        Map<Object, Object> map = new HashMap<>();
+        map.put(b, b);
+        tell("key", map.containsKey(a));
+        tell("value", map.containsValue(a));
+        tell("get", map.get(a));
+        Set<Object> set = new HashSet<>();
+        set.add(b);
+        tell("add", set.add(a));
+        tell("set", set.size());
+        tell("lists", list(a).equals(list(b)));
+        tell("arrays", Arrays.equals(new Object[] {a}, new Object[] {b}));
+        tell("record", new Wrap(a).equals(new Wrap(b)));
+        tell("frequency", Collections.frequency(list(b), a));
+    }
+    static void given(Object a, Object b) {
+        tell("one", List.of(b).contains(a));
+        tell("many", List.of("z", b, "y").indexOf(a));
+        tell("set of one", Set.of(b).contains(a));
+        tell("deque", new ArrayDeque<>(list(b)).contains(a));
+        tell("queue", new PriorityQueue<>(list(b)).contains(a));
+        tell("optional", Optional.of(a).equals(Optional.of(b)));
+        tell("entry", Map.entry(a, 1).equals(Map.entry(b, 1)));
+        Map<String, Object> tree = new TreeMap<>();
+        tree.put("k", b);
+        tell("tree", tree.containsValue(a));
+        tell("sets", new HashSet<>(list(a)).equals(new HashSet<>(list(b))));
+        tell("maps", new HashMap<>(Map.of("k", a)).equals(tree));
+        tell("all", list(b).containsAll(list(a)));
+        tell("remove all", list(b).removeAll(list(a)));
+        tell("retain all", list(b).retainAll(list(a)));
+        tell("disjoint", Collections.disjoint(list(a), list(b)));
+    }
+    static void rash(Object a, Object b) {
+        String why;
+        try {
+            why = "" + list(b).contains(a);
+        } catch (NullPointerException e) {
+            why = "null";
+        } catch (ClassCastException e) {
+            why = "class";
+        }
+        tell("rash", why);
+    }
+    public static void main(String[] args) {
+        Object a = new A(1), b = new B(1), i = new Id(1), o = new Other(1);
+        Object[][] pairs = {{a, b}, {b, a}, {i, o}, {o, i}, {a, i}, {a, new B(2)}, {a, "s"}, {"s", a}, {a, a}};
+        for (Object[] pair : pairs) {
+            any(pair[0], pair[1]);
+            given(pair[0], pair[1]);
+        }
+        any(a, null);
+        any(null, a);
+        rash(new Rash(1), new Rash(1));
+        rash(new Rash(1), null);
+        rash(new Rash(1), "s");
+        rash("s", new Rash(1));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        ("Main::init_log", "jvm::StringBuilder::new()"),
+        (
+            "Main::asked",
+            r#"Main::log().append(&u16::from(b' ')).append(x).append(&u16::from(b'?')).append(y);
+answer"#,
+        ),
+        (
+            "Main::tell",
+            r#"jvm::system::out_println(&jvm::concat!(what, ":", answer, Main::log()));
+Main::log().set_length(0).or_throw();"#,
+        ),
+        ("Main::list", "jvm::ArrayList::from(&jvm::arrays::as_list(all))"),
+        (
+            "Main::any",
+            r#"let tell = |what: &str, answer: &dyn Fn() -> jvm::V| Main::tell(&what.into(), &Some(answer()));
+let list = |all: &[&Option<jvm::V>]| Main::list(&jvm::Array::from(all.iter().map(|x| (*x).clone()).collect::<Vec<_>>()));
+let z = &Some(jvm::v("z"));
+jvm::system::out_println(&jvm::concat!("== ", a, " ", b));
+tell("equals", &|| jvm::v(&jvm::objects::equals(a, b)));
+tell("array list", &|| jvm::v(&list(&[z, b]).contains(a)));
+tell("last", &|| jvm::v(&list(&[b, z]).last_index_of(a)));
+tell("linked", &|| jvm::v(&jvm::LinkedList::from(&list(&[b])).index_of(a)));
+let left = list(&[b, b]);
+tell("remove", &|| jvm::v(&left.remove(a)));
+tell("size", &|| jvm::v(&left.size()));
+let map: jvm::Map<Option<jvm::V>, Option<jvm::V>> = jvm::HashMap::new();
+map.put(b.clone(), b.clone());
+tell("key", &|| jvm::v(&map.contains_key(a)));
+tell("value", &|| jvm::v(&map.contains_value(a)));
+tell("get", &|| jvm::v(&map.get(a)));
+let set: jvm::Set<Option<jvm::V>> = jvm::HashSet::new();
+set.add(b.clone());
+tell("add", &|| jvm::v(&set.add(a.clone())));
+tell("set", &|| jvm::v(&set.size()));
+tell("lists", &|| jvm::v(&jvm::Object::equals(&list(&[a]), &list(&[b]))));
+let array = |x: &Option<jvm::V>| jvm::Array::from(vec![x.clone()]);
+tell("arrays", &|| jvm::v(&jvm::arrays::equals(&array(a), &array(b))));
+tell("record", &|| jvm::v(&jvm::Object::equals(&Wrap::new(a.clone()), &Wrap::new(b.clone()))));
+tell("frequency", &|| jvm::v(&jvm::collections::frequency(&list(&[b]), a)));
+Ok(())"#,
+        ),
+        (
+            "Main::given",
+            r#"let tell = |what: &str, answer: &dyn Fn() -> jvm::V| Main::tell(&what.into(), &Some(answer()));
+let list = |x: &jvm::V| jvm::ArrayList::from(&jvm::List::of([x.clone()]));
+tell("one", &|| jvm::v(&jvm::List::of([b.clone()]).contains(a)));
+tell("many", &|| jvm::v(&jvm::List::of([jvm::v("z"), b.clone(), jvm::v("y")]).index_of(a)));
+tell("set of one", &|| jvm::v(&jvm::Set::of([b.clone()]).contains(a)));
+tell("deque", &|| jvm::v(&jvm::ArrayDeque::from(&list(b)).contains(a)));
+tell("queue", &|| jvm::v(&jvm::PriorityQueue::from(&list(b)).contains(a)));
+tell("optional", &|| jvm::v(&jvm::Object::equals(&jvm::Optional::of(a.clone()), &jvm::Optional::of(b.clone()))));
+tell("entry", &|| jvm::v(&jvm::Object::equals(&jvm::Map::entry(a.clone(), 1), &jvm::Map::entry(b.clone(), 1))));
+let tree: jvm::Map<jvm::JString, jvm::V> = jvm::TreeMap::new().into();
+tree.put("k".into(), b.clone());
+tell("tree", &|| jvm::v(&tree.contains_value(a)));
+let set = |x: &jvm::V| jvm::HashSet::from(&list(x));
+tell("sets", &|| jvm::v(&jvm::Object::equals(&set(a), &set(b))));
+let map = jvm::HashMap::from(&jvm::Map::of([("k".into(), a.clone())]));
+tell("maps", &|| jvm::v(&jvm::Object::equals(&map, &tree)));
+tell("all", &|| jvm::v(&list(b).contains_all(&list(a))));
+tell("remove all", &|| jvm::v(&list(b).remove_all(&list(a))));
+tell("retain all", &|| jvm::v(&list(b).retain_all(&list(a))));
+tell("disjoint", &|| jvm::v(&jvm::collections::disjoint(&list(a), &list(b))));
+Ok(())"#,
+        ),
+        (
+            "Main::rash",
+            r#"let list = Main::list(&jvm::Array::from(vec![b.clone()]));
+let found = jvm::attempt(|| Ok(list.contains(&Some(a.clone()))));
+let why: jvm::JString = match found {
+    Ok(found) => jvm::concat!("", found),
+    Err(e) if e.is_instance("java.lang.NullPointerException") => "null".into(),
+    Err(e) if e.is_instance("java.lang.ClassCastException") => "class".into(),
+    Err(e) => jvm::throw(e),
+};
+Main::tell(&"rash".into(), &Some(jvm::v(&why)));"#,
+        ),
+        (
+            "Main::main",
+            r#"let v = |x: &Option<jvm::V>| x.clone().unwrap();
+let (a, b) = (Some(jvm::v(&A::new(1))), Some(jvm::v(&B::new(1))));
+let (i, o) = (Some(jvm::v(&Id::new(1))), Some(jvm::v(&Other::new(1))));
+let s = Some(jvm::v("s"));
+for (x, y) in [(&a, &b), (&b, &a), (&i, &o), (&o, &i), (&a, &i), (&a, &Some(jvm::v(&B::new(2)))), (&a, &s), (&s, &a), (&a, &a)] {
+    Main::any(x, y)?;
+    Main::given(&v(x), &v(y))?;
+}
+Main::any(&a, &None)?;
+Main::any(&None, &a)?;
+let rash = || jvm::v(&Rash::new(1));
+Main::rash(&rash(), &Some(rash()));
+Main::rash(&rash(), &None);
+Main::rash(&rash(), &s);
+Main::rash(&v(&s), &Some(rash()));
+Ok(())"#,
+        ),
+        (
+            "Base::equals",
+            r#"let same = o.as_ref().and_then(Base::from_v).is_some_and(|b| b.x == self.x);
+Main::asked(&jvm::v(self), o, same)"#,
+        ),
+        ("Base::hash_code", "self.x"),
+        ("BaseFields::new", "BaseFields { x }"),
+        ("A::new", "A(Rc::new(AFields { base: BaseFields::new(x) }))"),
+        ("A::to_string", r#"jvm::concat!("A", self.x)"#),
+        ("B::new", "B(Rc::new(BFields { base: BaseFields::new(x) }))"),
+        ("B::to_string", r#"jvm::concat!("B", self.x)"#),
+        (
+            "Id::equals",
+            r#"let same = o.as_ref().is_some_and(|o| {
+    o.downcast::<Id>().is_some_and(|i| i.n == self.n) || o.downcast::<Other>().is_some_and(|t| t.n == self.n)
+});
+Main::asked(&jvm::v(self), o, same)"#,
+        ),
+        ("Id::hash_code", "self.n"),
+        ("Id::to_string", r#"jvm::concat!("I", self.n)"#),
+        ("Other::new", "Other(Rc::new(OtherFields { n }))"),
+        (
+            "Other::equals",
+            r#"let same = o.as_ref().and_then(|o| o.downcast::<Other>()).is_some_and(|t| t.n == self.n);
+Main::asked(&jvm::v(self), o, same)"#,
+        ),
+        ("Other::hash_code", "self.n"),
+        ("Other::to_string", r#"jvm::concat!("O", self.n)"#),
+        ("Rash::new", "Rash(Rc::new(RashFields { n }))"),
+        (
+            "Rash::equals",
+            r#"let error = |class: &'static str| Err(jvm::Throwable::new(class, ""));
+let Some(o) = o else { return error("java.lang.NullPointerException") };
+let Some(r) = o.downcast::<Rash>() else { return error("java.lang.ClassCastException") };
+Ok(Main::asked(&jvm::v(self), &Some(o.clone()), r.n == self.n))"#,
+        ),
+        ("Rash::hash_code", "self.n"),
+        ("Rash::to_string", r#"jvm::concat!("R", self.n)"#),
+    ]);
+    // What JDK 25 prints.
+    let expected = r#"== A1 B1
+equals:true A1?B1
+array list:true A1?z A1?B1
+last:0 A1?z A1?B1
+linked:0 A1?B1
+remove:true A1?B1
+size:1
+key:true A1?B1
+value:true A1?B1
+get:B1 A1?B1
+add:false A1?B1
+set:1
+lists:true A1?B1
+arrays:true A1?B1
+record:true A1?B1
+frequency:1 A1?B1
+one:true A1?B1
+many:1 A1?z A1?B1
+set of one:true A1?B1
+deque:true A1?B1
+queue:true A1?B1
+optional:true A1?B1
+entry:true A1?B1
+tree:true A1?B1
+sets:true B1?A1
+maps:true A1?B1
+all:true A1?B1
+remove all:true B1?A1
+retain all:false B1?A1
+disjoint:false A1?B1
+== B1 A1
+equals:true B1?A1
+array list:true B1?z B1?A1
+last:0 B1?z B1?A1
+linked:0 B1?A1
+remove:true B1?A1
+size:1
+key:true B1?A1
+value:true B1?A1
+get:A1 B1?A1
+add:false B1?A1
+set:1
+lists:true B1?A1
+arrays:true B1?A1
+record:true B1?A1
+frequency:1 B1?A1
+one:true B1?A1
+many:1 B1?z B1?A1
+set of one:true B1?A1
+deque:true B1?A1
+queue:true B1?A1
+optional:true B1?A1
+entry:true B1?A1
+tree:true B1?A1
+sets:true A1?B1
+maps:true B1?A1
+all:true B1?A1
+remove all:true A1?B1
+retain all:false A1?B1
+disjoint:false B1?A1
+== I1 O1
+equals:true I1?O1
+array list:true I1?z I1?O1
+last:0 I1?z I1?O1
+linked:0 I1?O1
+remove:true I1?O1
+size:1
+key:true I1?O1
+value:true I1?O1
+get:O1 I1?O1
+add:false I1?O1
+set:1
+lists:true I1?O1
+arrays:true I1?O1
+record:true I1?O1
+frequency:1 I1?O1
+one:true I1?O1
+many:1 I1?z I1?O1
+set of one:true I1?O1
+deque:true I1?O1
+queue:true I1?O1
+optional:true I1?O1
+entry:true I1?O1
+tree:true I1?O1
+sets:false O1?I1
+maps:true I1?O1
+all:true I1?O1
+remove all:false O1?I1
+retain all:true O1?I1
+disjoint:false I1?O1
+== O1 I1
+equals:false O1?I1
+array list:false O1?z O1?I1
+last:-1 O1?z O1?I1
+linked:-1 O1?I1
+remove:false O1?I1 O1?I1
+size:2
+key:false O1?I1
+value:false O1?I1
+get:null O1?I1
+add:true O1?I1
+set:2
+lists:false O1?I1
+arrays:false O1?I1
+record:false O1?I1
+frequency:0 O1?I1
+one:false O1?I1
+many:-1 O1?z O1?I1 O1?y
+set of one:false O1?I1
+deque:false O1?I1
+queue:false O1?I1
+optional:false O1?I1
+entry:false O1?I1
+tree:false O1?I1
+sets:true I1?O1
+maps:false O1?I1
+all:false O1?I1
+remove all:true I1?O1
+retain all:false I1?O1
+disjoint:true O1?I1
+== A1 I1
+equals:false A1?I1
+array list:false A1?z A1?I1
+last:-1 A1?z A1?I1
+linked:-1 A1?I1
+remove:false A1?I1 A1?I1
+size:2
+key:false A1?I1
+value:false A1?I1
+get:null A1?I1
+add:true A1?I1
+set:2
+lists:false A1?I1
+arrays:false A1?I1
+record:false A1?I1
+frequency:0 A1?I1
+one:false A1?I1
+many:-1 A1?z A1?I1 A1?y
+set of one:false A1?I1
+deque:false A1?I1
+queue:false A1?I1
+optional:false A1?I1
+entry:false A1?I1
+tree:false A1?I1
+sets:false I1?A1
+maps:false A1?I1
+all:false A1?I1
+remove all:false I1?A1
+retain all:true I1?A1
+disjoint:true A1?I1
+== A1 B2
+equals:false A1?B2
+array list:false A1?z A1?B2
+last:-1 A1?z A1?B2
+linked:-1 A1?B2
+remove:false A1?B2 A1?B2
+size:2
+key:false
+value:false A1?B2
+get:null
+add:true
+set:2
+lists:false A1?B2
+arrays:false A1?B2
+record:false A1?B2
+frequency:0 A1?B2
+one:false A1?B2
+many:-1 A1?z A1?B2 A1?y
+set of one:false A1?B2
+deque:false A1?B2
+queue:false A1?B2
+optional:false A1?B2
+entry:false A1?B2
+tree:false A1?B2
+sets:false
+maps:false A1?B2
+all:false A1?B2
+remove all:false B2?A1
+retain all:true B2?A1
+disjoint:true A1?B2
+== A1 s
+equals:false A1?s
+array list:false A1?z A1?s
+last:-1 A1?z A1?s
+linked:-1 A1?s
+remove:false A1?s A1?s
+size:2
+key:false
+value:false A1?s
+get:null
+add:true
+set:2
+lists:false A1?s
+arrays:false A1?s
+record:false A1?s
+frequency:0 A1?s
+one:false A1?s
+many:-1 A1?z A1?s A1?y
+set of one:false A1?s
+deque:false A1?s
+queue:false A1?s
+optional:false A1?s
+entry:false A1?s
+tree:false A1?s
+sets:false
+maps:false A1?s
+all:false A1?s
+remove all:false
+retain all:true
+disjoint:true A1?s
+== s A1
+equals:false
+array list:false
+last:-1
+linked:-1
+remove:false
+size:2
+key:false
+value:false
+get:null
+add:true
+set:2
+lists:false
+arrays:false
+record:false
+frequency:0
+one:false
+many:-1
+set of one:false
+deque:false
+queue:false
+optional:false
+entry:false
+tree:false
+sets:false
+maps:false
+all:false
+remove all:false A1?s
+retain all:true A1?s
+disjoint:true
+== A1 A1
+equals:true
+array list:true A1?z A1?A1
+last:0 A1?z A1?A1
+linked:0 A1?A1
+remove:true A1?A1
+size:1
+key:true
+value:true
+get:A1
+add:false
+set:1
+lists:true
+arrays:true
+record:true
+frequency:1 A1?A1
+one:true A1?A1
+many:1 A1?z
+set of one:true A1?A1
+deque:true A1?A1
+queue:true A1?A1
+optional:true
+entry:true A1?A1
+tree:true A1?A1
+sets:true
+maps:true A1?A1
+all:true A1?A1
+remove all:true A1?A1
+retain all:false A1?A1
+disjoint:false A1?A1
+== A1 null
+equals:false A1?null
+array list:false A1?z A1?null
+last:-1 A1?z A1?null
+linked:-1 A1?null
+remove:false A1?null A1?null
+size:2
+key:false
+value:false A1?null
+get:null
+add:true
+set:2
+lists:false A1?null
+arrays:false A1?null
+record:false A1?null
+frequency:0 A1?null
+== null A1
+equals:false
+array list:false
+last:-1
+linked:-1
+remove:false
+size:2
+key:false
+value:false
+get:null
+add:true
+set:2
+lists:false
+arrays:false
+record:false
+frequency:0
+rash:true R1?R1
+rash:null
+rash:class
+rash:false
+"#;
+    for (line, (ours, java)) in printed.lines().zip(expected.lines()).enumerate() {
+        assert_eq!(ours, java, "line {line}");
+    }
+    assert_eq!(printed, expected);
+}
+
+/// An object is not asked whether it equals itself where the JDK looks first:
+/// `NaN` is not equal to itself. Other calls ask it, also about `null`.
+#[test]
+fn an_object_is_asked_about_itself_only_where_java_asks() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    record Dot(double x) {
+        @Override public boolean equals(Object o) { return o instanceof Dot d && d.x == x; }
+        @Override public int hashCode() { return 1; }
+    }
+    record Pin(Dot at, String name) { }
+    interface Mark { }
+    record Star(double x) implements Mark {
+        @Override public boolean equals(Object o) { return o instanceof Star s && s.x == x; }
+        @Override public int hashCode() { return 2; }
+    }
+    record Pair(Mark mark, Object any) { }
+    static final class Rash {
+        final int n;
+        Rash(int n) { this.n = n; }
+        @Override public boolean equals(Object o) {
+            Rash r = (Rash) o;
+            return r.n == n;
+        }
+        @Override public int hashCode() { return n; }
+    }
+    static String asked(Rash a, Rash b) {
+        try {
+            return "" + Objects.equals(a, b);
+        } catch (NullPointerException e) {
+            return "null";
+        }
+    }
+    public static void main(String[] args) {
+        Dot lost = new Dot(Double.NaN), other = new Dot(Double.NaN);
+        Set<Dot> set = new HashSet<>();
+        set.add(lost);
+        System.out.println(set.contains(lost) + " " + set.contains(other) + " " + set.add(other) + " " + set.size());
+        List<Dot> list = new ArrayList<>(List.of(lost));
+        System.out.println(list.contains(lost) + " " + list.equals(new ArrayList<>(List.of(lost))));
+        System.out.println(Objects.equals(lost, lost) + " " + Objects.equals(lost, other) + " " + lost.equals(lost));
+        System.out.println(new Pin(lost, "a").equals(new Pin(lost, "a")) + " " + new Pin(lost, "a").equals(new Pin(other, "a")));
+        Star star = new Star(Double.NaN);
+        System.out.println(new Pair(star, lost).equals(new Pair(star, lost)) + " " + new Pair(star, 1).equals(new Pair(new Star(Double.NaN), 1)));
+        System.out.println(new Pair(new Star(2), new Dot(1)).equals(new Pair(new Star(2), new Dot(1))));
+        Map<String, Dot> map = new HashMap<>();
+        map.put("k", lost);
+        System.out.println(map.containsValue(lost) + " " + map.containsValue(other) + " " + map.equals(new HashMap<>(map)));
+        System.out.println(Optional.of(lost).equals(Optional.of(lost)) + " " + Arrays.equals(new Dot[] {lost}, new Dot[] {lost}));
+        System.out.println(asked(new Rash(1), new Rash(1)) + " " + asked(new Rash(1), null) + " " + asked(null, new Rash(1)) + " " + asked(null, null));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::asked",
+            r#"match jvm::attempt(|| Ok(jvm::objects::equals(a, b))) {
+    Ok(equal) => jvm::concat!("", equal),
+    Err(e) if e.is_instance("java.lang.NullPointerException") => "null".into(),
+    Err(e) => jvm::throw(e),
+}"#,
+        ),
+        (
+            "Main::main",
+            r#"let print = |x: jvm::JString| jvm::system::out_println(&x);
+let (lost, other) = (Dot::new(f64::NAN), Dot::new(f64::NAN));
+let set = jvm::HashSet::new();
+set.add(lost.clone());
+print(jvm::concat!(set.contains(&lost), " ", set.contains(&other), " ", set.add(other.clone()), " ", set.size()));
+let list = jvm::ArrayList::from(&jvm::List::of([lost.clone()]));
+print(jvm::concat!(list.contains(&lost), " ", list.equals(&jvm::ArrayList::from(&jvm::List::of([lost.clone()])))));
+print(jvm::concat!(jvm::objects::equals(&lost, &lost), " ", jvm::objects::equals(&lost, &other), " ", Dot::equals(&lost, &Some(jvm::v(&lost)))));
+let pin = |at: &Dot| Pin::new(at.clone(), "a".into());
+print(jvm::concat!(pin(&lost).equals(&pin(&lost)), " ", pin(&lost).equals(&pin(&other))));
+let pair = |x: f64, any: jvm::V| Pair::new(Star::new(x).into(), any);
+let star = Star::new(f64::NAN);
+let one = |any: jvm::V| Pair::new(star.clone().into(), any);
+print(jvm::concat!(one(jvm::v(&lost)).equals(&one(jvm::v(&lost))), " ", one(jvm::v(&1)).equals(&pair(f64::NAN, jvm::v(&1)))));
+print(jvm::concat!(pair(2.0, jvm::v(&Dot::new(1.0))).equals(&pair(2.0, jvm::v(&Dot::new(1.0))))));
+let map: jvm::Map<jvm::JString, Dot> = jvm::HashMap::new();
+map.put("k".into(), lost.clone());
+print(jvm::concat!(map.contains_value(&lost), " ", map.contains_value(&other), " ", map.equals(&jvm::HashMap::from(&map))));
+let array = |x: &Dot| jvm::Array::from(vec![x.clone()]);
+print(jvm::concat!(jvm::Optional::of(lost.clone()).equals(&jvm::Optional::of(lost.clone())), " ", jvm::arrays::equals(&array(&lost), &array(&lost))));
+let rash = || Some(Rash::new(1));
+print(jvm::concat!(Main::asked(&rash(), &rash()), " ", Main::asked(&rash(), &None), " ", Main::asked(&None, &rash()), " ", Main::asked(&None, &None)));
+Ok(())"#,
+        ),
+        (
+            "Dot::equals",
+            r#"o.as_ref().and_then(|o| o.downcast::<Dot>()).is_some_and(|d| d.x == self.x)"#,
+        ),
+        (
+            "Dot::hash_code",
+            r#"1"#,
+        ),
+        (
+            "Star::equals",
+            r#"o.as_ref().and_then(|o| o.downcast::<Star>()).is_some_and(|s| s.x == self.x)"#,
+        ),
+        (
+            "Star::hash_code",
+            r#"2"#,
+        ),
+        (
+            "Rash::new",
+            r#"Rash(Rc::new(RashFields { n }))"#,
+        ),
+        (
+            "Rash::equals",
+            r#"let Some(o) = o else { return Err(jvm::Throwable::new("java.lang.NullPointerException", "")) };
+let Some(r) = o.downcast::<Rash>() else { return Err(jvm::Throwable::new("java.lang.ClassCastException", "")) };
+Ok(r.n == self.n)"#,
+        ),
+        (
+            "Rash::hash_code",
+            r#"self.n"#,
+        ),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        r#"true false true 2
+false true
+true false false
+true false
+true false
+true
+true false false
+true true
+true null false true
+"#
+    );
+}
+
+/// `class A extends Base` with `Base implements Comparable<Base>`: an `A` in a
+/// `List<Object>` is compared with every other `Base`.
+#[test]
+fn an_object_is_compared_by_the_class_above_it() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static abstract class Base implements Comparable<Base> {
+        final int x;
+        Base(int x) { this.x = x; }
+        @Override public int compareTo(Base o) { return x - o.x; }
+        @Override public String toString() { return getName() + x; }
+        abstract String getName();
+    }
+    static class A extends Base {
+        A(int x) { super(x); }
+        String getName() { return "A"; }
+    }
+    static class B extends Base {
+        B(int x) { super(x); }
+        String getName() { return "B"; }
+    }
+    record Id(int n) implements Comparable<Id> {
+        @Override public int compareTo(Id o) { return n - o.n; }
+    }
+    static void sorted(Object... all) {
+        try {
+            Arrays.sort(all);
+            System.out.println(Arrays.toString(all));
+            TreeSet<Object> set = new TreeSet<>(Arrays.asList(all));
+            System.out.println(set.first() + " " + set.contains(all[1]));
+        } catch (ClassCastException e) {
+            System.out.println("no order");
+        }
+    }
+    public static void main(String[] args) {
+        sorted(new B(3), new A(1), new B(2), new A(4));
+        sorted(new Id(3), new Id(1));
+        sorted(new Id(3), new A(1));
+        sorted(new A(3), new Id(1));
+        sorted("word", 1);
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::sorted",
+            r#"let print = |x: jvm::JString| jvm::system::out_println(&x);
+let done = jvm::attempt(|| {
+    jvm::arrays::sort(all);
+    print(jvm::arrays::to_string(all));
+    let set = jvm::TreeSet::from(&jvm::arrays::as_list(all));
+    print(jvm::concat!(set.first()?, " ", set.contains(&all.at(1))));
+    Ok(())
+});
+match done {
+    Ok(()) => {}
+    Err(e) if e.is_instance("java.lang.ClassCastException") => print("no order".into()),
+    Err(e) => jvm::throw(e),
+}"#,
+        ),
+        (
+            "Main::main",
+            r#"let sorted = |all: Vec<jvm::V>| Main::sorted(&jvm::Array::from(all));
+let (a, b) = (|x| jvm::v(&A::new(x)), |x| jvm::v(&B::new(x)));
+let id = |n| jvm::v(&Id::new(n));
+sorted(vec![b(3), a(1), b(2), a(4)]);
+sorted(vec![id(3), id(1)]);
+sorted(vec![id(3), a(1)]);
+sorted(vec![a(3), id(1)]);
+sorted(vec![jvm::v("word"), jvm::v(&1)]);"#,
+        ),
+        ("Base::compare_to", r#"self.x - o.x"#),
+        (
+            "Base::to_string",
+            r#"jvm::concat!(self.get_name(), self.x)"#,
+        ),
+        ("BaseFields::new", r#"BaseFields { x }"#),
+        (
+            "A::new",
+            r#"A(Rc::new(AFields { base: BaseFields::new(x) }))"#,
+        ),
+        ("A::get_name", r#""A".into()"#),
+        (
+            "B::new",
+            r#"B(Rc::new(BFields { base: BaseFields::new(x) }))"#,
+        ),
+        ("B::get_name", r#""B".into()"#),
+        ("Id::compare_to", r#"self.n - o.n"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        r#"[A1, B2, B3, A4]
+A1 true
+[Id[n=1], Id[n=3]]
+Id[n=1] true
+no order
+no order
+no order
+"#
+    );
+}
 /// Outside of a family of classes that Java hands an object or a variable to
 /// without a word: those come before the constructor.
 #[test]
@@ -3865,6 +4686,10 @@ fn what_cannot_be_written_stops_with_its_place() {
             "Main.java:16: a cast to String[]: the JVM runtime cannot tell whether an object is one",
             "Main.java:17: a cast to Object[]: the JVM runtime cannot tell whether an object is one",
         ],
+    );
+    stops(
+        "    static class Odd extends RuntimeException {\n        @Override public boolean equals(Object o) { return true; }\n        @Override public int hashCode() { return 1; }\n    }",
+        &["Main.java:2: the exception Main.Odd with a equals of its own"],
     );
     // A pattern in a pattern asks too, unless it is of the type that is there.
     stops(

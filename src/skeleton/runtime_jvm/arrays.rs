@@ -112,7 +112,7 @@ pub fn copy_of_range<T: Object + Initial>(
 
 /// `Arrays.equals(a, b)`: the same elements.
 pub fn equals<T: Object>(a: &Array<T>, b: &Array<T>) -> bool {
-    alike(a, b, T::equals)
+    alike(a, b, super::objects::equals)
 }
 
 /// `Arrays.deepEquals(a, b)` for arrays of arrays.

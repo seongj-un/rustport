@@ -810,11 +810,16 @@ impl<'p> Decls<'p> {
     }
 
     /// A record whose copies would not be as good as the original, or that
-    /// holds itself, is a handle.
+    /// holds itself, is a handle. So is one with an `equals` of its own: the
+    /// JDK does not ask an object about itself.
     fn values(&mut self) {
         let records = self.ids().filter(|id| self.all[*id].form == Form::Value);
         let mut handles = self.in_themselves();
-        handles.extend(records.filter(|id| self.all[*id].jvm.identity));
+        handles.extend(records.filter(|id| {
+            let decl = &self.all[*id];
+            let own = |m: &Meth| m.signature == "equals(java.lang.Object)";
+            decl.jvm.identity || decl.methods.iter().any(own)
+        }));
         for id in handles {
             self.all[id].form = Form::Handle;
         }
