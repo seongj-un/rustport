@@ -25,10 +25,12 @@ import java.util.Set;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.TypeElement;
+import javax.lang.model.element.TypeParameterElement;
 import javax.lang.model.element.VariableElement;
 import javax.lang.model.type.ArrayType;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
+import javax.lang.model.type.TypeVariable;
 import javax.lang.model.util.ElementFilter;
 
 /**
@@ -56,6 +58,8 @@ final class LibraryUse {
     /** Collectors whose result does not depend on the order. */
     private static final Set<String> COLLECTORS = Set.of("toSet", "toUnmodifiableSet", "counting", "summingInt", "summingLong",
             "averagingInt", "averagingLong");
+    /** Calls that compare values by a comparator they get, or by the natural order. */
+    private static final Set<String> COMPARES = Set.of("sort", "sorted", "max", "min", "binarySearch", "compare", "minBy", "maxBy");
     /** Calls that take null for a parameter that is not a type variable or Object. */
     private static final Set<String> TAKES_NULL = Set.of("print", "println", "append", "equals", "equalsIgnoreCase", "exit",
             "toString", "deepToString", "hashCode", "deepEquals", "format", "formatted", "printf", "hash");
@@ -63,12 +67,24 @@ final class LibraryUse {
     /** A collection in the order of its keys' hash codes. */
     private record Hashed(int keys, int collection, String name) {}
 
+    /** A comparator that may be null: then the natural order is meant. */
+    private record Order(int given, int used) {}
+
+    /** What a new comparator compares, and by which one; NONE when it is by the natural order. */
+    private record Keys(int keys, int by, int made) {}
+
+    /** A use of a comparator, with the node that gets NULL when it fails there. */
+    private record Used(int comparator, int site) {}
+
     private final Project project;
     private final Shapes shapes;
     private final Graph graph;
     private final Flow flow;
     private final Callbacks callbacks;
     private final List<Hashed> hashed = new ArrayList<>();
+    private final List<Order> orders = new ArrayList<>();
+    private final List<Keys> allKeys = new ArrayList<>();
+    private final List<Used> used = new ArrayList<>();
     private final Map<BlockTree, Map<StatementTree, StatementTree>> following = new IdentityHashMap<>();
     /** Everything the JDK compares by the natural order. */
     private int ordered = Graph.NONE;
@@ -90,6 +106,21 @@ final class LibraryUse {
                 graph.mark(each.collection(), Graph.ORDER, each.name() + " by the " + graph.why(each.keys(), Graph.HASH));
             }
         }
+        for (Order each : orders) {
+            if (graph.has(each.given(), Graph.NULL)) {
+                graph.mark(each.used(), Graph.REFUSES);
+            }
+        }
+        for (Keys each : allKeys) {
+            if (graph.has(each.keys(), Graph.NULL) && (each.by() == Graph.NONE || graph.has(each.by(), Graph.REFUSES))) {
+                graph.mark(each.made(), Graph.FAILS);
+            }
+        }
+        for (Used each : used) {
+            if (graph.has(each.comparator(), Graph.FAILS)) {
+                graph.mark(each.site(), Graph.NULL);
+            }
+        }
     }
 
     private boolean is(Shapes.Shape shape, String type) {
@@ -107,6 +138,19 @@ final class LibraryUse {
 
     private boolean isStream(Shapes.Shape shape) {
         return is(shape, "java.util.stream.BaseStream");
+    }
+
+    /** A {@code C extends List<String>} is used as what its bound says; all others as they are. */
+    private Shapes.Shape asBound(Shapes.Shape shape) {
+        if (shape != null && shapes.core(shape.type()) instanceof TypeVariable param) {
+            for (Shapes.Shape above : shapes.boundsOf(param.asElement())) {
+                Shapes.Shape bound = asBound(above);
+                if (isCollection(bound) || isStream(bound) || is(bound, "java.util.Comparator")) {
+                    return bound.at(shapes.wholeNode(shape));
+                }
+            }
+        }
+        return shape;
     }
 
     /** What a for loop over the value gives. */
@@ -160,8 +204,9 @@ final class LibraryUse {
         return project.library.method(start == null ? (TypeElement) called.getEnclosingElement() : start, called);
     }
 
-    void construct(ExecutableElement constructor, List<Shapes.Shape> args, List<? extends ExpressionTree> trees, Shapes.Env env,
+    void construct(ExecutableElement constructor, List<Shapes.Shape> given, List<? extends ExpressionTree> trees, Shapes.Env env,
             Tree site, Shapes.Shape made) {
+        List<Shapes.Shape> args = given.stream().map(this::asBound).toList();
         Library.Member member = project.library.method(shapes.element(made), constructor);
         libraryObject(made);
         if (member == null) {
@@ -173,14 +218,19 @@ final class LibraryUse {
             graph.mark(made.node(), Graph.REFUSES);
         }
         for (int i = 0; i < args.size(); i++) {
+            if (takesComparator(constructor, i)) {
+                used.add(new Used(shapes.wholeNode(args.get(i)), flow.keptOrder.computeIfAbsent(site, s -> graph.node())));
+            }
             if (isCollection(args.get(i)) || isStream(args.get(i))) {
                 copied(args.get(i), made, trees == null ? site : trees.get(i), site);
             }
         }
     }
 
-    Shapes.Shape invoke(ExecutableElement called, Shapes.Shape receiver, List<Shapes.Shape> args,
+    Shapes.Shape invoke(ExecutableElement called, Shapes.Shape on, List<Shapes.Shape> given,
             List<? extends ExpressionTree> trees, Shapes.Env env, Tree site) {
+        Shapes.Shape receiver = asBound(on);
+        List<Shapes.Shape> args = given.stream().map(this::asBound).toList();
         String name = called.getSimpleName().toString();
         if (receiver != null && shapes.core(receiver.type()).getKind() == TypeKind.ARRAY) {
             Shapes.Shape copy = flow.array(shapes.fresh(receiver.type()));
@@ -196,7 +246,7 @@ final class LibraryUse {
         if (member.is("changes")) {
             Shapes.Shape changed = receiver != null ? receiver : args.isEmpty() ? null : args.get(0);
             if (changed != null) {
-                flow.changedCollection.put(site, changed.node());
+                flow.changedCollection.put(site, shapes.wholeNode(changed));
             }
         }
         Shapes.Shape result = result(member, name, called, receiver, args, trees, env, site);
@@ -222,7 +272,7 @@ final class LibraryUse {
             } else if (!takesNull(called, name, i, spread) || value && name.equals("merge")) {
                 // That it fails on null is not certain, so nothing is learned.
                 flow.needs(site, null, arg);
-            } else if (!value && isCollection(receiver)) {
+            } else if (!value && isCollection(receiver) && !takesComparator(called, i)) {
                 flow.refuses(site, arg, receiver);
             }
             if (member.is("nonnull") || member.is("absent")) {
@@ -253,6 +303,9 @@ final class LibraryUse {
         }
         if (receiver != null && member.is("order")) {
             compared(receiver);
+        }
+        if (member.is("order") && COMPARES.contains(name)) {
+            compares(called, receiver, args, site);
         }
         if (!isOwnResult(name)) {
             flow.pass(called, given, trees, env, site, param -> shapes.substitute(param.asType(), env));
@@ -347,6 +400,72 @@ final class LibraryUse {
         }
     }
 
+    /** The natural order fails on a null, and so does a comparator that the JDK makes of it. */
+    private void compares(ExecutableElement called, Shapes.Shape receiver, List<Shapes.Shape> args, Tree site) {
+        int last = args.size() - 1;
+        Shapes.Shape by = is(receiver, "java.util.Comparator") ? receiver
+                : last >= 0 && takesComparator(called, last) ? args.get(last) : null;
+        List<Shapes.Shape> compared = new ArrayList<>();
+        if (called.getSimpleName().contentEquals("compare")) {
+            compared.addAll(args.subList(0, 2));
+        } else if (receiver != null) {
+            compared.add(!isStream(receiver) ? item(receiver) : receiver.args().length > 0 ? receiver.args()[0] : null);
+        } else if (args.get(0) == by) {
+            compared.add(by.args().length > 0 ? by.args()[0] : null);
+        } else {
+            compared.add(item(args.get(0)));
+            compared.add(called.getSimpleName().contentEquals("binarySearch") ? args.get(1) : null);
+        }
+        int order = by == null ? Graph.NONE : order(by);
+        for (Shapes.Shape each : compared) {
+            if (each != null && by == null) {
+                flow.needs(site, null, each);
+            } else if (each != null) {
+                flow.refuses(site, each, by.at(order));
+            }
+        }
+        if (by != null) {
+            used.add(new Used(order, flow.nullAt.computeIfAbsent(site, s -> graph.node())));
+        }
+    }
+
+    private boolean takesComparator(ExecutableElement called, int i) {
+        List<? extends VariableElement> params = called.getParameters();
+        TypeElement type = Project.element(params.get(Math.min(i, params.size() - 1)).asType());
+        return type != null && is(type, "java.util.Comparator");
+    }
+
+    /** Has the marks of the comparator, and REFUSES where it is null itself. */
+    private int order(Shapes.Shape comparator) {
+        int given = shapes.wholeNode(comparator);
+        int node = graph.node();
+        graph.edge(given, node, Graph.REFUSES | Graph.FAILS);
+        orders.add(new Order(given, node));
+        return node;
+    }
+
+    /** Whether a comparator that the JDK makes fails on a null, and on a null key of what it compares. */
+    private void comparator(ExecutableElement called, Shapes.Shape receiver, List<Shapes.Shape> args, Shapes.Env env, Shapes.Shape made) {
+        String name = called.getSimpleName().toString();
+        int last = args.size() - 1;
+        int by = last >= 0 && takesComparator(called, last) ? order(args.get(last)) : Graph.NONE;
+        List<? extends TypeParameterElement> params = called.getTypeParameters();
+        // By a function, or by the key or the value of an entry; the others compare the values as they are.
+        TypeParameterElement key = name.equals("comparingByKey") ? params.get(0) : name.equals("comparingByValue") ? params.get(1)
+                : (name.equals("comparing") || name.equals("thenComparing")) && !params.isEmpty() ? params.get(params.size() - 1) : null;
+        Shapes.Shape keys = key == null ? null : Shapes.Env.get(env, key);
+        if (receiver != null) {
+            graph.edge(shapes.wholeNode(receiver), made.node(), Graph.REFUSES | Graph.FAILS);
+        }
+        if (name.endsWith("Order") && by == Graph.NONE || name.startsWith("comparingBy")) {
+            graph.mark(made.node(), Graph.REFUSES);
+        }
+        graph.edge(by, made.node(), key == null && !name.startsWith("nulls") ? Graph.REFUSES | Graph.FAILS : Graph.FAILS);
+        if (keys != null) {
+            allKeys.add(new Keys(shapes.wholeNode(keys), by, made.node()));
+        }
+    }
+
     /** Calls that hand an argument on as their result, without keeping it. */
     private static boolean isOwnResult(String name) {
         return name.equals("orElse") || name.equals("getOrDefault") || name.equals("toArray");
@@ -413,8 +532,16 @@ final class LibraryUse {
                 }
             }
         }
+        if (name.equals("toCollection")) {
+            flow.refuses(site, result.args()[0], made);
+        } else if (name.equals("toMap") && args.size() == 4 && made.args().length > 0) {
+            flow.refuses(site, made.args()[0], made);
+        }
+        if (is(result, "java.util.Comparator")) {
+            comparator(called, receiver, args, env, result);
+        }
         if (PARTS.contains(name) && isCollection(receiver)) {
-            graph.edge(receiver.node(), result.node(), Graph.FIXED | Graph.REFUSES);
+            graph.edge(shapes.wholeNode(receiver), result.node(), Graph.FIXED | Graph.REFUSES);
         }
         return result;
     }
@@ -442,6 +569,10 @@ final class LibraryUse {
         shapes.flow(held, array.element());
         if (args.size() == 1 && !isFunction(args.get(0)) && !fits(trees)) {
             graph.mark(array.element().node(), Graph.NULL);
+            if (args.get(0).args().length > 0) {
+                // It is the array that was given, when that has room.
+                shapes.flow(array, args.get(0));
+            }
         }
         return array;
     }
@@ -482,7 +613,7 @@ final class LibraryUse {
             stream(name, receiver, args, trees, result, site);
         } else if (isCollection(receiver)) {
             if (VIEWS.contains(name)) {
-                graph.edge(receiver.node(), result.node(), Graph.ORDER | Graph.FIXED);
+                graph.edge(shapes.wholeNode(receiver), result.node(), Graph.ORDER | Graph.FIXED);
             } else if (name.equals("removeIf") || name.equals("replaceAll") ? !isQuiet(trees) : !ORDER_FREE.contains(name)) {
                 flow.order(site, receiver);
             }
@@ -496,7 +627,7 @@ final class LibraryUse {
             switch (name) {
                 case "addAll", "putAll" -> copied(arg, receiver != null ? receiver : args.get(0), at, site);
                 case "unmodifiableList", "unmodifiableSet", "unmodifiableMap", "unmodifiableCollection", "unmodifiableSortedMap",
-                        "unmodifiableSortedSet", "concat" -> graph.edge(arg.node(), result.node(), Graph.ORDER | Graph.REFUSES);
+                        "unmodifiableSortedSet", "concat" -> graph.edge(shapes.wholeNode(arg), result.node(), Graph.ORDER | Graph.REFUSES);
                 case "copyOf" -> copied(arg, result, at, site);
                 case "max", "min" -> {
                     if (arg.args().length == 0 || !isTotal(trees, 1, arg.args()[0])) {

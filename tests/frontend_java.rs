@@ -2152,11 +2152,10 @@ fn an_array_gives_what_was_put_in_it_by_a_wider_type() {
     assert_only_what_differs_is_listed(&ways);
 }
 
-/// Through a wider type anything can go in an array: what that type does not
-/// name may be null, also where nothing is put in. One of the same type adds
-/// nothing.
+/// A null put in an array by a wider type is in it by every name; where none
+/// is put in, there is none.
 #[test]
-fn an_array_may_hold_a_null_where_a_wider_type_does_not_name_it() {
+fn an_array_holds_a_null_only_where_one_is_put_in_by_some_name() {
     let program = read_files(&[(
         "Main.java",
         r#"public class Main {
@@ -2170,12 +2169,18 @@ fn an_array_may_hold_a_null_where_a_wider_type_does_not_name_it() {
         all[0] = new Two<>(1, "a");
         return own[0].v;
     }
+    static String held(Two<Integer, String>[] own) {
+        Object[] all = own;
+        all[0] = new Two<Integer, String>(null, "a");
+        return own[0].v;
+    }
 
     @SuppressWarnings("unchecked")
     public static void main(String[] args) {
         System.out.println(same(new Box[] {new Box<>("a")}));
         System.out.println(above(new Two[] {new Two<>(1, "a")}));
         System.out.println(put(new Two[] {new Two<>(1, "a")}));
+        System.out.println(held(new Two[] {new Two<>(1, "a")}));
     }
 }
 "#,
@@ -2184,12 +2189,136 @@ fn an_array_may_hold_a_null_where_a_wider_type_does_not_name_it() {
     assert_eq!(of("same(Main.Box[])"), "(Main.Box<String>[]) -> String");
     assert_eq!(
         of("above(Main.Two[])"),
-        "(Main.Two<Box(i32)?, String>[]) -> String"
+        "(Main.Two<Box(i32), String>[]) -> String"
     );
     assert_eq!(
         of("put(Main.Two[])"),
-        "(Main.Two<Box(i32)?, String?>[]) -> String?"
+        "(Main.Two<Box(i32), String>[]) -> String"
     );
+    assert_eq!(
+        of("held(Main.Two[])"),
+        "(Main.Two<Box(i32)?, String>[]) -> String"
+    );
+}
+
+/// The methods of `Main` without parameters that can end in `exception`.
+fn ending_in(program: &Program, exception: &str) -> Vec<String> {
+    let name = format!("java.lang.{exception}");
+    methods(program, "Main")
+        .iter()
+        .filter(|m| m.params.is_empty())
+        .filter(|m| m.raises.contains(&name) || facts(m).traps.contains(&name))
+        .map(|m| m.name.clone())
+        .collect()
+}
+
+/// A place of a container has as many names as there are types for it: what
+/// goes in by one of them comes out by the others. Of these each fails on a
+/// JDK but the last four.
+#[test]
+fn a_null_put_in_by_one_name_comes_out_by_the_others() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    static class Box<T> { T v; Box(T v) { this.v = v; } void set(T n) { v = n; } T get() { return v; } }
+    interface Named { String name(); }
+    record N(String name) implements Named { }
+    static class Pool<T> { final T[] all; Pool(T[] all) { this.all = all; } Object[] raw() { return all; } T at(int i) { return all[i]; } }
+    static class Hold { Object o; void go() { if (o instanceof List<?> l) { l.set(0, null); } } }
+    static Object[] kept;
+
+    static <T> void put(T[] all) { Object[] a = all; a[0] = null; }
+    static <T> void putBox(T[] all) { Object[] a = all; a[0] = new Box<String>(null); }
+    static void putWide(Object[] a) { a[0] = new Box<String>(null); }
+    static <T> void putOn(T[] all) { putWide(all); }
+    static void found(Object o) { if (o instanceof Object[] a) { a[0] = null; } }
+    static void foundBox(Object o) { ((Object[]) o)[0] = new Box<String>(null); }
+    static void cast(Object o) { ((List<?>) o).add(null); }
+    static void listed(Object o) { if (o instanceof List<?> l) { l.add(null); } }
+    static void keyed(Object o) { if (o instanceof Map<?, ?> m) { m.put(null, null); } }
+    static void given(List<?> l) { l.add(null); }
+    static void set(Object o) { ((Box<?>) o).set(null); }
+    static void field(Object o) { ((Box<?>) o).v = null; }
+    @SuppressWarnings("unchecked") static Box<String>[] boxes() { return new Box[] {new Box<>("x")}; }
+    static <T> T first(T[] all) { Object[] raw = all; System.out.println(raw[0]); return all[0]; }
+
+    static int param() { String[] a = {"x"}; put(a); return a[0].length(); }
+    static int paramBox() { Box<String>[] a = boxes(); putBox(a); return a[0].v.length(); }
+    static int paramOn() { Box<String>[] a = boxes(); putOn(a); return a[0].v.length(); }
+    static int back() { String[] a = {"x"}; new Pool<>(a).raw()[0] = null; return a[0].length(); }
+    static int backAgain() { String[] a = {"x"}; Pool<String> p = new Pool<>(a); p.raw()[0] = null; return p.at(0).length(); }
+    static int inField() { String[] a = {"x"}; kept = a; kept[0] = null; return a[0].length(); }
+    static int filled() { String[] a = {"x"}; Object[] b = a; Arrays.fill(b, null); return a[0].length(); }
+    static int copied() { String[] a = {"x"}; Object[] b = a; Object[] c = {null}; System.arraycopy(c, 0, b, 0, 1); return a[0].length(); }
+    static int listedIn() { String[] a = {"x"}; List<String> l = new ArrayList<>(); l.add(null); l.toArray(a); return a[0].length(); }
+    static int listedShort() { String[] a = {"x", "y"}; List<String> l = new ArrayList<>(); l.add("z"); l.toArray(a); return a[1].length(); }
+    static int deep() { String[][] a = {{"x"}}; Object[] b = a; ((Object[]) b[0])[0] = null; return a[0][0].length(); }
+    static int row() { String[][] a = {{"x"}}; Object[] b = a; b[0] = new String[] {null}; return a[0][0].length(); }
+    static int above() { N[] a = {new N("x")}; Named[] b = a; b[0] = null; return a[0].name().length(); }
+    static int called() { String[] a = {"x"}; Consumer<Object[]> c = x -> x[0] = null; c.accept(a); return a[0].length(); }
+    static int inList() { String[] a = {"x"}; List<Object[]> l = new ArrayList<>(); l.add(a); l.get(0)[0] = null; return a[0].length(); }
+    static int asObject() { String[] a = {"x"}; found(a); return a[0].length(); }
+    static int asObjectBox() { Box<String>[] a = boxes(); foundBox(a); return a[0].v.length(); }
+    static int listCast() { List<String> a = new ArrayList<>(); cast(a); return a.get(0).length(); }
+    static int listFound() { List<String> a = new ArrayList<>(); listed(a); return a.get(0).length(); }
+    static int mapFound() { Map<String, String> a = new HashMap<>(); keyed(a); return a.keySet().iterator().next().length(); }
+    static int listGiven() { List<String> a = new ArrayList<>(); given(a); return a.get(0).length(); }
+    static int boxSet() { Box<String> a = new Box<>("x"); set(a); return a.get().length(); }
+    static int boxField() { Box<String> a = new Box<>("x"); field(a); return a.get().length(); }
+    static int inMap() { List<String> a = new ArrayList<>(); a.add("x"); Map<String, Object> m = new HashMap<>(); m.put("k", a); ((List<?>) m.get("k")).set(0, null); return a.get(0).length(); }
+    static int kept() { Hold h = new Hold(); List<String> a = new ArrayList<>(); a.add("x"); h.o = a; h.go(); return a.get(0).length(); }
+
+    static int shownOnly() { String[] a = {"x"}; Object[] b = a; System.out.println(b[0]); return a[0].length(); }
+    static int shownParam() { String[] a = {"x"}; return first(a).length(); }
+    static int shownList() { List<String> a = new ArrayList<>(); a.add("x"); Object o = a; System.out.println(o); return a.get(0).length(); }
+    static int shownCopy() { List<String> a = new ArrayList<>(); a.add("x"); String[] b = a.toArray(new String[a.size()]); return b[0].length(); }
+
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    let read = methods(&program, "Main");
+    let mut all: Vec<_> = read
+        .iter()
+        .filter(|m| m.params.is_empty() && facts(m).signature != "boxes()")
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(
+        all.split_off(all.len() - 4),
+        ["shownOnly", "shownParam", "shownList", "shownCopy"]
+    );
+    assert_eq!(all.len(), 25);
+    assert_eq!(ending_in(&program, "NullPointerException"), all);
+}
+
+/// An array that many methods get and many fill gives each value to each name
+/// once; where no two types are the same, that has an end.
+#[test]
+fn what_goes_in_a_shared_array_is_read_in_proportion() {
+    let text = |fills: usize, types: usize| {
+        let all = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+        format!(
+            "public class Main {{\n{}    static void put(Object[] all) {{\n{}    }}\n{}    public static void main(String[] args) {{ }}\n}}\n",
+            all(types, &|i| format!("    static class B{i}<T> {{ }}\n")),
+            all(fills, &|i| format!(
+                "        all[0] = new B{}<String>();\n",
+                i % types
+            )),
+            all(fills, &|i| format!(
+                "    static void f{i}(B{}<String>[] a) {{ put(a); }}\n",
+                i % types
+            )),
+        )
+    };
+    let program = assert_in_proportion(500, |n| text(n, 1));
+    assert_eq!(unsupported(&program), []);
+
+    let program = read_files(&[("Main.java", &text(1100, 1100))]);
+    let why = "too many values in containers that have several types";
+    assert_eq!(unsupported(&program), [(0, why)]);
 }
 
 /// Its own text is not made of what it holds, and nothing comes out of a
@@ -2648,6 +2777,91 @@ public class Main {
     // It matters when the steps of the first run, not those of the second.
     assert!(!jvm(&program, "Main").static_plain);
     assert!(jvm(&program, "Main.Quiet").static_plain);
+}
+
+/// A method of a superclass takes the place of a default method also where only
+/// the erased types of the parameters are the same: `javac` does not say so,
+/// and the JVM calls it.
+#[test]
+fn a_method_of_a_superclass_that_only_runs_for_an_interface_is_listed() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    interface Greeter<T> { default String greet(T t) { return "greeter " + t; } }
+    static class Base { public String greet(Object o) { return "base " + o; } }
+    static class Hello extends Base implements Greeter<String> { }
+
+    interface Plain { default String hi(String s) { return "plain " + s; } }
+    static class Named { public String hi(String s) { return "named " + s; } }
+    static class Hi extends Named implements Plain { }
+    static class Own extends Base implements Greeter<Object> { }
+
+    interface Area { double area(); }
+    static abstract class Shape { public abstract double area(); }
+    static abstract class Flat extends Shape implements Area { }
+    static class Square extends Flat { public double area() { return 4; } }
+    static class Low extends Square implements Area { }
+
+    interface Held<T> { T get(); void set(T t); default T both(T t) { return t; } }
+    interface More<T> extends Held<T> { void set(T t); }
+    static class Box<T> {
+        T held;
+        public T get() { return held; }
+        public void set(T t) { held = t; }
+        public T both(T t) { return held; }
+    }
+    static class Text extends Box<String> implements More<String> { }
+    static abstract class Any<T> extends Box<T> implements More<T> { }
+    static class Num extends Any<Integer> implements Held<Integer> { }
+
+    public static void main(String[] args) {
+        Greeter<String> greeter = new Hello();
+        System.out.println(greeter.greet("x"));
+        Plain plain = new Hi();
+        System.out.println(plain.hi("y"));
+        Greeter<Object> own = new Own();
+        System.out.println(own.greet(1));
+        Area area = new Low();
+        Held<Integer> num = new Num();
+        num.set(3);
+        System.out.println(area.area() + " " + new Text().get() + " " + num.both(1));
+    }
+}
+"#,
+    )]);
+    let why = "a method of a superclass that takes the place of one of an interface only when it runs (Main.Base.greet(java.lang.Object) for Main.Greeter.greet(java.lang.Object))";
+    assert_eq!(unsupported(&program), [(4, why)]);
+}
+
+/// The class of a file that has only members has them as its source.
+#[test]
+fn a_file_without_a_class_has_its_members_as_source() {
+    let old = read_files(&[("A.java", MAIN)]);
+    if jdk(&old) < 25 {
+        return;
+    }
+    let program = read_files(&[(
+        "Main.java",
+        "import java.util.*;\n\nstatic int count = 3;\nstatic boolean ask(Object o) { return o instanceof ArrayDeque; }\npublic static void main(String[] args) { System.out.println(ask(\"x\") + \" \" + count); }\n",
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let Item::Class(main) = item(&program, "Main") else {
+        panic!("no class");
+    };
+    let snippet = &main.snippet;
+    assert_eq!(snippet.span.line, 3);
+    assert!(
+        snippet
+            .source
+            .starts_with("static int count = 3;\nstatic boolean ask("),
+        "{}",
+        snippet.source
+    );
+    assert!(
+        snippet.source.ends_with("+ count); }"),
+        "{}",
+        snippet.source
+    );
 }
 
 #[test]
@@ -3114,6 +3328,261 @@ public class Main {
             "flat"
         ]
     );
+}
+
+/// The natural order fails on a null, and so do the comparators that the JDK
+/// makes of it, those that keep one of them and those that compare a key that
+/// is null.
+#[test]
+fn a_null_that_is_compared_is_an_end() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    record P(String name, String nick) { }
+    static List<String> bad() { return new ArrayList<>(Arrays.asList("b", null, "a", null)); }
+    static List<String> good() { return new ArrayList<>(Arrays.asList("b", "a")); }
+    static Map<String, String> bads() { Map<String, String> a = new HashMap<>(); a.put("b", null); a.put(null, "x"); a.put("c", null); return a; }
+    static List<P> people() { return new ArrayList<>(List.of(new P("a", null), new P("a", "x"))); }
+    static final Comparator<P> BY = Comparator.comparing(P::nick);
+    static Stream<String> later(List<String> a) { return a.stream().sorted(); }
+    static void by(Comparator<String> c) { bad().sort(c); }
+
+    static void set() { new TreeSet<>(bad()); }
+    static void queue() { new PriorityQueue<>(bad()); }
+    static void map() { new TreeMap<>(bads()); }
+    static void sort() { bad().sort(null); }
+    static void sortNatural() { bad().sort(Comparator.naturalOrder()); }
+    static void sortReversed() { bad().sort(Comparator.<String>naturalOrder().reversed()); }
+    static void sortGiven() { by(null); }
+    static void sortAll() { Collections.sort(bad()); }
+    static void sortTurned() { Collections.sort(bad(), Collections.reverseOrder()); }
+    static void sortTurnedNull() { Collections.sort(bad(), Collections.reverseOrder(null)); }
+    static void sorted() { bad().stream().sorted().collect(Collectors.toList()); }
+    static void sortedBy() { bad().stream().sorted(Comparator.reverseOrder()).collect(Collectors.toList()); }
+    static void sortedLater() { Stream<String> s = later(bad()); s.collect(Collectors.toList()); }
+    static void max() { Collections.max(bad()); }
+    static void min() { Collections.min(bad(), Comparator.reverseOrder()); }
+    static void array() { String[] a = {"b", null, "a"}; Arrays.sort(a); }
+    static void arrayPart() { String[] a = {"b", null, "a"}; Arrays.sort(a, 0, 3); }
+    static void search() { Collections.binarySearch(bad(), "a"); }
+    static void compare() { Comparator.<String>naturalOrder().compare("a", null); }
+    static void compareBy() { Objects.compare("a", null, Comparator.naturalOrder()); }
+    static void collect() { bad().stream().collect(Collectors.toCollection(TreeSet::new)); }
+    static void collectMap() { bad().stream().collect(Collectors.toMap(s -> s, s -> 1, (a, b) -> a, TreeMap::new)); }
+    static void collectMax() { bad().stream().collect(Collectors.maxBy(Comparator.naturalOrder())); }
+    static void byKey() { new ArrayList<>(bads().entrySet()).sort(Map.Entry.comparingByKey()); }
+    static void byValue() { new ArrayList<>(bads().entrySet()).sort(Map.Entry.comparingByValue()); }
+    static void byNick() { people().sort(Comparator.comparing(P::nick)); }
+    static void byNickThen() { people().sort(Comparator.comparing(P::name).thenComparing(P::nick)); }
+    static void byNickNested() { people().sort(Comparator.nullsFirst(Comparator.comparing(P::nick))); }
+    static void byNickField() { people().sort(BY); }
+
+    static void sureSet() { new TreeSet<>(good()); new PriorityQueue<>(good()); new HashSet<>(bad()); }
+    static void sureSort() { good().sort(null); Collections.sort(good()); good().sort(Comparator.reverseOrder()); }
+    static void sureNulls() { bad().sort(Comparator.nullsFirst(Comparator.naturalOrder())); }
+    static void sureStream() { good().stream().sorted().collect(Collectors.toCollection(TreeSet::new)); }
+    static void sureName() { people().sort(Comparator.comparing(P::name)); }
+    static void sureNick() { people().sort(Comparator.comparing(P::nick, Comparator.nullsFirst(Comparator.naturalOrder()))); }
+    static void sureValue() { new ArrayList<>(bads().entrySet()).sort(Map.Entry.comparingByValue(Comparator.nullsFirst(Comparator.naturalOrder()))); }
+
+    public static void main(String[] args) {
+        try {
+            set(); queue(); map(); sort(); sortNatural(); sortReversed(); sortGiven(); sortAll(); sortTurned(); sortTurnedNull(); sorted(); sortedBy(); sortedLater(); max(); min(); array(); arrayPart(); search(); compare(); compareBy(); collect(); collectMap(); collectMax(); byKey(); byValue(); byNick(); byNickThen(); byNickNested(); byNickField(); sureSet(); sureSort(); sureNulls(); sureStream(); sureName(); sureNick(); sureValue();
+        } catch (RuntimeException e) {
+            System.out.println("fails");
+        }
+    }
+}
+"#,
+    )]);
+    assert_eq!(unsupported(&program), []);
+    let read = methods(&program, "Main");
+    let mut all: Vec<_> = read
+        .iter()
+        .filter(|m| m.params.is_empty() && matches!(m.returns, Type::Void))
+        .map(|m| m.name.as_str())
+        .collect();
+    let sure = all.split_off(all.len() - 7);
+    assert!(sure.iter().all(|name| name.starts_with("sure")), "{sure:?}");
+    assert_eq!(all.len(), 29);
+    assert_eq!(ending_in(&program, "NullPointerException"), all);
+}
+
+/// A comparator that fails on a null key fails later too, where a collection
+/// that keeps it compares by it.
+#[test]
+fn a_kept_comparator_fails_where_it_is_used() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.*;
+
+public class Main {
+    record P(String name, String nick) { }
+
+    static void fails() {
+        Set<P> all = new TreeSet<>(Comparator.comparing(P::nick));
+        all.add(new P("a", null));
+    }
+
+    public static void main(String[] args) { fails(); }
+}
+"#,
+    )]);
+    assert_eq!(ending_in(&program, "NullPointerException"), ["fails"]);
+}
+
+/// A `C extends Collection<T>` may be a collection that cannot be changed, or
+/// one that takes no null.
+#[test]
+fn a_collection_of_any_type_is_what_was_given() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.*;
+
+public class Main {
+    static class Hold<C extends Collection<String>> { C c; Hold(C c) { this.c = c; } void add() { c.add("x"); } Collection<String> get() { return c; } }
+    static <T, C extends Collection<T>> void add(C c, T t) { c.add(t); }
+    static <M extends Map<String, String>> void drop(M m) { m.keySet().clear(); }
+    static <C extends Collection<String>> void on(C c) { change(c); }
+    static void change(Collection<String> c) { c.clear(); }
+    static <C extends Collection<String>> boolean asks(C c, String t) { return c.contains(t); }
+
+    static void given() { add(List.of("a"), "b"); }
+    static void view() { drop(Map.of("a", "b")); }
+    static void passed() { on(List.of("a")); }
+    static void held() { new Hold<>(List.of("a")).add(); }
+    static void got() { new Hold<>(List.of("a")).get().clear(); }
+    static void asked() { asks(List.of("a"), null); }
+
+    public static void main(String[] args) {
+        try {
+            given(); view(); passed(); held(); got(); asked();
+        } catch (RuntimeException e) {
+            System.out.println("fails");
+        }
+    }
+}
+"#,
+    )]);
+    assert_eq!(
+        ending_in(&program, "UnsupportedOperationException"),
+        ["given", "view", "passed", "held", "got"]
+    );
+    assert_eq!(ending_in(&program, "NullPointerException"), ["asked"]);
+
+    let sure = read_files(&[(
+        "Main.java",
+        r#"import java.util.*;
+
+public class Main {
+    static <T, C extends Collection<T>> void add(C c, T t) { c.add(t); }
+    static void given() { add(new ArrayList<>(List.of("a")), "b"); }
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    assert_eq!(ending_in(&sure, "UnsupportedOperationException"), [""; 0]);
+}
+
+/// A type parameter is what its bound says also where its values are taken out
+/// or compared: they come in the order of the set that was given.
+#[test]
+fn a_collection_of_any_type_keeps_its_order_and_compares() {
+    let ways = [
+        (
+            "Next",
+            "static <C extends Collection<Color>> void show(C c) { System.out.println(c.iterator().next()); }",
+        ),
+        (
+            "Copy",
+            "static <C extends Collection<Color>> void show(C c) { System.out.println(new ArrayList<>(c)); }",
+        ),
+        (
+            "Add",
+            "static <C extends Collection<Color>> void show(C c) { List<Color> l = new ArrayList<>(); l.addAll(c); System.out.println(l); }",
+        ),
+        (
+            "Each",
+            "static <C extends Collection<Color>> void show(C c) { c.forEach(v -> System.out.println(v)); }",
+        ),
+        (
+            "Stream",
+            "static <C extends Collection<Color>> void show(C c) { System.out.println(c.stream().map(Color::name).collect(java.util.stream.Collectors.joining())); }",
+        ),
+        (
+            "Twice",
+            "static <T extends Collection<Color>, C extends T> void show(C c) { System.out.println(c.iterator().next()); }",
+        ),
+        (
+            "Held",
+            "static class Hold<C extends Collection<Color>> { C c; Hold(C c) { this.c = c; } Color first() { return c.iterator().next(); } }\n    static void show(Collection<Color> c) { System.out.println(new Hold<>(c).first()); }",
+        ),
+    ];
+    let mut files = vec![(
+        "Main.java".to_string(),
+        "enum Color { RED, GREEN }\npublic class Main { public static void main(String[] args) { } }\n".to_string(),
+    )];
+    for (name, show) in ways {
+        for (kind, made) in [("", "HashSet"), ("Sure", "ArrayList")] {
+            let text = format!(
+                "import java.util.*;\nclass {name}{kind} {{\n    {show}\n    static void run() {{ show(new {made}<>(List.of(Color.RED, Color.GREEN))); }}\n}}\n"
+            );
+            files.push((format!("{name}{kind}.java"), text));
+        }
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    let program = read_files(&files);
+    let mut found: Vec<_> = program
+        .unsupported
+        .iter()
+        .map(|u| u.file.as_str())
+        .collect();
+    found.dedup();
+    let mut expected: Vec<_> = ways
+        .iter()
+        .map(|(name, _)| format!("{name}.java"))
+        .collect();
+    expected.sort();
+    assert_eq!(found, expected);
+    let what = "order that differs from run to run (HashSet by the enum Color)";
+    assert!(
+        program.unsupported.iter().all(|u| u.construct == what),
+        "{:?}",
+        program.unsupported
+    );
+
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.*;
+
+public class Main {
+    static List<String> bad() { return new ArrayList<>(Arrays.asList("b", null)); }
+    static <C extends Collection<String>> void set(C c) { new TreeSet<>(c); }
+    static <C extends List<String>> void sort(C c) { Collections.sort(c); }
+    static <K extends Comparator<String>> void by(K k) { bad().sort(k); }
+
+    static void inSet() { set(bad()); }
+    static void sorted() { sort(bad()); }
+    static void sortedBy() { by(Comparator.naturalOrder()); }
+
+    public static void main(String[] args) {
+        try {
+            inSet(); sorted(); sortedBy();
+        } catch (RuntimeException e) {
+            System.out.println("fails");
+        }
+    }
+}
+"#,
+    )]);
+    let fails = ending_in(&program, "NullPointerException");
+    assert_eq!(fails, ["inSet", "sorted", "sortedBy"]);
 }
 
 /// Two objects of a class are told apart when the JDK compares them, in
@@ -3640,6 +4109,55 @@ fn a_constructor_of_an_inner_class_is_called_on_the_object_around_it() {
         let why = "statements before super(..) or this(..)";
         assert_eq!(unsupported(&late), [(4, why)]);
     }
+}
+
+/// The class of `new In<>(..) { }` has a constructor that gets the arguments
+/// as they are written, with the object around it before them.
+#[test]
+fn a_class_without_a_name_gives_its_arguments_to_the_class_above() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static class Odd { }
+    static class Sure { @Override public String toString() { return "sure"; } }
+    static class Out {
+        class In<T> { T held; In(T t) { held = t; } @SafeVarargs In(String n, T... all) { held = all[1]; } }
+    }
+    static class Many<T> { T held; @SafeVarargs Many(T... all) { held = all[0]; } }
+    enum Kind {
+        A("a", null) { }, B("b", "x") { };
+        final String text;
+        Kind(String name, String... more) { text = more == null ? null : more[0]; }
+    }
+
+    static int around() { Out.In<String> a = new Out().new In<String>(null) { }; return a.held.length(); }
+    static int aroundMany() { Out.In<String> a = new Out().new In<String>("n", "x", null) { }; return a.held.length(); }
+    static int many() { Many<String> a = new Many<String>(null, "x") { }; return a.held.length(); }
+    static int constant() { return Kind.A.text.length(); }
+    static int sure() { Out.In<String> a = new Out().new In<String>("x") { }; return a.held.length(); }
+    static int sureMany() { Many<String> a = new Many<String>("x", "y") { }; return a.held.length(); }
+
+    static <T> Out.In<T> in(T t) { return new Out().new In<T>(t) { }; }
+
+    public static void main(String[] args) {
+        System.out.println(new Out().new In<Sure>(new Sure()) { }.held);
+        System.out.println(new Many<Sure>(new Sure()) { }.held);
+        System.out.println(new Out().new In<Odd>(new Odd()) { }.held);
+        System.out.println(new Out().new In<>(new Odd()) { }.held);
+        System.out.println(new Out().new In<Odd>("n", new Odd(), new Odd()) { }.held);
+        System.out.println(new Many<Odd>(new Odd(), new Odd()) { }.held);
+        System.out.println(in(new Odd()).held);
+    }
+}
+"#,
+    )]);
+    assert_eq!(
+        ending_in(&program, "NullPointerException"),
+        ["around", "aroundMany", "many", "constant"]
+    );
+    let text = "text that differs from run to run (toString of Main.Odd)";
+    let lines: Vec<_> = (28..33).map(|line| (line, text)).collect();
+    assert_eq!(unsupported(&program), lines);
 }
 
 #[test]
@@ -4218,6 +4736,31 @@ fn a_cast_asks_each_type_above_once() {
         text.push_str("    public static void main(String[] args) { }\n}\n");
         text
     });
+}
+
+/// The same for an array that goes to a wider type, and for a type that none
+/// of those above is.
+#[test]
+fn an_array_that_is_widened_asks_each_type_above_once() {
+    let mut text = String::from(
+        "public class Main {\n    interface Other<T> { }\n    interface Base<T> { }\n    interface A0<T> extends Base<T> { }\n    interface B0<T> extends Base<T> { }\n",
+    );
+    for i in 1..=16 {
+        for name in ["A", "B"] {
+            let up = i - 1;
+            text.push_str(&format!(
+                "    interface {name}{i}<T> extends A{up}<T>, B{up}<T> {{ }}\n"
+            ));
+        }
+    }
+    text.push_str("    static void wide(A16<String>[] own, A16<?>[] all, Object[] any) {\n");
+    text.push_str(&"        all = own;\n        any = own;\n".repeat(500));
+    text.push_str("    }\n    public static void main(String[] args) { }\n}\n");
+    let started = Instant::now();
+    let program = read_files(&[("Main.java", &text)]);
+    assert_eq!(unsupported(&program), []);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }
 
 /// The collection that a chain goes over is looked up once, not again from
