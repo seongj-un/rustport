@@ -9164,6 +9164,32 @@ fn shared_stops(source: &str) -> usize {
         .count()
 }
 
+/// Issue #278: a field holds the part of a top-level value that a function
+/// gave, and `same(row)` is `row` itself, whose other fields may change.
+#[test]
+fn a_part_of_an_argument_that_a_field_holds_is_refused_when_it_changes() {
+    let base = "type Row = { n: number; m: number };
+class View { constructor(private row: Row) {} show(): number { return this.row.n; } }
+function pick(rs: Row[]): Row { return rs[0]!; }
+function same(r: Row): Row { return r; }
+const rows: Row[] = [{ n: 1, m: 1 }];
+const row: Row = { n: 1, m: 1 };
+";
+    for (held, then, stops) in [
+        ("pick(rows)", "rows[0]!.n = 9;", 1),
+        ("rows[0]!", "pick(rows).n = 9;", 1),
+        ("pick(rows)", "", 0),
+        ("same(row)", "row.n = 9;", 1),
+        ("row", "same(row).n = 9;", 1),
+        ("same(row)", "row.m = 9;", 0),
+        ("row", "same(row).m = 9;", 0),
+    ] {
+        let source =
+            format!("{base}const view = new View({held});\n{then}\nconsole.log(view.show());\n");
+        assert_eq!(shared_stops(&source), stops, "{held}: {then}");
+    }
+}
+
 /// A member of a mapped type is declared nowhere, so the frontend had no place
 /// to name for an object in it and ended in a `TypeError`.
 #[test]

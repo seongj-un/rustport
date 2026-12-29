@@ -4774,7 +4774,9 @@ function partsOf(e) {
     for (const [index, { copy, deep }] of params) {
       if (index >= args.length || args.slice(0, index + 1).some(ts.isSpreadElement)) continue;
       const given = partsOf(args[index]);
-      inside(given, null).forEach((p, i) => parts.push({ ...p, copy: copy || (given[i].copy && !deep) }));
+      // `same(row)` is `row` itself, not a part of it.
+      if (!deep && !copy) parts.push(...given);
+      else inside(given, null).forEach((p, i) => parts.push({ ...p, copy: copy || (given[i].copy && !deep) }));
     }
     return parts;
   };
