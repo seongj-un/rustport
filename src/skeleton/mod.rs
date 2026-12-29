@@ -945,17 +945,23 @@ fn one_line_each(notes: Vec<String>) -> Vec<String> {
 
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
-    generate_as(program, package, false)
+    generate_as(program, package, false, types::UNNAMED_BYTES)
 }
 
 /// [`generate`] for a partial conversion (`suggest`, `convert --partial`):
 /// the fields of TypeScript and Python types have ASCII names, the only
 /// ones its plan takes ([`names::ascii`]). A whole conversion keeps `이름`.
+/// Of a whole project, to choose functions from: nothing builds it.
 pub fn generate_partial(program: &Program, package: &str) -> Skeleton {
-    generate_as(program, package, true)
+    generate_as(program, package, true, types::SURVEY_UNNAMED_BYTES)
 }
 
-fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
+/// [`generate_partial`] of the functions chosen, the crate that is built.
+pub fn generate_core(program: &Program, package: &str) -> Skeleton {
+    generate_as(program, package, true, types::UNNAMED_BYTES)
+}
+
+fn generate_as(program: &Program, package: &str, partial: bool, unnamed_most: usize) -> Skeleton {
     if program.lang == "c" {
         return c_rules::generate(program, package);
     }
@@ -989,6 +995,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     }
     let mut types = Types::new(program, modules_by_file.clone());
     types.ascii_fields = partial;
+    types.unnamed_most = unnamed_most;
     types.declare_all();
     let mut notes = Vec::new();
     for ((file, ts_name), declared) in &types.declared {
@@ -3893,7 +3900,15 @@ impl Skeleton {
         for name in names {
             let _ = writeln!(code, "mod {name};");
         }
-        code.push_str("\nfn main() {\n    let args: jvm::Array<jvm::JString> = std::env::args().skip(1).map(jvm::JString::from).collect();\n    jvm::run_main(|| {\n");
+        // Issue #71: the caps on permission bits, before anything else. Until
+        // then the runtime makes no file and no folder.
+        let _ = writeln!(
+            code,
+            "\nfn main() {{\n    jvm::seal_mode_caps({}, {});",
+            mode_caps::show(self.mode_caps.file),
+            mode_caps::show(self.mode_caps.folder)
+        );
+        code.push_str("    let args: jvm::Array<jvm::JString> = std::env::args().skip(1).map(jvm::JString::from).collect();\n    jvm::run_main(|| {\n");
         for line in &entry.start {
             let _ = writeln!(code, "        {line}");
         }

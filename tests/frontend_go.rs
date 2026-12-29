@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use common::{rustport, stderr_text, stdout_text};
 use rustport::frontend_go::extract_go;
 use rustport::ir::{FileMode, Function, Item, Module, Program, Type};
+use rustport::skeleton::UNCOMPUTED_PACKAGE_VARIABLE;
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -472,6 +473,65 @@ fn reading_outside_bytes_as_text_is_noted() {
     );
 }
 
+/// Issue #166: a string constant whose bytes are not UTF-8 is another text
+/// in Rust, of another length. It stops where it is written, unless only its
+/// bytes are taken; the name of such a constant is not listed again.
+#[test]
+fn a_string_constant_that_is_not_utf8_stops() {
+    // (declarations, body of `main`, what stops and its column)
+    let cases: [(&str, &str, &[u32]); 9] = [
+        (
+            r#"const magic = "\x89PNG""#,
+            "fmt.Println(len(magic), []byte(magic))",
+            &[15],
+        ),
+        (
+            r#"var t = map[string]string{"a": "\x80"}"#,
+            "fmt.Println(t)",
+            &[32],
+        ),
+        ("", r#"fmt.Printf("%s\xff\n", "x" + "\xfe")"#, &[26, 38]),
+        (
+            "type word string",
+            r#"s := word("\xff"); fmt.Println(s == "\377")"#,
+            &[20, 51],
+        ),
+        // Its bytes, a number, and bytes that are UTF-8 together.
+        ("", r#"fmt.Println([]byte("\x89PNG"), len("\xff"))"#, &[]),
+        (
+            "type blob []byte",
+            r#"fmt.Println(blob("\x89" + "\xff"), append([]byte{}, "\xff"...))"#,
+            &[],
+        ),
+        (
+            "",
+            r#"b := make([]byte, 1); fmt.Println(copy(b, "\xff"), b)"#,
+            &[],
+        ),
+        (
+            r#"const han = "\xea\xb0\x80""#,
+            r#"fmt.Println(han, "\xea" + "\xb0\x80")"#,
+            &[],
+        ),
+        ("", r#"fmt.Println("\u00ff", '\xff', `\xff`, "\\xff")"#, &[]),
+    ];
+    for (decls, body, columns) in cases {
+        let program = program_of(&format!(
+            "import \"fmt\"\n\n{decls}\n\nfunc main() {{ {body} }}\n"
+        ));
+        let found: Vec<(&str, u32)> = program
+            .unsupported
+            .iter()
+            .map(|u| (u.construct.as_str(), u.column))
+            .collect();
+        let want: Vec<(&str, u32)> = columns
+            .iter()
+            .map(|c| ("string constant that is not UTF-8", *c))
+            .collect();
+        assert_eq!(found, want, "{decls}\n{body}");
+    }
+}
+
 /// Issue #60: a file is skipped as a generator only when Go leaves it out
 /// too and every constraint line Go reads is the tag `ignore`, so a
 /// generator with the old `// +build ignore` (with or without
@@ -638,9 +698,145 @@ var commands = map[string]Command{}
     }
 }
 
+/// Issue #231: so do a package variable that one long expression names many
+/// times, function literals in one another, values with maps of many types and
+/// named results that many bare returns give back. The nodes around each use,
+/// the code of each literal, the uses counted for each type and the results of
+/// each return took over 500 MB.
+#[test]
+fn many_uses_of_a_variable_and_nested_literals_read_in_little_memory() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type Command interface{ Run() }
+
+type add struct{ m map[string]int }
+
+func (c add) Run() { c.m[\"x\"]++ }
+
+var commands = map[string]Command{\"a\": add{map[string]int{}}}
+
+var total = 1
+
+";
+    let uses = format!(
+        "{HEAD}func main() {{\n\ttotal++\n\tfmt.Println(total{})\n}}\n",
+        " + total".repeat(10_000)
+    );
+    let mut nested = format!("{HEAD}func main() {{\n");
+    for n in 0..1000 {
+        nested += &format!(
+            "f{n} := func(m{n} map[string]int) {{\na{n} := m{n}\nfmt.Println(len(a{n}))\n"
+        );
+    }
+    for n in (0..1000).rev() {
+        nested += &format!("}}\nf{n}(map[string]int{{}})\n");
+    }
+    nested += "}\n";
+    let mut types = format!("{HEAD}type all struct {{\n");
+    let mut given = String::new();
+    for n in 0..4000 {
+        types += &format!("m{n} map[string][{n}]int\n");
+        given += &format!("commands[\"c\"] = &c{n}{{v.m{n}}}\n");
+    }
+    types += "}\n\n";
+    for n in 0..4000 {
+        types += &format!(
+            "type c{n} struct{{ m map[string][{n}]int }}\n\nfunc (c *c{n}) Run() {{ fmt.Println(len(c.m)) }}\n\n"
+        );
+    }
+    types += &format!("func main() {{\nvar v all\n{given}}}\n");
+    let results: Vec<String> = (0..2000).map(|n| format!("r{n}")).collect();
+    let returns = format!(
+        "{HEAD}func f() ({} map[string]int) {{\n{}}}\n\nfunc main() {{\n\tf()\n\tfmt.Println(total)\n}}\n",
+        results.join(", "),
+        "return\n".repeat(2000)
+    );
+    for text in [uses, nested, types, returns] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("go.mod"), "module big\n\ngo 1.27\n").unwrap();
+        fs::write(src.join("main.go"), text).unwrap();
+        let program = rustport::frontend_go::extract_go_within(&src, 256 * 1024 * 1024)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    }
+}
+
+/// Issue #231: a literal in the initial value of a package variable is in no
+/// function. What the locals in it do with another package variable is known
+/// all the same: a table of commands ended the frontend with a panic.
+#[test]
+fn a_local_of_a_literal_in_an_initial_value_is_followed() {
+    let text = "package main
+
+import (
+\t\"fmt\"
+\t\"os\"
+)
+
+type Command interface{ Run() }
+
+type add struct{ m map[string]int }
+
+func (c *add) Run() { c.m[\"x\"]++ }
+
+type task struct{ tags []string }
+
+var commands = map[string]Command{}
+
+var tags = []string{\"b\", \"a\"}
+
+var table = map[string]func(){
+\t\"run\": func() {
+\t\tBODY
+\t},
+}
+
+func main() {
+\tcommands[\"add\"] = &add{map[string]int{}}
+\tcommands[\"add\"].Run()
+\ttable[os.Args[1]]()
+\tfmt.Println(tags)
+}
+";
+    for (body, changed) in [
+        (
+            "all := tags\n\t\tall[0] = \"z\"\n\t\tfmt.Println(all)",
+            true,
+        ),
+        ("all := tags\n\t\tfmt.Println(all)", false),
+        ("t := &task{tags: tags}\n\t\tfmt.Println(t.tags)", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("go.mod"), "module probe\n\ngo 1.27\n").unwrap();
+        fs::write(src.join("main.go"), text.replace("BODY", body)).unwrap();
+        let program = extract_go(&src).unwrap_or_else(|e| panic!("{body}\n{e}"));
+        // The rules cannot write the type of a table of functions.
+        let found: Vec<&str> = program
+            .unsupported
+            .iter()
+            .map(|u| u.construct.as_str())
+            .collect();
+        assert!(
+            matches!(found[..], [table] if table.starts_with(UNCOMPUTED_PACKAGE_VARIABLE)),
+            "{body}\n{found:?}"
+        );
+        match item(&program, "main.go", "tags") {
+            Item::Const(c) => assert_eq!(c.mutated, changed, "{body}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// Issue #231: type errors do not stop the reading of a module that uses
 /// cgo, which is listed with its reason. An assignment with more values
-/// than names there ended the frontend with a panic instead.
+/// than names there, and a call with more arguments than the function takes,
+/// ended the frontend with a panic instead.
 #[test]
 fn too_many_values_in_a_module_with_cgo_leave_its_reason() {
     let text = "package main
@@ -664,6 +860,10 @@ func main() {}
         "func f(m, n map[string]int) {\n\tvar a = n, m\n\tcommands[\"a\"] = &add{a}\n}",
         "func (c *add) Set() {\n\tvar d *add\n\td = nil, c\n\td.m[\"y\"]++\n}",
         "func (c *add) Set() {\n\tvar d = nil, c\n\td.Run()\n}",
+        "func keep(c *add) { commands[\"a\"] = c }\n\nfunc open() *add {\n\tc := &add{}\n\tkeep(c, c)\n\treturn c\n}",
+        "func open() *add {\n\tc := &add{}\n\tfunc() {}(c)\n\treturn c\n}",
+        "func open() *add {\n\tc := &add{}\n\tc.Run(c)\n\tcommands[\"a\"].Run(c)\n\treturn c\n}",
+        "type registry struct{ all map[string]Command }\n\nfunc (r *registry) Go() { delete(); r.all[\"a\"].Run() }\n\nvar app = struct{ r registry }{}\n\nfunc f() { app.r.Go() }",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -675,6 +875,8 @@ func main() {}
             .unsupported
             .iter()
             .map(|u| u.construct.as_str())
+            // `app` of the last one has a type the rules cannot write.
+            .filter(|c| !c.starts_with(UNCOMPUTED_PACKAGE_VARIABLE))
             .collect();
         assert_eq!(found, ["cgo (import \"C\")"], "{body}");
     }

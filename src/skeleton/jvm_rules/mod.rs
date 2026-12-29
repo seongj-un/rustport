@@ -14,6 +14,7 @@ mod calls;
 mod decls;
 mod exceptions;
 mod family;
+mod files;
 mod inner;
 mod items;
 mod library;
@@ -60,6 +61,7 @@ pub(super) fn outside(program: &Program) -> Vec<ir::Unsupported> {
     generated.types();
     let mut found = generated.stops;
     found.extend(calls::outside(&program, &generated.decls));
+    found.extend(files::outside(&program, &generated.decls));
     found.sort_by(|a, b| {
         let key = |u: &ir::Unsupported| (u.file.clone(), u.line, u.column, u.construct.clone());
         key(a).cmp(&key(b))

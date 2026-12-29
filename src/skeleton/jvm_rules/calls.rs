@@ -64,7 +64,7 @@ fn at(decls: &Decls, id: Id, line: u32, construct: String) -> Unsupported {
     in_file(decls, decls[id].file, line, construct)
 }
 
-fn in_file(decls: &Decls, file: &str, line: u32, construct: String) -> Unsupported {
+pub(super) fn in_file(decls: &Decls, file: &str, line: u32, construct: String) -> Unsupported {
     let there = |id: &Id| {
         let span = &decls[*id].snippet().span;
         decls[*id].file == file && (span.line..=span.end_line).contains(&line)
@@ -1069,6 +1069,7 @@ pub(super) fn facts(program: &Program, has_objects: bool, source: &str) -> Vec<S
             "An `Object` (`jvm::V`) can be null as `None` and as `Some(V::Null)`: ask one for null with `jvm::Object::is_null(&x)`, not `is_none()`, and make one of an `Option` with `x.map(|x| jvm::v(&x))`.".into(),
         );
     }
+    facts.extend(super::files::facts(program, &tokens));
     facts
 }
 
