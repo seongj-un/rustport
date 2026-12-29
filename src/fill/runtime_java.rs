@@ -1132,6 +1132,51 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A body may call what changes a file under the name in the outline.
+    /// `rt_open_path` is of the private `disk`: only the runtime calls it.
+    #[test]
+    fn what_changes_files_is_there_and_what_is_inside_is_not() {
+        let mut all = JavaUsed::default();
+        for (_, used) in crate::skeleton::of_each_java_member() {
+            all.functions.extend(used.functions);
+            all.types.extend(used.types);
+        }
+        let outline = outline(&all, "");
+        for name in crate::skeleton::RUNTIME_JVM_WRITES {
+            let is_there = outline.contains(&format!("pub fn {name}("))
+                || outline.contains(&format!("pub fn {name}<"));
+            assert_eq!(is_there, *name != "rt_open_path", "{name}");
+        }
+        assert!(!outline.contains("rt_open_path"));
+    }
+
+    /// `for (Path name : p)` and `EnumSet.of(a)`, whose value is a `Set`.
+    #[test]
+    fn the_names_of_a_path_and_the_makers_of_an_enum_set_are_there() {
+        let path = outline(&of(&[("path", "iterator", "Path")], &["Path"]), "");
+        for line in [
+            "    pub fn iterator(&self) -> Iterator<Path>;\n",
+            "    pub fn for_each(&self, action: impl FnMut(Path) -> Result<(), Throwable>) -> Result<(), Throwable>;\n",
+            "// &Path, Path: IntoIterator<Item = Path>\n",
+        ] {
+            assert!(path.contains(line), "{line}\n{path}");
+        }
+        // `copyOf` takes a `Collection`, which only a program that calls it
+        // sees.
+        let copy =
+            "    pub fn copy_of<E: Enum>(c: &impl ToCollection<E>) -> Result<Set<E>, Throwable>;\n";
+        for (name, copies) in [("of", false), ("copy_of", true)] {
+            let set = outline(&of(&[("enum_set", name, "Set")], &["Set"]), "");
+            for line in [
+                "pub struct EnumSet;\n",
+                "    pub fn of<E: Enum>(elements: impl IntoIterator<Item = E>) -> Set<E>;\n",
+            ] {
+                assert!(set.contains(line), "{line}\n{set}");
+            }
+            assert_eq!(set.contains(copy), copies, "{name}\n{set}");
+        }
+    }
+
     #[test]
     fn a_link_of_the_documentation_is_its_name() {
         for (line, shown) in [
