@@ -46,6 +46,13 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
     }
     found.extend(kept_by_the_jdk(decls));
     let asking = Asking::new(program, decls);
+    if let Some(reason) = asking.mixed_arrays() {
+        let deep = |u: &&LibraryUse| u.member.starts_with("java.util.Arrays.deepEquals(");
+        for LibraryUse { file, line, .. } in program.library_uses.iter().filter(deep) {
+            let reason = format!("Arrays.deepEquals with {reason}");
+            found.push(in_file(decls, file, *line, reason));
+        }
+    }
     let fills = |member: &String| member.ends_with(".toArray(Object[])");
     let fills = program.library_calls.iter().any(fills);
     for (id, code) in decls.ids().zip(asking.code()) {
@@ -148,8 +155,10 @@ struct Asking<'a, 'p> {
     type_params: BTreeSet<&'p str>,
     /// The `[]` that a variable of each name has at least.
     arrays: BTreeMap<&'p str, usize>,
-    /// The types like `Integer` that the program has arrays of.
+    /// The types like `Integer` that the program has arrays of, and those
+    /// like `int`.
     boxes: BTreeSet<&'static str>,
+    numbers: BTreeSet<&'static str>,
     /// It asks a collection or a stream for an `Object[]`, which is an array
     /// of what is in it here.
     has_to_array: bool,
@@ -166,6 +175,7 @@ impl<'a, 'p> Asking<'a, 'p> {
             type_params: BTreeSet::new(),
             arrays: declared(decls),
             boxes: BTreeSet::new(),
+            numbers: numbers_of(&program.library_calls),
             has_to_array: program.library_calls.iter().any(|m| gives_objects(m)),
         };
         for id in decls.ids() {
@@ -188,8 +198,10 @@ impl<'a, 'p> Asking<'a, 'p> {
                 let any = asking.type_params.contains(t.text);
                 let named = |of: &&&str| any || **of == t.text;
                 let mut boxes = BOXES.iter().filter(named).peekable();
-                if boxes.peek().is_some() && has_arrays(&tokens[i + 1..]) {
+                let number = PRIMITIVES.iter().find(|p| **p == t.text);
+                if (boxes.peek().is_some() || number.is_some()) && has_arrays(&tokens[i + 1..]) {
                     asking.boxes.extend(boxes);
+                    asking.numbers.extend(number);
                 }
             }
         }
@@ -197,6 +209,7 @@ impl<'a, 'p> Asking<'a, 'p> {
             ir::each_type(decls[id].item, &mut |ty| {
                 if let Type::JvmArray { element } = ty {
                     asking.boxes.extend(boxed(element));
+                    asking.numbers.extend(primitive(element));
                 }
             });
         }
@@ -418,6 +431,13 @@ impl Asking<'_, '_> {
             Some(_) => return None,
         };
         Some(format!("{name}{}: {reason}", "[]".repeat(marks)))
+    }
+
+    /// Why nothing says whether two arrays have elements of one type: the
+    /// program has an `int[]` and what the runtime cannot tell from one.
+    fn mixed_arrays(&self) -> Option<String> {
+        let mut numbers = self.numbers.iter();
+        numbers.find_map(|number| self.untold_array(number, 1))
     }
 
     fn is_object(&self, id: Id, name: &str) -> bool {
@@ -794,6 +814,22 @@ fn gives_objects(member: &str) -> bool {
     of.is_some_and(|of| of == "java.util.stream.Stream" || !of.starts_with("java.util.stream."))
 }
 
+/// The types like `int` that a member of the JDK in `calls` gives an array of.
+fn numbers_of(calls: &[String]) -> BTreeSet<&'static str> {
+    let gives = |member: &String| {
+        let (of, name) = member.split_once('(')?.0.rsplit_once('.')?;
+        Some(match (of, name) {
+            (_, "toCharArray" | "toChars") => "char",
+            (_, "getBytes" | "readAllBytes" | "readNBytes" | "toByteArray") => "byte",
+            ("java.util.stream.IntStream", "toArray") => "int",
+            ("java.util.stream.LongStream", "toArray") => "long",
+            ("java.util.stream.DoubleStream", "toArray") => "double",
+            _ => return None,
+        })
+    };
+    calls.iter().filter_map(gives).collect()
+}
+
 /// The lines where `list.toArray(there)` fills an array that is there: Java
 /// gives that one back when it is long enough, and the runtime a new one. The
 /// array is new and no longer than the collection in `new T[0]`, `new T[] {}`
@@ -981,6 +1017,23 @@ mod tests {
             ("java.util.List.toArray(Object[])", false),
         ] {
             assert_eq!(gives_objects(member), gives, "{member}");
+        }
+    }
+
+    #[test]
+    fn a_member_that_gives_an_array_of_numbers_says_which() {
+        for (member, gives) in [
+            ("java.lang.String.toCharArray()", Some("char")),
+            ("java.lang.String.getBytes(Charset)", Some("byte")),
+            ("java.util.stream.IntStream.toArray()", Some("int")),
+            ("java.util.stream.LongStream.toArray()", Some("long")),
+            ("java.util.stream.DoubleStream.toArray()", Some("double")),
+            ("java.util.stream.Stream.toArray()", None),
+            ("java.util.List.toArray()", None),
+            ("java.util.List.size()", None),
+        ] {
+            let found = numbers_of(&[member.to_string()]);
+            assert_eq!(Vec::from_iter(found), Vec::from_iter(gives), "{member}");
         }
     }
 }

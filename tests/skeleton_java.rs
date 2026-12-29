@@ -6124,6 +6124,37 @@ fn what_cannot_be_written_stops_with_its_place() {
             &format!("Main.java:8: {longer}"),
         ],
     );
+    // An `int[]` and an `Integer[]` are never equal in Java.
+    for (arrays, reason) in [
+        (
+            "int[] a, Integer[] b",
+            "int[]: the JVM runtime cannot tell one from a Integer[], which the program has",
+        ),
+        (
+            "String a, Character... b",
+            "char[]: the JVM runtime cannot tell one from a Character[], which the program has",
+        ),
+        (
+            "java.util.List<Integer> a, int b[]",
+            "int[]: the JVM runtime cannot tell one from the Object[] with each Integer that toArray() gives",
+        ),
+    ] {
+        let first = match arrays.split_once(' ').unwrap().0 {
+            "String" => "a.toCharArray()",
+            "int[]" => "a",
+            _ => "a.toArray()",
+        };
+        stops(
+            &format!(
+                "    static boolean of({arrays}) {{\n        return java.util.Arrays.deepEquals(new Object[] {{ {first} }}, new Object[] {{ b }});\n    }}"
+            ),
+            &[&format!("Main.java:3: Arrays.deepEquals with {reason}")],
+        );
+    }
+    stops(
+        "    static boolean of(int[][] a, String[][] b) { return java.util.Arrays.deepEquals(a, a) && java.util.Arrays.deepEquals(b, b); }\n    static int of(Integer a) { return a; }",
+        &[],
+    );
     // A function can get any array. The one that makes an array has the same
     // name, so it stops in a program that has the other too.
     stops(
