@@ -4757,8 +4757,9 @@ function givesClass(decl) {
 
 /** The top-level values the value of `e` is, or is a part of: `root`, the
  * first property on the way (`null` for one only the running program
- * knows), whether it is a new array of the elements (`copy`) and whether
- * the root lost it (`taken`, `queue.shift()`). */
+ * knows), whether it is a new array of the elements (`copy`), whether the
+ * root lost it (`taken`, `queue.shift()`) and whether it is so as what a
+ * function gives of its argument (`handed`, `same(rows)`). */
 function partsOf(e) {
   e = bare(e);
   if (unchangeable(checker.getTypeAtLocation(e))) return [];
@@ -4774,7 +4775,7 @@ function partsOf(e) {
     // `const t = byId(todos, 1)`
     for (const [index, { copy, deep }] of params) {
       if (index >= args.length || args.slice(0, index + 1).some(ts.isSpreadElement)) continue;
-      const given = partsOf(args[index]);
+      const given = partsOf(args[index]).map((p) => ({ ...p, handed: true }));
       // `same(row)` is `row` itself, not a part of it.
       if (!deep && !copy) parts.push(...given);
       else inside(given, null).forEach((p, i) => parts.push({ ...p, copy: copy || (given[i].copy && !deep) }));
@@ -4856,8 +4857,7 @@ function runsAtOnce(fn, isGuess = false) {
  * does a change made before there are two names: while the first value is
  * computed (`const sorted = names.sort()`), or by top-level code above. */
 function refuseSecondNames() {
-  let links = [];
-  const roots = new Map();
+  const links = [];
   // `const { [key]: b } = Shop` names one of the fields, no one knows which:
   // `b` goes with all of them. Such names share one set, for with a link
   // from each name to each field 600 of both took 20 s.
@@ -4882,27 +4882,47 @@ function refuseSecondNames() {
         const parts = fields.length > 0 ? [{ of: bundleOf(fields) }] : partsOf(from).filter((part) => part.root !== decl).map((part) => ({ ...part, of: bundleOf([part.root]) }));
         for (const part of parts) {
           if (part.copy && key === undefined) continue;
-          const link = { decl, value, codes: fields.length > 0 ? [from, by] : [from], of: part.of, taken: part.taken, key: part.key ?? (part.key === null || part.copy ? null : key) };
-          links.push(link);
-          for (const code of link.codes) {
-            if (!roots.has(code)) roots.set(code, new Map());
-            for (const root of part.of) roots.get(code).set(root, link.key);
-          }
+          links.push({ decl, value, codes: fields.length > 0 ? [from, by] : [from], of: part.of, taken: part.taken, handed: part.handed, key: part.key ?? (part.key === null || part.copy ? null : key) });
         }
       }
+    }
+  }
+  if (links.every((l) => l.taken)) return;
+  const scans = [...units.values()].map(({ facts }) => ({ facts }));
+  for (const code of topLevelBodies.flat()) scans.push({ facts: scanUnit(code, []), code, isAtOnce: !holdsLater(code) });
+  // First as if what a function gives of its argument were a new value: what
+  // the function reads and changes is then done to the argument, and that may
+  // be to print it, or to change it later. With those names too, only what
+  // that finds is added.
+  const refused = new Set([...lostNames(links.filter((l) => !l.handed), scans, bundleOf, false), ...lostNames(links, scans, bundleOf, true)]);
+  for (const { statement, items } of refused) {
+    markUnsupported(statement, "second top-level name for an object that changes");
+    for (const module of modules) module.items = module.items.filter((item) => !items.includes(item));
+  }
+}
+
+/** The values of the second names in `links` that lose a change of their
+ * object by the code of `scans`. `isAll`: also one made while the value of a
+ * later name is computed. */
+function lostNames(links, scans, bundleOf, isAll) {
+  const roots = new Map();
+  for (const { codes, of, key } of links) {
+    for (const code of codes) {
+      if (!roots.has(code)) roots.set(code, new Map());
+      for (const root of of) roots.get(code).set(root, key);
     }
   }
   // What the root lost has one name, unless another was there before.
   const shared = links.filter((l) => !l.taken);
   links = links.filter((l) => !l.taken || shared.some((s) => [...l.of].some((root) => s.of.has(root) || s.decl === root)));
-  if (links.length === 0) return;
   const used = new Set();
   // What code changes, `inside` in a member or an element; how deep a
   // method or a function that is given the object goes is not known.
   // `code` is the top-level code that does it, where it does it at once.
   const changes = [];
   const whileComputed = [];
-  const look = (facts, own, code, isAtOnce = false) => {
+  for (const { facts, code, isAtOnce } of scans) {
+    const own = roots.get(code);
     const others = (decls) => new Set([...decls].filter((decl) => !own?.has(decl)));
     for (const decl of others(facts.reads)) used.add(decl);
     const none = new Set();
@@ -4910,15 +4930,13 @@ function refuseSecondNames() {
     changes.push({ changed: others(facts.constsMutated), inside: others(facts.constsInside), code: isAtOnce ? code : undefined });
     // Another name may be there while the value of this one is computed
     // (`const best = rows[0]; const all = touch(rows);`).
-    if (own === undefined) return;
+    if (!isAll || own === undefined) continue;
     const inside = new Set([...facts.constsInside, ...changesOf(facts, none)]);
     // It may change another part than the one it gives: `cols` of
     // `both(data.rows, data.cols)`.
     for (const [root, key] of own) if (inside.has(root) && typeof key === "string" && !readsOnly(code, root, key)) used.add(root);
     if (inside.size > 0 || facts.constsMutated.size > 0) whileComputed.push({ changed: facts.constsMutated, inside, own, code });
-  };
-  for (const { facts } of units.values()) look(facts);
-  for (const code of topLevelBodies.flat()) look(scanUnit(code, []), roots.get(code), code, !holdsLater(code));
+  }
   // Names of one object, joined. `data.rows` and `data.cols` are two when
   // nothing uses `data` itself.
   const second = new Set(links.map((l) => l.decl));
@@ -4972,30 +4990,43 @@ function refuseSecondNames() {
     const statements = new Set(own.map(({ value }) => value.statement));
     const above = (code) => code !== undefined && [...statements].every((statement) =>
       statement.getSourceFile() === code.getSourceFile() && code.end <= statement.getStart());
-    // Whether the name of a link is there when `code` runs.
-    const isBefore = ({ decl, value: { statement } }, code) => {
-      const at = ts.findAncestor(decl, ts.isVariableDeclaration) ?? statement;
-      return at.getSourceFile() !== code.getSourceFile() || (at.end <= code.getStart() && !holds(at, code));
-    };
+    // Where the name of each link is there from. Found once: a value of the
+    // group and all links of it are looked at together below.
+    const starts = own.map((link) => {
+      const at = ts.findAncestor(link.decl, ts.isVariableDeclaration) ?? link.value.statement;
+      return { link, file: at.getSourceFile(), end: at.end };
+    });
+    // The links by what they are of; many may share one set.
+    const madeOf = new Map(own.map((link) => [link.of, []]));
+    for (const at of starts) madeOf.get(at.link.of).push(at);
+    const all = [...new Set([names, ...madeOf.keys()].flatMap((decls) => [...decls]))];
     const isLost = (inUse.length > 1 && changes.some(({ changed, inside, code }) => !above(code)
       && [...names].some((decl) => inside.has(decl) || (changed.has(decl) && named.has(decl)))))
       || whileComputed.some(({ changed, inside, own: from, code }) => {
         // `data` itself is in no group of `data.rows`.
-        const deep = [...names].some((decl) => inside.has(decl)) || own.some((link) => link.codes.includes(code) && [...link.of].some((root) => inside.has(root)));
-        if (!(deep || [...names].some((decl) => changed.has(decl))) || !own.some((link) => (deep || link.key === undefined) && isBefore(link, code))) return false;
-        // Who uses it by another name than `code` does, one that is there by then:
-        // `one` of `const one = rows; const all = grow(rows);`, not `all`.
-        const isOnlyName = [...names].filter((decl) => from.has(decl)).length < 2;
-        return inUse.some((decl) => !(isOnlyName && from.has(decl)) && (!second.has(decl) || own.some((link) => link.decl === decl && isBefore(link, code))));
+        const deep = [...inside].some((decl) => names.has(decl)) || own.some((link) => link.codes.includes(code) && [...link.of].some((root) => inside.has(root)));
+        if (!deep && ![...changed].some((decl) => names.has(decl))) return false;
+        const [file, start] = [code.getSourceFile(), code.getStart()];
+        const isThere = (at) => at.file !== file || at.end <= start;
+        const before = new Set();
+        for (const at of starts) if ((deep || at.link.key === undefined) && isThere(at)) before.add(at.link.decl);
+        if (before.size === 0) return false;
+        // The names that were there by then have what it was, but for the one
+        // that `code` changes it by (`rows` of `const all = grow(rows);`), and
+        // so has what is made of them later (`const first = one[0];`).
+        const isOnlyName = all.filter((decl) => from.has(decl)).length < 2;
+        const stale = new Set(all.filter((decl) => !(isOnlyName && from.has(decl)) && (!second.has(decl) || before.has(decl))));
+        for (let size; size !== stale.size;) {
+          size = stale.size;
+          for (const [of, made] of madeOf) if ([...of].some((root) => stale.has(root))) for (const at of made) if (!isThere(at)) stale.add(at.link.decl);
+        }
+        return inUse.some((decl) => stale.has(decl));
       });
     if (!isLost) continue;
     for (const { value } of own) refused.add(value);
-    for (const of of new Set(own.map((l) => l.of))) for (const root of of) constItems.get(root).mutated = true;
+    for (const of of madeOf.keys()) for (const root of of) constItems.get(root).mutated = true;
   }
-  for (const { statement, items } of refused) {
-    markUnsupported(statement, "second top-level name for an object that changes");
-    for (const module of modules) module.items = module.items.filter((item) => !items.includes(item));
-  }
+  return refused;
 }
 
 // A first value that depends on when it is computed (it reads a variable

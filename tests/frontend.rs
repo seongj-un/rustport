@@ -5169,13 +5169,6 @@ function sizeOf(ts: T[]): number { return ts.length; }
             "markOne(store[\"todos\"], store[\"cols\"])",
             true,
         ),
-        // Another part, or no change.
-        ("const one = store.cols;", "markAll(store.todos)", false),
-        (
-            "const one = store.cols;",
-            "markAll(store[\"todos\"])",
-            false,
-        ),
         ("const one = store.todos;", "sizeOf(store.todos)", false),
     ] {
         let text = format!("{base}{first}\nconst all = {later};\nconsole.log(one, all);\n");
@@ -5186,11 +5179,17 @@ function sizeOf(ts: T[]): number { return ts.length; }
         };
         assert_eq!(listed(&read_main(&text)), want, "{text}");
     }
-    // The change comes before the name.
-    let text = format!(
-        "{base}const all = markAll(store.todos);\nconst {{ todos }} = store;\nconsole.log(todos, all);\n"
-    );
-    assert_eq!(listed(&read_main(&text)), [], "{text}");
+    // How deep and when a call changes what it is given is not known, so these
+    // stop too: another part, and a name that comes after the change.
+    for text in [
+        "const one = store.cols;\nconst all = markAll(store.todos);\nconsole.log(one, all);\n",
+        "const one = store.cols;\nconst all = markAll(store[\"todos\"]);\nconsole.log(one, all);\n",
+        "const all = markAll(store.todos);\nconst { todos } = store;\nconsole.log(todos, all);\n",
+    ] {
+        let line = if text.starts_with("const one") { 8 } else { 9 };
+        let program = read_main(&format!("{base}{text}"));
+        assert_eq!(listed(&program), [(line, second)], "{text}");
+    }
 }
 
 /// Issue #278: the name that was there first may be the only one in use
@@ -5215,6 +5214,7 @@ class Shop { static items: number[] = [1]; }
             true,
         ),
         // Only the later name, or the name its value was computed by.
+        ("const one = rows;", "grow(one)", "one.length", false),
         ("const one = rows;", "grow(rows)", "all.length", false),
         (
             "const one = rows;",
@@ -5232,6 +5232,66 @@ class Shop { static items: number[] = [1]; }
             vec![]
         };
         assert_eq!(listed(&read_main(&text)), want, "{text}");
+    }
+}
+
+/// Second review of PR #324: a call that gives a part of its argument still
+/// reads and changes it, as one that gives nothing does. A name made after it
+/// may be of a name that was there before, the function may print what it is
+/// given, and a function that is passed on may make the change later.
+#[test]
+fn a_call_that_gives_its_argument_uses_it_as_any_other_call_does() {
+    let base = "type Todo = { done: boolean; tags: string[] };
+type Store = { todos: Todo[]; log: string[] };
+const hooks: (() => void)[] = [];
+function markAll(s: Store): Store { for (const t of s.todos) t.done = true; s.log.push(\"all\"); return s; }
+function show(s: Store): Store { console.log(s.todos[0]!.done); return s; }
+function onEnd(s: Store, f: () => void): Store { hooks.push(f); return s; }
+function tagsOf(t: Todo): string[] { return t.tags; }
+const store: Store = { todos: [{ done: false, tags: [] }], log: [] };
+";
+    let second = "second top-level name for an object that changes";
+    let marked = "const after = markAll(store);\n";
+    for (text, refused) in [
+        // Node prints `true`, and a copy of `todos` has `false`.
+        (
+            format!("const {{ todos }} = store;\n{marked}const first = todos[0]!;\nconsole.log(first.done, after.log.length);\n"),
+            vec![9, 10, 11],
+        ),
+        (
+            format!("const {{ todos }} = store;\n{marked}const first = todos[0]!;\nconsole.log(first.done);\n"),
+            vec![9, 10, 11],
+        ),
+        (
+            format!("const one = store;\n{marked}const {{ todos }} = one;\nconsole.log(todos[0]!.done, store.log.length);\n"),
+            vec![9, 10, 11],
+        ),
+        (
+            format!("const head = store.todos[0]!;\n{marked}const tags = tagsOf(head);\nconsole.log(tags.length, after.log.length);\n"),
+            vec![9, 10, 11],
+        ),
+        // What `show` prints is what `todos` changed.
+        (
+            "const { todos } = store;\ntodos[0]!.done = true;\nconst after = show(store);\n".to_string(),
+            vec![9],
+        ),
+        // It changes after there is a `first`.
+        (
+            "const after = onEnd(store, () => { store.todos[0]!.done = true; });\nconst first = store.todos[0]!;\nhooks[0]!();\nconsole.log(first.done, after.log.length);\n".to_string(),
+            vec![10],
+        ),
+        // Only what the call gave is in use.
+        (
+            format!("const one = store;\n{marked}console.log(after.log.length);\n"),
+            vec![],
+        ),
+        (
+            format!("const one = store;\n{marked}const first = after.todos[0]!;\nconsole.log(first.done);\n"),
+            vec![],
+        ),
+    ] {
+        let want: Vec<_> = refused.into_iter().map(|line| (line, second)).collect();
+        assert_eq!(listed(&read_main(&format!("{base}{text}"))), want, "{text}");
     }
 }
 
