@@ -5,6 +5,7 @@ use std::rc::Rc;
 use super::erased::{Erased, Family};
 use super::exceptions::{concurrent_modification, unsupported_operation};
 use super::map::{View, holds};
+use super::object::same_or_equal;
 use super::{
     Comparator, Iterator, JString, List, Object, OrThrow, Set, Throwable, V, hash, throw,
     unsupported,
@@ -514,24 +515,94 @@ pub(super) fn equal<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
 }
 
 fn equal_lists<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
-    let (guard, other) = (Guard::new(a), Guard::new(b));
-    if guard.kind == ListKind::Array && other.kind == ListKind::Array && a.size() != b.size() {
+    equal_walks::<T>(&Walk::new(a, |x| x), &Walk::new(b, |x| x))
+}
+
+/// A list on the way through `equals`, which sees its elements as an `X`.
+pub(super) trait Walked<X> {
+    fn kind(&self) -> ListKind;
+    fn size(&self) -> i32;
+    fn has_next(&self) -> bool;
+    fn next(&self) -> X;
+    /// Throws when the list was changed on the way.
+    fn check(&self);
+}
+
+struct Walk<T: Object, X> {
+    list: Collection<T>,
+    guard: Guard<T>,
+    it: Iterator<T>,
+    seen: fn(T) -> X,
+}
+
+impl<T: Object, X> Walk<T, X> {
+    fn new(list: &Collection<T>, seen: fn(T) -> X) -> Walk<T, X> {
+        Walk {
+            guard: Guard::new(list),
+            it: list.iterator(),
+            list: list.clone(),
+            seen,
+        }
+    }
+}
+
+impl<T: Object, X> Walked<X> for Walk<T, X> {
+    fn kind(&self) -> ListKind {
+        self.guard.kind
+    }
+
+    fn size(&self) -> i32 {
+        self.list.size()
+    }
+
+    fn has_next(&self) -> bool {
+        self.it.has_next()
+    }
+
+    fn next(&self) -> X {
+        (self.seen)(self.it.next().or_throw())
+    }
+
+    fn check(&self) {
+        self.guard.check();
+    }
+}
+
+/// `list.equals(other)` for two lists of any types.
+pub(super) fn equal_walks<X: Object>(
+    list: &(impl Walked<X> + ?Sized),
+    other: &(impl Walked<X> + ?Sized),
+) -> bool {
+    let arrays = list.kind() == ListKind::Array && other.kind() == ListKind::Array;
+    if arrays && list.size() != other.size() {
         return false;
     }
-    let same_first = guard.kind != ListKind::Plain;
-    let (a, b) = (a.iterator(), b.iterator());
-    while a.has_next() && b.has_next() {
-        let (x, y) = (a.next().or_throw(), b.next().or_throw());
-        let equal = same_first && x.same(&y) || x.equals(&y);
-        guard.check();
-        if guard.kind == ListKind::Array && other.kind == ListKind::Array {
-            other.check();
+    while list.has_next() && other.has_next() {
+        let (x, y) = (list.next(), other.next());
+        let equal = match list.kind() {
+            ListKind::Plain => x.equals(&y),
+            _ => same_or_equal(&x, &y),
+        };
+        if !X::PLAIN {
+            list.check();
+            if arrays {
+                other.check();
+            }
         }
         if !equal {
             return false;
         }
     }
-    !a.has_next() && !b.has_next()
+    !list.has_next() && !other.has_next()
+}
+
+/// A list whose elements are seen as values of the static type `Object`.
+/// `equals` asks what an unmodifiable list is a view of.
+pub(super) fn walk_objects<T: Object>(list: &Collection<T>, asked: bool) -> Box<dyn Walked<V>> {
+    match list.0.viewed() {
+        Some(list) if asked => walk_objects(&list, asked),
+        _ => Box::new(Walk::new(list, |x: T| x.to_v())),
+    }
 }
 
 /// How a list goes through its elements in `equals` and `hashCode`.
@@ -561,7 +632,7 @@ impl<T: Object> Guard<T> {
         Guard {
             kind: list.as_ref().map_or(ListKind::Plain, |list| list.0.kind()),
             changes: list.as_ref().map_or(0, |list| list.0.changes()),
-            list: list.filter(|_| !T::PLAIN),
+            list,
         }
     }
 
@@ -588,7 +659,9 @@ fn hash_code<T: Object>(c: &Collection<T>) -> i32 {
             let guard = Guard::new(c);
             hash::of_items(c.into_iter().map(|x| {
                 let hash = x.hash_code();
-                guard.check();
+                if !T::PLAIN {
+                    guard.check();
+                }
                 hash
             }))
         }

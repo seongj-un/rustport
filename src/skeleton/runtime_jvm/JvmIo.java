@@ -72,6 +72,39 @@ public class JvmIo extends JvmCases {
         }
     }
 
+    /** A pipe: the parts come one after another, and each is waited for. */
+    static final class Pipe extends InputStream {
+        final byte[] all;
+        final int[] sizes;
+        final boolean fails;
+        /** How many parts have come, and what is left of the last one. */
+        int came, left, at;
+        /** The sizes begin again after the last; it breaks at its end, or ends. */
+        Pipe(byte[] all, boolean fails, int... sizes) {
+            this.all = all;
+            this.fails = fails;
+            this.sizes = sizes;
+        }
+        @Override public int read() {
+            throw new AssertionError();
+        }
+        @Override public int read(byte[] b, int off, int len) throws IOException {
+            if (left == 0) {
+                if (at == all.length && fails) throw new IOException("broken");
+                if (at == all.length) return -1;
+                left = Math.min(sizes[came++ % sizes.length], all.length - at);
+            }
+            int n = Math.min(len, left);
+            System.arraycopy(all, at, b, off, n);
+            at += n;
+            left -= n;
+            return n;
+        }
+        @Override public int available() {
+            return left == 0 && at == all.length && fails ? 1 : left;
+        }
+    }
+
     /** What is out. */
     static final class Sink extends OutputStream {
         final ByteArrayOutputStream all = new ByteArrayOutputStream();
@@ -79,6 +112,8 @@ public class JvmIo extends JvmCases {
             all.write(b);
         }
         @Override public void write(byte[] b, int off, int len) {
+            // As a FileOutputStream has it.
+            if (off < 0 || len < 0 || len > b.length - off) throw new IndexOutOfBoundsException();
             all.write(b, off, len);
         }
         /** As System.out is made. */
@@ -407,12 +442,16 @@ public class JvmIo extends JvmCases {
         };
     }
 
+    static final Integer[] PARTS = {1, 100, 3000, 8191, 8192, 8192, 8193, 16384, 70000};
+
     /** Up to three readers of one System.in, each of which keeps what it read ahead. */
     static void scanRun(Rng r, Digest d) {
-        int most = r.pick(0, 0, 0, 0, 1, 5, 100, 1000);
+        int most = r.pick(0, 0, 0, 0, 1, 5, 100, 1000, -1, -1);
         boolean ready = most == 0 && r.below(4) == 0;
         Source source = new Source(input(r), most);
-        InputStream in = source.in();
+        int[] sizes = most >= 0 ? null : new int[] {r.pick(PARTS), r.pick(PARTS), r.pick(PARTS)};
+        Pipe pipe = most >= 0 ? null : new Pipe((new String(source.all, StandardCharsets.UTF_8) + input(r)).getBytes(StandardCharsets.UTF_8), false, sizes);
+        InputStream in = most >= 0 ? source.in() : new BufferedInputStream(pipe);
         List<Object> readers = new ArrayList<>();
         for (int step = 0; step < 25; step++) {
             String got;
@@ -431,7 +470,7 @@ public class JvmIo extends JvmCases {
                 got = o instanceof Scanner s ? scannerStep(r, s) : o instanceof Reader c ? readerStep(r, c, ready) : streamStep(r, in);
             }
             // A runtime that answers `ready` by reading is ahead of the JDK then.
-            d.add(ready ? got : got + "@" + source.at);
+            d.add(ready ? got : got + "@" + (most >= 0 ? source.at : pipe.came));
         }
     }
 
@@ -577,6 +616,37 @@ public class JvmIo extends JvmCases {
             }
             return b.toString();
         });
+        kase("an array of byte when the reading fails", () -> {
+            StringBuilder b = new StringBuilder();
+            for (int length : new int[] {10, 8191, 8192, 10000, 16383, 20000}) {
+                InputStream in = new BufferedInputStream(new Pipe("a".repeat(8192).getBytes(), true, 8192));
+                byte[] to = new byte[length];
+                b.append(result(in::read)).append(result(() -> in.read(to)));
+                int n = 0;
+                for (byte x : to) n += x;
+                b.append(n / 'a').append(result(in::read)).append(' ');
+            }
+            return b.toString();
+        });
+        for (int[] sizes : new int[][] {{8191, 5}, {8192, 5}, {8193, 5}, {16384, 5}, {65536, 5}, {65537, 5}, {8192, 8192, 5}}) {
+            kase("what comes at once is not waited behind: " + Arrays.toString(sizes), () -> {
+                byte[] all = "a".repeat(Arrays.stream(sizes).sum()).getBytes();
+                StringBuilder b = new StringBuilder();
+                for (int way = 0; way < 4; way++) {
+                    Pipe pipe = new Pipe(all, false, sizes);
+                    InputStream in = new BufferedInputStream(pipe);
+                    Reader r = new InputStreamReader(in);
+                    Reader reader = way == 3 ? new BufferedReader(r) : r;
+                    for (int i = 0; i < 5; i++) {
+                        b.append(way < 2 ? result(() -> in.read(new byte[70000])) : result(() -> reader.read(new char[70000])));
+                        b.append('@').append(pipe.came);
+                        if (way == 1) b.append(result(in::read)).append('@').append(pipe.came);
+                    }
+                    b.append(' ');
+                }
+                return b.toString();
+            });
+        }
         kase("bytes", () -> {
             InputStream in = new Source("a\uAC00\n", 0).in();
             byte[] b = new byte[2];
@@ -682,7 +752,7 @@ public class JvmIo extends JvmCases {
         String many = "line of input\n".repeat(1000);
         for (String[] c : new String[][] {{"halves", ""}, {"half", ""}, {"bytes", ""}, {"every way to write", ""}, {"a question", "Ann\n"}, {"encoding", "\uAC00\uB098\n\uD83D\uDE00\nb\u00FFd\n"},
             {"sum", "1 2\n3 x y"}, {"sum", ""}, {"two scanners", "one\ntwo\n"}, {"two scanners", many}, {"closed", "one\ntwo\n"}})
-            kase(c[0], () -> run(c[0], c[1]));
+            kase(c[0], () -> run("JvmIo$Program", c[0], c[1]));
     }
 
     /** The bytes the program reads: U+00FF stands for a byte that is not UTF-8. */
@@ -692,23 +762,26 @@ public class JvmIo extends JvmCases {
         return b;
     }
 
-    static String run(String name, String input) {
+    /** Runs a program with these variables, and gives what it writes and the files it leaves. */
+    static String run(String code, String name, String input, String... variables) {
         try {
-            Path folder = Files.createTempDirectory("jvm-io"), file = folder.resolve("input"), program = folder.resolve("JvmIo$Program.class");
-            try (InputStream code = JvmIo.class.getResourceAsStream("JvmIo$Program.class")) {
-                Files.write(program, code.readAllBytes());
+            Path folder = Files.createTempDirectory("jvm-io"), file = folder.resolve("input"), program = folder.resolve(code + ".class"), home = Files.createDirectory(folder.resolve("home"));
+            try (InputStream in = JvmIo.class.getResourceAsStream(code + ".class")) {
+                Files.write(program, in.readAllBytes());
             }
             Files.write(file, bytes(input));
-            ProcessBuilder b = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-Xmx256m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2", "-XX:-UsePerfData", "-cp", folder.toString(), "JvmIo$Program", name);
+            ProcessBuilder b = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-Xmx256m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2", "-XX:-UsePerfData", "-cp", folder.toString(), code, name);
             b.environment().clear();
             b.environment().put("LC_ALL", "C.UTF-8");
+            for (int i = 0; i < variables.length; i += 2) b.environment().put(variables[i], variables[i + 1]);
             File err = folder.resolve("err").toFile();
-            Process p = b.redirectInput(file.toFile()).redirectError(err).start();
+            Process p = b.directory(home.toFile()).redirectInput(file.toFile()).redirectError(err).start();
             String stdout = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             if (!p.waitFor(60, TimeUnit.SECONDS)) throw new AssertionError(name);
             String stderr = Files.readString(err.toPath()).replaceAll("\tat .*\n", "");
-            for (Path x : List.of(program, file, err.toPath(), folder)) Files.delete(x);
-            return stdout + "|" + stderr + "|" + p.exitValue();
+            String left = JvmFiles.tree(home);
+            JvmFiles.remove(folder);
+            return stdout + "|" + stderr + "|" + p.exitValue() + left;
         } catch (IOException | InterruptedException e) {
             throw new AssertionError(e);
         }

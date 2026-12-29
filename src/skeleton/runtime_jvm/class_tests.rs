@@ -46,7 +46,7 @@ fn a_static_field_without_a_value_stops_the_program() {
         stopped(|| {
             field.get();
         }),
-        "a static field read before it has its first value is outside rustport's JVM runtime"
+        "a field read before it has its first value is outside rustport's JVM runtime"
     );
     field.set(3);
     assert_eq!(field.get(), 3);
@@ -145,4 +145,20 @@ fn an_exception_carries_the_fields_of_its_classes() {
         Ok(())
     });
     assert_eq!(thrown.unwrap_err().fields::<Above>().unwrap().0, 7);
+}
+
+/// `class Missing extends NoSuchFileException` with a field: the exception
+/// keeps the file and the reason as well as the fields.
+#[test]
+fn an_exception_with_fields_keeps_its_file() {
+    struct Tries(i32);
+    let class = "java.nio.file.NoSuchFileException";
+    let e = Throwable::for_files(class, "a.txt", None::<&str>, "gone")
+        .declared_as(&["Base"])
+        .with_fields(Rc::new(Tries(3)))
+        .declared_as(&["Missing"]);
+    assert_eq!(e.get_file().unwrap(), "a.txt");
+    assert_eq!(e.get_reason().unwrap(), "gone");
+    assert_eq!(e.fields::<Tries>().unwrap().0, 3);
+    assert_eq!(e.to_jstring(), "Missing: a.txt: gone");
 }

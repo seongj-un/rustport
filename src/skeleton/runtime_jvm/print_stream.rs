@@ -7,6 +7,8 @@ use std::rc::Rc;
 use super::exceptions::null_pointer_message;
 use super::format::format_to;
 use super::object::identity_object;
+use super::output_stream::{Sink, part};
+use super::system::arraycopy;
 use super::{Array, JString, Throwable, V, Value, string_of, throw, utf8};
 
 /// A Java `PrintStream`. Copies are the same one.
@@ -17,9 +19,9 @@ use super::{Array, JString, Throwable, V, Value, string_of, throw, utf8};
 /// emoji in two calls; an unpaired surrogate is `?`. An error, such as a
 /// closed stdout, is only seen in [`check_error`](PrintStream::check_error).
 #[derive(Clone)]
-pub struct PrintStream(Rc<RefCell<State>>);
+pub struct PrintStream(pub(super) Rc<RefCell<State>>);
 
-struct State {
+pub(super) struct State {
     to: Box<dyn Write>,
     /// The bytes of `write(int)`, which wait for a newline, for text or for
     /// a `flush()`. What is still here at the end of the program is lost.
@@ -54,6 +56,108 @@ impl State {
         let sent = self.to.write_all(&self.waiting);
         self.failed |= sent.and_then(|()| self.to.flush()).is_err();
         self.waiting.clear();
+    }
+
+    fn byte(&mut self, b: u8) {
+        if self.closed {
+            self.failed = true;
+            return;
+        }
+        if self.waiting.len() == WAITING {
+            self.send();
+        }
+        self.waiting.push(b);
+        if b == 0x0A {
+            self.send();
+        }
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        match self.closed {
+            true => self.failed = true,
+            false => {
+                self.waiting.extend_from_slice(bytes);
+                self.send();
+            }
+        }
+    }
+
+    fn part(&mut self, bytes: &Array<i8>, from: i32, length: i32) -> Result<(), Throwable> {
+        if self.closed {
+            self.failed = true;
+            return Ok(());
+        }
+        let Some(bytes) = part(bytes, from, length) else {
+            // A short one is copied to those that wait, before a long one
+            // they are sent.
+            match length < WAITING as i32 {
+                true => arraycopy(bytes, from, &Array::new(WAITING as i32)?, 0, length)?,
+                false => self.send(),
+            }
+            let class = "java.lang.IndexOutOfBoundsException";
+            return Err(Throwable::without_message(class));
+        };
+        self.bytes(&bytes);
+        Ok(())
+    }
+
+    fn flush(&mut self) {
+        match self.closed {
+            true => self.failed = true,
+            false => self.send(),
+        }
+    }
+
+    fn close(&mut self) {
+        if !self.closed {
+            if self.half.take().is_some() {
+                self.waiting.push(b'?');
+            }
+            self.send();
+            self.closed = true;
+        }
+    }
+
+    fn error(&mut self) -> bool {
+        if !self.closed {
+            self.send();
+        }
+        self.failed
+    }
+}
+
+/// Where a `PrintStream` is an `OutputStream`: nothing of it throws.
+impl Sink for RefCell<State> {
+    fn class_name(&self) -> &'static str {
+        "java.io.PrintStream"
+    }
+
+    fn byte(&self, b: u8) -> Result<(), Throwable> {
+        self.borrow_mut().byte(b);
+        Ok(())
+    }
+
+    fn bytes(&self, bytes: &[u8]) -> Result<(), Throwable> {
+        self.borrow_mut().bytes(bytes);
+        Ok(())
+    }
+
+    fn part(&self, bytes: &Array<i8>, from: i32, length: i32) -> Result<(), Throwable> {
+        self.borrow_mut().part(bytes, from, length)
+    }
+
+    fn flush(&self) -> Result<(), Throwable> {
+        self.borrow_mut().flush();
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), Throwable> {
+        self.borrow_mut().close();
+        Ok(())
+    }
+
+    fn check_error(&self) -> Option<bool> {
+        Some(self.borrow_mut().error())
     }
 }
 
@@ -147,49 +251,34 @@ impl PrintStream {
     /// `p.write(b)`: the low 8 bits, as one byte. It is out with the next
     /// text, a newline or a `flush()`.
     pub fn write(&self, b: i32) {
-        let state = &mut *self.0.borrow_mut();
-        if state.closed {
-            state.failed = true;
-            return;
-        }
-        if state.waiting.len() == WAITING {
-            state.send();
-        }
-        state.waiting.push(b as u8);
-        if b == 0x0A {
-            state.send();
-        }
+        self.0.borrow_mut().byte(b as u8);
+    }
+
+    /// `p.write(bytes)`, which is out at once.
+    pub fn write_bytes(&self, bytes: &Array<i8>) -> Result<(), Throwable> {
+        self.write_part(bytes, 0, bytes.length())
+    }
+
+    /// `p.write(bytes, from, length)`: `IndexOutOfBoundsException` when the
+    /// array has no such part.
+    pub fn write_part(&self, bytes: &Array<i8>, from: i32, length: i32) -> Result<(), Throwable> {
+        self.0.borrow_mut().part(bytes, from, length)
     }
 
     /// `p.flush()`: what `write(int)` has left is out. The half of a pair
     /// still waits.
     pub fn flush(&self) {
-        let state = &mut *self.0.borrow_mut();
-        match state.closed {
-            true => state.failed = true,
-            false => state.send(),
-        }
+        self.0.borrow_mut().flush();
     }
 
     /// `p.close()`: what is printed later is lost.
     pub fn close(&self) {
-        let state = &mut *self.0.borrow_mut();
-        if !state.closed {
-            if state.half.take().is_some() {
-                state.waiting.push(b'?');
-            }
-            state.send();
-            state.closed = true;
-        }
+        self.0.borrow_mut().close();
     }
 
     /// `p.checkError()`: whether something could not be written.
     pub fn check_error(&self) -> bool {
-        let state = &mut *self.0.borrow_mut();
-        if !state.closed {
-            state.send();
-        }
-        state.failed
+        self.0.borrow_mut().error()
     }
 }
 

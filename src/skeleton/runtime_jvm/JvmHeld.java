@@ -169,6 +169,37 @@ public class JvmHeld extends JvmCases {
         }
     }
 
+    static int calls;
+
+    /** A record equals another by its parts, and counts how often it is asked. */
+    record Tree(int n, List<Tree> kids) {
+        @Override public boolean equals(Object o) {
+            calls++;
+            return o instanceof Tree && n == ((Tree) o).n && kids.equals(((Tree) o).kids);
+        }
+        @Override public int hashCode() {
+            return 7;
+        }
+    }
+
+    static List<Tree> grove(int kind, List<Tree> trees) {
+        List<Tree> more = new ArrayList<>(trees);
+        more.add(new Tree(9, List.of()));
+        return switch (kind) {
+            case 0 -> new ArrayList<>(trees);
+            case 1 -> new LinkedList<>(trees);
+            case 2 -> List.copyOf(trees);
+            case 3 -> more.subList(0, trees.size());
+            default -> List.copyOf(more).subList(0, trees.size());
+        };
+    }
+
+    /** Trees that differ in the last leaf only. */
+    static Tree tree(int kind, int depth, int leaf) {
+        if (depth == 0) return new Tree(leaf, List.of());
+        return new Tree(0, grove(kind, List.of(new Tree(5, List.of()), new Tree(6, List.of()), tree(kind, depth - 1, leaf))));
+    }
+
     static String asks(Call c) {
         log.setLength(0);
         return result(c) + "{" + log + "}";
@@ -245,6 +276,25 @@ public class JvmHeld extends JvmCases {
             Token token = new Token("num", "42");
             Price price = new Price(3);
             return String.format("%s|%s|%s|%5s|%d", token, price, new Label(), new Counter(), price.value()) + Objects.hash(new Label(), new Counter()) + Objects.toString(price);
+        });
+        kase("how often a record is asked", () -> {
+            StringBuilder b = new StringBuilder();
+            for (int kind = 0; kind < 5; kind++) {
+                int k = kind;
+                Tree one = tree(k, 12, 1), two = tree(k, 12, 2), leaf = tree(k, 1, 3);
+                Set<Tree> set = new HashSet<>();
+                Map<Tree, Integer> map = new LinkedHashMap<>();
+                List<Call> all = List.of(() -> one.equals(two), () -> one.equals(tree(k, 12, 1)), () -> one.kids.equals(two.kids), () -> one.kids.contains(two), () -> two.kids.indexOf(leaf), () -> two.kids.lastIndexOf(leaf),
+                    () -> set.add(one), () -> set.add(two), () -> set.add(leaf), () -> set.contains(tree(k, 12, 4)), () -> set.contains(tree(k, 12, 2)), () -> set.remove(tree(k, 2, 2)),
+                    () -> map.put(one, 1), () -> map.put(two, 2), () -> map.get(leaf), () -> map.put(tree(k, 12, 2), 3), () -> map.containsKey(two.kids.get(2)),
+                    () -> Objects.equals(one, two), () -> Arrays.asList(one).contains(two), () -> Collections.nCopies(3, one).contains(two), () -> Collections.nCopies(3, one).indexOf(tree(k, 12, 1)), () -> Collections.nCopies(3, one).lastIndexOf(tree(k, 12, 1)),
+                    () -> Collections.nCopies(3, one).lastIndexOf(two), () -> Collections.nCopies(0, one).lastIndexOf(two), () -> new ArrayDeque<>(List.of(one)).contains(two));
+                for (Call c : all) {
+                    calls = 0;
+                    b.append(result(c)).append(' ').append(calls).append(' ');
+                }
+            }
+            return b.toString();
         });
         for (int kind = 0; kind < 11; kind++) {
             int k = kind;

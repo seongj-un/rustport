@@ -2305,7 +2305,9 @@ class Facts:
     def changes(self, module, node, local):
         """`change_targets(node)`, plus the first argument of a standard
         function that changes it in place (`heapq.heappush(h, x)`,
-        `from bisect import insort; insort(xs, x)`), as a receiver."""
+        `from bisect import insort; insort(xs, x)`), as a receiver. One
+        that comes through a module of the project counts too
+        (`util.heapq.heappush(h, x)`)."""
         out = change_targets(node)
         if not (isinstance(node, ast.Call) and node.args):
             return out
@@ -2318,9 +2320,22 @@ class Facts:
             base = module.imported.get(func.value.id)
             if base is not None and base[1] is None:
                 found = (base[0], func.attr)
-        if found and found[1] in MUTATING_FUNCTIONS.get(found[0], ()):
+        if found and found[1] in MUTATING_FUNCTIONS.get(found[0], ()) or self.changes_through(module, func, local):
             out = out + [(node.args[0], True)]
         return out
+
+    def changes_through(self, module, func, local):
+        """Whether `func` may name one of MUTATING_FUNCTIONS by way of a
+        module of the project."""
+        chain = dotted_chain(func)
+        if chain is None or chain[0] in local:
+            return False
+        for way, used in self.all_ways(module, *chain):
+            if way is not None and way[0] == "external":
+                names = [*([way[2]] if way[2] else ()), *chain[1][used:]]
+                if len(names) == 1 and names[0] in MUTATING_FUNCTIONS.get(way[1], ()):
+                    return True
+        return False
 
     # ---- what a module runs when it is imported
 
