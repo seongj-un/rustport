@@ -350,10 +350,11 @@ and written with self.count.set(x), so `count++` is self.count.set(self.count.ge
 static field is read with Main::count() and written with Main::set_count(x); a constant is Main::LIMIT.
 - Integer arithmetic wraps: on int and long write +, -, * and unary - as wrapping_add, wrapping_sub, \
 wrapping_mul and wrapping_neg, / and % as jvm::div(a, b)? and jvm::rem(a, b)? (they throw \
-ArithmeticException for 0), and <<, >>, >>> as jvm::shl, jvm::shr and jvm::ushr. byte, short and char \
-become i32 before they are computed with, and an int becomes i64 when the other side is a long. A cast \
-between integer types or from one to double or float is `as`; from double or float it is jvm::to_int(x), \
-jvm::to_long(x) and the others. / and % on double and float are Rust's.
+ArithmeticException for 0). byte, short and char become i32 before they are computed with, and an int \
+becomes i64 when the other side is a long. <<, >> and >>> are jvm::shl(a, n), jvm::shr and jvm::ushr: \
+there only the left side says the type, so 1 << 40L is an int. A cast between integer types or from one \
+to double or float is `as`; from double or float it is jvm::to_int(x), jvm::to_long(x) and the others. / \
+and % on double and float are Rust's.
 - Strings: `+` with a String on either side is jvm::concat!(a, b, ..) with the values themselves (it \
 writes null, a char and a double as Java does; numbers added before the first string are added first), \
 and `s += x` is s = jvm::concat!(s, x). String.format and printf are jvm::format!(\"%-10s %.2f\", name, \
