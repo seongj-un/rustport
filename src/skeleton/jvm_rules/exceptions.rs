@@ -18,6 +18,8 @@ impl<'p> Gen<'p> {
             "getCause()",
             "toString()",
             "fillInStackTrace()",
+            "equals(java.lang.Object)",
+            "hashCode()",
         ];
         let decl = &self.decls[id];
         if let Some(m) = decl

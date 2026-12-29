@@ -138,10 +138,19 @@ impl<'p> Gen<'p> {
         }) {
             text.push_str("\n    fn compare_to(&self, other: &Self) -> Option<i32> {\n        self.to_v().compare_to(&other.to_v())\n    }\n");
         }
+        if self.asks(id) {
+            text.push_str("\n    fn asks(&self) -> bool {\n        self.to_v().asks()\n    }\n");
+        }
         text.push_str("}\n");
         self.header(id).push_str(&text);
         self.closed_conversions(id, &variants)?;
         self.narrowing(id)
+    }
+
+    /// Whether an object behind the type can have an `equals` of the program.
+    fn asks(&self, id: Id) -> bool {
+        let mut below = self.decls.below(id).into_iter().chain([id]);
+        below.any(|b| self.special(b, "equals(java.lang.Object)").is_some())
     }
 
     fn closed_call(&self, id: Id, at: (Id, usize), args: &str) -> String {
@@ -703,13 +712,16 @@ impl<'p> Gen<'p> {
             given.push(seen.name.clone());
             let signature = seen.sig.text(true, &seen.name, true);
             self.put(id, Put::rule(&ty, &seen.name, &java, signature, &body));
+            self.super_calls(id, at)?;
         }
         Ok(())
     }
 
-    /// `super.describe()` of a class that overrides it: `super_describe`.
-    pub(super) fn super_calls(&mut self, id: Id, at: usize) -> Result<(), String> {
-        let m = &self.decls[id].methods[at];
+    /// `super.describe()` in the class `id`: `super_describe`. The method is
+    /// its own or, at `at`, that of a class above: then a class below can have
+    /// another one, which `self.describe()` is.
+    pub(super) fn super_calls(&mut self, id: Id, at: (Id, usize)) -> Result<(), String> {
+        let m = &self.decls[at.0].methods[at.1];
         let (group, java) = (m.group, m.java);
         if m.is_static || !self.decls[id].of_super.contains(java) {
             return Ok(());
@@ -720,7 +732,7 @@ impl<'p> Gen<'p> {
         }) else {
             return Ok(());
         };
-        let seen = self.seen(id, (id, at))?;
+        let seen = self.seen(id, at)?;
         let to = self.seen(id, code)?;
         let up = self.names.path(&self.decls, &self.module(id), code.0, "");
         let of = format!("{up}::from(self.clone())");
@@ -767,7 +779,11 @@ impl<'p> Gen<'p> {
         text.push_str("}\n");
         let _ = write!(
             text,
-            "\nimpl{bounds} jvm::Object for {name}{plain} {{\n    fn class_name(&self) -> &str {{\n        self.1.class_name()\n    }}\n\n    fn equals(&self, other: &Self) -> bool {{\n        self.1.equals(&other.1)\n    }}\n\n    fn hash_code(&self) -> i32 {{\n        self.1.hash_code()\n    }}\n\n    fn to_jstring(&self) -> jvm::JString {{\n        self.1.to_jstring()\n    }}\n\n    fn compare_to(&self, other: &Self) -> Option<i32> {{\n        self.1.compare_to(&other.1)\n    }}\n\n    fn same(&self, other: &Self) -> bool {{\n        self.1.same(&other.1)\n    }}\n\n    fn to_v(&self) -> jvm::V {{\n        self.1.clone()\n    }}\n}}\n"
+            "\nimpl{bounds} jvm::Object for {name}{plain} {{\n    fn class_name(&self) -> &str {{\n        self.1.class_name()\n    }}\n\n    fn equals(&self, other: &Self) -> bool {{\n        self.1.equals(&other.1)\n    }}\n\n    fn hash_code(&self) -> i32 {{\n        self.1.hash_code()\n    }}\n\n    fn to_jstring(&self) -> jvm::JString {{\n        self.1.to_jstring()\n    }}\n\n    fn compare_to(&self, other: &Self) -> Option<i32> {{\n        self.1.compare_to(&other.1)\n    }}\n\n    fn same(&self, other: &Self) -> bool {{\n        self.1.same(&other.1)\n    }}\n\n    fn to_v(&self) -> jvm::V {{\n        self.1.clone()\n    }}\n{}}}\n",
+            match self.asks(id) {
+                true => "\n    fn asks(&self) -> bool {\n        self.1.asks()\n    }\n",
+                false => "",
+            }
         );
         self.header(id).push_str(&text);
         for below in self.decls.below(id) {
@@ -836,7 +852,7 @@ impl<'p> Gen<'p> {
     }
 
     /// `v`, any object, as a type of the program: an `Option`.
-    fn downcast(&self, id: Id, of: Id, path: &str) -> String {
+    pub(super) fn downcast(&self, id: Id, of: Id, path: &str) -> String {
         match self.decls[of].form {
             Form::Closed | Form::Open => format!(
                 "{}::from_v(v)",

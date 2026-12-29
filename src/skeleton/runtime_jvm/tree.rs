@@ -437,12 +437,17 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
         Some(value)
     }
 
+    /// The value in the map is asked, as for an entry.
+    fn remove_value(self: Rc<Self>, value: &V) -> bool {
+        self.remove_first(&|there| there.equals(value))
+    }
+
     fn remove_entry(&self, entry: &Entry<K, V>) -> bool {
         let Place::At(at) = self.seek(&entry.get_key()) else {
             return false;
         };
         let changes = self.changes.get();
-        let is = entry.get_value().equals(&self.entry(at).value());
+        let is = self.entry(at).value().equals(&entry.get_value());
         if is {
             if self.changes.get() != changes {
                 unsupported("an equals that changes the map which asks it");

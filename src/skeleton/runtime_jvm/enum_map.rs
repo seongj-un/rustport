@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::entry::{Pair, Slot, State};
 use super::exceptions::{illegal_argument, illegal_state, no_such_element};
 use super::map::{Groups, MapOps, View};
-use super::{Enum, Iterate, Iterator, Map, Object, Throwable};
+use super::{Entry, Enum, Iterate, Iterator, Map, Object, Throwable};
 
 /// Makes a `Map<K, V>` in the order of an enum's constants:
 /// `EnumMap::new()`.
@@ -89,6 +89,12 @@ impl<K: Enum, V: Object> MapOps<K, V> for EnumTable<K, V> {
     fn find(&self, key: &K) -> Option<Rc<Pair<K, V>>> {
         let place = &self.places.borrow()[key.ordinal() as usize];
         place.clone().filter(is_there)
+    }
+
+    /// Here the value of the entry is asked.
+    fn contains_entry(&self, entry: &Entry<K, V>) -> bool {
+        let pair = self.find(&entry.get_key());
+        pair.is_some_and(|pair| entry.get_value().equals(&pair.value()))
     }
 
     fn walk(self: Rc<Self>) -> Iterator<Rc<Pair<K, V>>> {

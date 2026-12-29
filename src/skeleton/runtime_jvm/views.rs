@@ -57,7 +57,7 @@ pub(super) fn values<K: Object, V: Object>(map: AnyMap<K, V>) -> Rc<MapView<K, V
         of: |_, pair| pair.value(),
         in_array: |_, pair| pair.value(),
         contains: |map, value| map.clone().contains_value(value),
-        remove: None,
+        remove: Some(|map, value| map.clone().remove_value(value)),
         order: |_| None,
         viewed: |_| None,
     })
