@@ -186,7 +186,8 @@ public class Main {
     }
 }
 
-/// The parts of a class's initialization, which have no name in Java.
+/// The parts of a class's initialization, which have no name in Java. What a
+/// field is of has a name like the fields of the constants of an enum.
 #[test]
 fn a_place_of_java_says_what_it_gives() {
     let dir = tempfile::tempdir().unwrap();
@@ -199,10 +200,15 @@ public class Main {
         Op(String sign, int level) { this.sign = sign; this.level = level; }
     }
     static final List<String> NAMES = new ArrayList<>(List.of("a"));
+    static class FormFields {
+        final String name;
+        FormFields(String name) { this.name = name; }
+    }
+    static final FormFields FORM = new FormFields("f");
     static int seen;
     static { for (Op op : Op.values()) { seen += op.level; NAMES.add(op.sign); } }
     public static void main(String[] args) {
-        System.out.println(NAMES + " " + seen);
+        System.out.println(NAMES + " " + seen + FORM.name);
     }
 }
 "#;
@@ -218,4 +224,12 @@ public class Main {
     ] {
         assert!(places.contains(&place), "{place}\n{places}");
     }
+    let form = places
+        .lines()
+        .find(|l| l.contains("-> FormFields`"))
+        .unwrap();
+    assert!(
+        form.contains(" It gives the first value of the static field: "),
+        "{form}"
+    );
 }

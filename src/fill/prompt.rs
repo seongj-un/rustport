@@ -1045,18 +1045,9 @@ fn describe(slot: &Slot, words: &Words) -> String {
         None => "free function".to_string(),
     };
     let what = match slot.kind {
-        // Java: one step of a class's initialization (`jvm_rules::statics`).
-        SlotKind::Constant if words.lang == JAVA.lang => {
-            let gives = |what: &str| slot.signature.as_ref().is_some_and(|s| s.contains(what));
-            let does = if !gives("->") || gives("-> Result<(), ") {
-                "runs the `static { .. }` block"
-            } else if gives("Fields") {
-                "gives the fields of the enum constant"
-            } else {
-                "gives the first value of the static field"
-            };
-            format!(" It {does}: the code the rules wrote calls it once, at its place in Java's order, and nothing else does.")
-        }
+        // Java: one step of a class's initialization. Its first hint says
+        // which (`jvm_rules::statics`).
+        SlotKind::Constant if words.lang == JAVA.lang => String::new(),
         // Go: a package variable's cell (`init_value_of_x`), its value read
         // on every use, or its state's first value (`go_rules`).
         SlotKind::Constant if words.lang == GO.lang => match slot.name.strip_prefix("init_value_of_") {
