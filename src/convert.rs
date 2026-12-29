@@ -1,6 +1,5 @@
-//! `rustport convert`: TypeScript, Python or C project to Rust crate
-//! (`docs/convert.md`, `docs/convert-python.md`, `docs/convert-c.md`; C
-//! up to `--skeleton-only` so far).
+//! `rustport convert`: TypeScript, Python, C, Go or Java project to Rust
+//! crate (`docs/convert.md` and the `docs/convert-*.md` beside it).
 //!
 //! 1. The frontend reads `<project>/src` into the intermediate
 //!    representation (decision 8: the language from `sample.toml` and the
@@ -80,7 +79,7 @@ pub fn read_input_with(
     lang: Option<Lang>,
     stdout_is_json: bool,
 ) -> Result<Input, Error> {
-    read_input_inner(project, lang, stdout_is_json, None, false)
+    read_input_inner(project, lang, stdout_is_json, None)
 }
 
 /// [`read_input_with`] for a C project's partial conversion: the input
@@ -92,7 +91,7 @@ pub fn read_input_c_partial(
     stdout_is_json: bool,
 ) -> Result<(Input, crate::partial::c::facts::CFacts), Error> {
     let mut facts = None;
-    let input = read_input_inner(project, lang, stdout_is_json, Some(&mut facts), false)?;
+    let input = read_input_inner(project, lang, stdout_is_json, Some(&mut facts))?;
     match facts {
         Some(facts) => Ok((input, facts)),
         None => Err(Error::usage(format!(
@@ -102,14 +101,11 @@ pub fn read_input_c_partial(
     }
 }
 
-/// `for_bodies`: the model is to write the bodies, which it cannot for every
-/// language yet.
 fn read_input_inner(
     project: &Path,
     lang: Option<Lang>,
     stdout_is_json: bool,
     c_facts: Option<&mut Option<crate::partial::c::facts::CFacts>>,
-    for_bodies: bool,
 ) -> Result<Input, Error> {
     let progress = |line: String| {
         if stdout_is_json {
@@ -195,15 +191,8 @@ fn read_input_inner(
             program
         }
         Lang::Go => crate::frontend_go::extract_go(&src)?,
-        // Issue #344: the rules are here, the model's part is not yet.
-        Lang::Java if for_bodies => {
-            return Err(Error::usage(format!(
-                "Java는 아직 뼈대까지만 변환합니다. 함수의 본문을 모델이 채우는 변환은 준비 중이니 --skeleton-only를 주세요(docs/convert-java.md): {}",
-                show_path(project)
-            )));
-        }
         Lang::Java => crate::frontend_jvm::extract_java(&src)?,
-        // Issue #345: the same for Kotlin.
+        // Issue #345: nothing converts Kotlin yet.
         Lang::Kotlin => {
             return Err(Error::usage(format!(
                 "Kotlin 변환은 아직 지원하지 않습니다. Kotlin 샘플은 record와 compare만 됩니다: {}",
@@ -504,8 +493,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     }
     check_record_dir(options)?;
     let isolation = isolation()?;
-    let bodies = !options.skeleton_only;
-    let input = read_input_inner(&options.project, options.lang, false, None, bodies)?;
+    let input = read_input(&options.project, options.lang)?;
     let mut skeleton = skeleton::generate(&input.program, &input.package);
     // Issue #72: a cap below the bits a recorded case shows the original
     // gives would stop the right conversion at that write; lift it (the
