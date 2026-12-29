@@ -121,7 +121,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - 프로그램의 예외도 `jvm::Throwable`입니다. 클래스마다 그 `Throwable`을 보는 타입이 있습니다. `NotFound::catch(&e)`는 그 클래스나 하위 클래스의 예외일 때만 `Some`이고, `catch` 절의 순서대로 부르면 됩니다.
 - 예외가 선언한 필드는 `Throwable`에 함께 실려 다니고 `e.fields.code`로 읽습니다.
-- 생성자는 `NotFound::with_super(<super(..)로 만든 것>, NotFoundFields { .. })`입니다. 인자를 `super(..)`에 넘기기만 하는 생성자는 규칙이 씁니다.
+- 생성자는 `NotFound::with_super(<super(..)로 만든 것>, NotFoundFields { .. })`입니다. `Throwable`을 담는 칸은 `jvm::Declared`라 `with_super`와 `catch`만 만들 수 있습니다. 구조체를 통째로 만들거나 상위 클래스가 아닌 예외를 넘긴 본문은 컴파일되지 않습니다. 인자를 `super(..)`에 넘기기만 하는 생성자는 규칙이 씁니다.
 
 ### 모델이 채울 자리
 

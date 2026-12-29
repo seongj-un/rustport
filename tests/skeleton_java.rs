@@ -705,6 +705,78 @@ public class Main {
     );
 }
 
+/// How the constructor of an exception ends, unless it hands all to another.
+#[test]
+fn a_constructor_of_an_exception_says_what_it_ends_in() {
+    let other = "        Refused() { this(-1); }\n";
+    let made = Made::good(&REFUSED.replace(
+        "    }\n    static class Worse",
+        &format!("{other}    }}\n    static class Worse"),
+    ));
+    assert_eq!(
+        made.told("Refused::new_int"),
+        [
+            "It ends in `Refused::with_super(made, RefusedFields { .. })`, where `made` is what `super(..)` makes: a `jvm::Throwable` of the class \"java.lang.RuntimeException\"."
+        ]
+    );
+    assert_eq!(made.told("Refused::new"), [] as [&str; 0]);
+    assert_eq!(
+        made.told("Worse::new"),
+        [
+            "It ends in `Worse::with_super(made)`, where `made` is what `super(..)` makes: the `Refused` that one of its constructors gives."
+        ]
+    );
+}
+
+/// An answer that gives an exception of the program as a whole value, as for
+/// any other class, would compile and be caught by no `catch` of its class.
+/// Only `with_super` and `catch` make what is in it.
+#[test]
+#[should_panic(expected = "expected `Declared`, found `Throwable`")]
+fn an_exception_made_as_a_whole_value_does_not_compile() {
+    Made::good(REFUSED).runs(&[
+        (
+            "Refused::new",
+            r#"Refused {
+    throwable: jvm::Throwable::new("java.lang.RuntimeException", jvm::concat!("refused ", code)),
+    fields: Rc::new(RefusedFields { code }),
+}"#,
+        ),
+        ("Worse::new", "Worse::with_super(Refused::new(9))"),
+        ("Main::main", ""),
+    ]);
+}
+
+/// The same for one that leaves out the class of the program above it.
+#[test]
+#[should_panic(expected = "expected `Refused`, found `Throwable`")]
+fn an_exception_without_the_class_above_it_does_not_compile() {
+    Made::good(REFUSED).runs(&[
+        (
+            "Refused::new",
+            "let made = jvm::Throwable::new(\"java.lang.RuntimeException\", jvm::concat!(\"refused \", code));\nRefused::with_super(made, RefusedFields { code })",
+        ),
+        (
+            "Worse::new",
+            "Worse::with_super(jvm::Throwable::new(\"java.lang.RuntimeException\", \"refused 9\"))",
+        ),
+        ("Main::main", ""),
+    ]);
+}
+
+const REFUSED: &str = r#"
+public class Main {
+    static class Refused extends RuntimeException {
+        final int code;
+        Refused(int code) { super("refused " + code); this.code = code; }
+    }
+    static class Worse extends Refused {
+        Worse() { super(9); }
+    }
+    public static void main(String[] args) {}
+}
+"#;
+
 /// What makes an `EnumSet`: with nothing in it, with an element twice and
 /// from one constant to itself, and what fails.
 #[test]
@@ -860,11 +932,12 @@ public class Main {
     );
     made.has(&[
         "pub struct AppErrorFields {\n    pub code: i32,\n}\n",
-        "/// Java class `Main$NotFound`: a `Throwable` of that class or one below it.\n#[derive(Clone)]\npub struct NotFound {\n    throwable: jvm::Throwable,\n    pub fields: Rc<NotFoundFields>,\n}\n",
+        "/// Java class `Main$NotFound`: a `Throwable` of that class or one below it.\n#[derive(Clone)]\npub struct NotFound {\n    throwable: jvm::Declared,\n    pub fields: Rc<NotFoundFields>,\n}\n",
         "    pub const CLASS: &'static str = \"Main$NotFound\";\n",
         "impl From<NotFound> for jvm::Throwable {\n",
         "impl From<NotFound> for AppError {\n",
-        "        e.is_instance(NotFound::CLASS).then_some(())?;\n",
+        "            throwable: e.as_class(NotFound::CLASS)?,\n",
+        "    pub fn with_super(made: AppError, fields: NotFoundFields) -> NotFound {\n",
         // Constructors that only hand on are written by the rules.
         "    pub fn new_string(message: jvm::JString) -> Plain {\n        Plain::with_super(jvm::Throwable::new(\"java.lang.Exception\", message))\n    }\n",
         "        Plain::with_super(jvm::Throwable::new(\"java.lang.Exception\", message).with_cause(cause))\n",
@@ -1073,6 +1146,31 @@ for worse in [false, true] {
         ),
     ]);
     assert_eq!(printed, "1:a*1;2:b!*5;3:c*1;\n1:b11b\n2:w!52w!\n");
+}
+
+/// The same for what every object has, when an interface asks for it.
+#[test]
+fn an_exception_answers_for_what_an_interface_has_from_object() {
+    let made = Made::good(
+        r#"
+public class Main {
+    interface Shown { String toString(); int hashCode(); }
+    static class Bad extends RuntimeException implements Shown {
+        Bad(String m) { super(m); }
+    }
+    public static void main(String[] args) {
+        Shown shown = new Bad("a");
+        System.out.println(shown.toString());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[(
+        "Main::main",
+        r#"let shown: Shown = Bad::new("a".into()).into();
+jvm::system::out_println(&shown.to_string());"#,
+    )]);
+    assert_eq!(printed, "Main$Bad: a\n");
 }
 
 /// `implements Maker<String>` where the string can be null: the type argument
@@ -6280,9 +6378,10 @@ public class Main {
 "#,
     );
     let told = "An exception of `java.nio.file` made with `(file, other, reason)` is `jvm::Throwable::for_files(class, file, other, reason)`, with the full name of its class.";
-    assert_eq!(made.told("NoBook::new"), [told]);
-    // Its `super(..)` is `NoBook`.
-    assert_eq!(made.told("NoPage::new"), [] as [&str; 0]);
+    let ends = "It ends in `NoBook::with_super(made, NoBookFields { .. })`, where `made` is what `super(..)` makes: a `jvm::Throwable` of the class \"java.nio.file.NoSuchFileException\".";
+    assert_eq!(made.told("NoBook::new"), [ends, told]);
+    let ends = "It ends in `NoPage::with_super(made, NoPageFields { .. })`, where `made` is what `super(..)` makes: the `NoBook` that one of its constructors gives.";
+    assert_eq!(made.told("NoPage::new"), [ends]);
     assert_eq!(made.told("Main::main"), [told]);
     assert_eq!(made.told("Main::of"), [] as [&str; 0]);
     let built = made.built(&[

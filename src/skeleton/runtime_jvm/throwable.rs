@@ -264,6 +264,28 @@ impl Throwable {
     }
 }
 
+/// What the type of an exception class of the program holds: a
+/// [`Throwable`] that is of that class. Only `with_super` and `catch` of the
+/// class make one. A `Throwable` of the JDK's class in its place would be
+/// caught by no `catch` for the program's.
+// Without a `From` for `Throwable`: with a second one Rust cannot tell what
+// error a closure with a `?` gives.
+#[derive(Clone)]
+pub struct Declared(Throwable);
+
+impl Throwable {
+    /// The exception as one of `class`, if it is one or of a class below it.
+    pub fn as_class(&self, class: &str) -> Option<Declared> {
+        self.is_instance(class).then(|| Declared(self.clone()))
+    }
+}
+
+impl AsRef<Throwable> for Declared {
+    fn as_ref(&self) -> &Throwable {
+        &self.0
+    }
+}
+
 impl Object for Throwable {
     fn class_name(&self) -> &str {
         self.class_name()

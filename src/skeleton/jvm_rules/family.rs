@@ -517,15 +517,18 @@ impl<'p> Gen<'p> {
         let int = Type::JvmInt { bits: 32 };
         let (call, gives) = match signature {
             "getMessage()" if is_exception => (
-                "self.throwable.get_message()",
+                "self.throwable.as_ref().get_message()",
                 Type::JvmNullable {
                     target: Box::new(Type::String),
                 },
             ),
-            "toString()" if is_exception => {
-                ("jvm::Object::to_jstring(&self.throwable)", Type::String)
+            "toString()" if is_exception => (
+                "jvm::Object::to_jstring(self.throwable.as_ref())",
+                Type::String,
+            ),
+            "hashCode()" if is_exception => {
+                ("jvm::Object::hash_code(self.throwable.as_ref())", int)
             }
-            "hashCode()" if is_exception => ("jvm::Object::hash_code(&self.throwable)", int),
             "name()" if is_enum => ("jvm::JString::from(jvm::Enum::name(self))", Type::String),
             "ordinal()" if is_enum => ("jvm::Enum::ordinal(self)", int),
             "toString()" => ("jvm::Object::to_jstring(self)", Type::String),

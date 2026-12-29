@@ -34,6 +34,7 @@ const ALWAYS: &[&str] = &["mod", "object", "objects", "string", "throw", "throwa
 /// exception of the program is made with, the fields of enum constants.
 const UNLISTED: &[&str] = &[
     "Constants",
+    "as_class",
     "declared_as",
     "fields",
     "run_main",

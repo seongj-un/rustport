@@ -360,8 +360,8 @@ and `s += x` is s = jvm::concat!(s, x). String.format and printf are jvm::format
 x)? and jvm::printf!(..)?, with Java's format string unchanged. Never make the text of a value with \
 Rust's format! or to_string().
 - Exceptions: a function that gives Result<_, jvm::Throwable> passes them on: `throw e` is return \
-Err(e), and a call that can throw ends in `?`. In a function without a Result nobody catches them: end \
-such a call with .or_throw(), and `throw e` is jvm::throw(e). new X(message) is X::new(..) for a class \
+Err(e.into()), and a call that can throw ends in `?`. In a function without a Result nobody catches them: end \
+such a call with .or_throw(), and `throw e` is jvm::throw(e.into()). new X(message) is X::new(..) for a class \
 of the program and jvm::Throwable::new(\"java.lang.IllegalStateException\", message) for one of the \
 JDK. Never let a panic (unwrap, expect, an index, Rust's own overflow) stand for an exception.
 - try is always jvm::attempt(|| { ..; Ok(x) }), whatever is in it: some exceptions come out of calls \
@@ -382,7 +382,10 @@ call hello, which runs the initialization of its class first.
 - A constructor does in order what Java's does: super(..), then the first values of the fields and the \
 `{ .. }` blocks of the class as they are written, then its own code; one that begins with this(..) \
 leaves all of that to the other. Give the whole value (`Tab(Rc::new(TabFields { .. }))`), or the fields \
-alone where that is the return type.
+alone where that is the return type. An exception class of the program is never given as a whole value: \
+its constructor ends in NotFound::with_super(made, NotFoundFields { .. }), or NotFound::with_super(made) \
+without fields, where made is the exception that super(..) makes. That is what NotFound::catch finds \
+again.
 - A class or interface with classes below it is an enum of those: .into() makes one from an object of a \
 class below, as_circle() and `match` tell which it is. A method called by its plain name is that of the \
 object's own class, as in Java; super.describe() is self.super_describe(). An interface that a lambda \
