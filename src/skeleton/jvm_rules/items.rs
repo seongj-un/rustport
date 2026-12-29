@@ -372,9 +372,9 @@ impl<'p> Gen<'p> {
         })
     }
 
-    /// `other`, a reference to a `from`, as the one parameter of the method
-    /// at `at` wants it.
-    pub(super) fn other(&self, id: Id, at: (Id, usize)) -> String {
+    /// `other`, a reference to an object of `id`, as the one parameter of the
+    /// method at `at` wants it. `suffix` is that of its Rust type.
+    pub(super) fn other(&self, id: Id, suffix: &str, at: (Id, usize)) -> String {
         let param = self.decls[at.0].methods[at.1]
             .func
             .and_then(|f| f.params.first());
@@ -383,10 +383,15 @@ impl<'p> Gen<'p> {
             other => (false, other),
         };
         let value = match ty.and_then(|ty| self.decls.named(ty)) {
-            Some((named, _)) if named == id && !nullable => return "other".into(),
-            Some((named, _)) if named == id => "other.clone()",
-            Some(_) => "other.clone().into()",
-            None => "jvm::v(other)",
+            Some((named, _)) if named == id && suffix.is_empty() => match nullable {
+                true => "other.clone()".into(),
+                false => return "other".into(),
+            },
+            Some((named, _)) if named == id => {
+                format!("{}::from(other.clone())", self.names.types[id])
+            }
+            Some(_) => "other.clone().into()".into(),
+            None => "jvm::v(other)".to_string(),
         };
         match nullable {
             true => format!("&Some({value})"),
@@ -487,7 +492,7 @@ impl<'p> Gen<'p> {
             .collect();
         let handle = decl.form != Form::Value;
         let equals = match self.special(id, "equals(java.lang.Object)") {
-            Some(at) => self.special_call(id, suffix, at, &self.other(id, at)),
+            Some(at) => self.special_call(id, suffix, at, &self.other(id, suffix, at)),
             None if record && own.is_empty() => "true".into(),
             None if record => {
                 let one =
@@ -556,15 +561,7 @@ impl<'p> Gen<'p> {
             text.push_str("\n    fn same(&self, other: &Self) -> bool {\n        Rc::ptr_eq(&self.0, &other.0)\n    }\n");
         }
         if let Some(at) = self.comparison(id) {
-            let other = match suffix {
-                "" => self.other(id, at),
-                _ => match self.other(id, at) {
-                    same if same == "other" => {
-                        format!("&{}::from(other.clone())", self.names.types[id])
-                    }
-                    other => other,
-                },
-            };
+            let other = self.other(id, suffix, at);
             let call = self.special_call(id, suffix, at, &other);
             let _ = write!(
                 text,

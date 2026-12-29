@@ -846,7 +846,7 @@ fn a_collection_asks_its_elements_as_in_the_jdk() {
 }
 
 /// What the runtime stops with, and nothing else.
-fn stopped<T>(body: impl FnOnce() -> T) -> Option<String> {
+pub(super) fn stopped<T>(body: impl FnOnce() -> T) -> Option<String> {
     let body = std::panic::AssertUnwindSafe(|| _ = body());
     let stop = std::panic::catch_unwind(body).err()?;
     let message = stop.downcast_ref::<String>()?;

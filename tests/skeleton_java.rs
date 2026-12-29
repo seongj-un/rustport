@@ -5006,6 +5006,130 @@ task5 10\n";
     assert_eq!(printed, expected);
 }
 
+/// `who(T)` of `Named<T>` is `who(String)` in a class that implements
+/// `Named<String>`, and the superclass has the code for it.
+#[test]
+fn a_method_of_a_superclass_answers_for_an_interface_with_type_arguments() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Named<T> {
+        default String who(T x) { return "Named" + x; }
+        default String twice(T x) { return who(x) + who(x); }
+    }
+    static class Base {
+        public String who(String x) { return "Base" + x; }
+    }
+    static class Won extends Base implements Named<String> { }
+    static class Under extends Won { }
+    static class Far extends Base implements Named<String> {
+        String both(String x) { return Named.super.who(x) + who(x) + super.who(x); }
+    }
+    static class Plain implements Named<List<String>> { }
+    static class Other extends Base implements Named<List<String>> { }
+
+    interface Pairs<B> {
+        default String pair(B b) { return "Pairs" + b; }
+    }
+    static class Pair<A> {
+        public String pair(A a) { return "Pair" + a; }
+    }
+    static class Two<X> extends Pair<X> implements Pairs<X> { }
+
+    interface Asks<T> {
+        boolean ok(T x, int most);
+    }
+    static class Checks {
+        public boolean ok(String x, int most) { return x.length() <= most; }
+    }
+    static class Asked extends Checks implements Asks<String> { }
+
+    public static void main(String[] args) {
+        List<Named<String>> all = List.of(new Won(), new Under(), new Far());
+        for (Named<String> one : all) System.out.println(one.who("1") + " " + one.twice("2"));
+        System.out.println(new Won().who("3") + " " + new Far().both("4"));
+        Named<List<String>> plain = new Plain(), other = new Other();
+        System.out.println(plain.who(List.of("5")) + " " + other.twice(List.of("6")) + " " + new Other().who("7"));
+        Pairs<String> two = new Two<>();
+        System.out.println(two.pair("8"));
+        Asks<String> asks = new Asked();
+        System.out.println(asks.ok("a", 1) + " " + asks.ok("bc", 1));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let all: jvm::List<Named<jvm::JString>> = jvm::List::of([Won::new().into(), Under::new().into(), Far::new().into()]);
+for one in &all {
+    jvm::system::out_println(&jvm::concat!(one.who_object(&"1".into()), " ", one.twice(&"2".into())));
+}
+jvm::system::out_println(&jvm::concat!(Won::new().who_string(&Some("3".into())), " ", Far::new().both(&"4".into())));
+let one = |x: &str| jvm::List::of([jvm::JString::from(x)]);
+let (plain, other): (Named<jvm::List<jvm::JString>>, Named<jvm::List<jvm::JString>>) = (Plain::new().into(), Other::new().into());
+jvm::system::out_println(&jvm::concat!(plain.who_object(&one("5")), " ", other.twice(&one("6")), " ", Other::new().who_string(&Some("7".into()))));
+let two: Pairs<jvm::JString> = Two::new().into();
+jvm::system::out_println(&two.pair(&"8".into()));
+let asks: Asks<jvm::JString> = Asked::new().into();
+jvm::system::out_println(&jvm::concat!(asks.ok_object_int(&"a".into(), 1), " ", asks.ok_object_int(&"bc".into(), 1)));"#,
+        ),
+        ("Named::named_who_object", r#"jvm::concat!("Named", x)"#),
+        (
+            "Named::twice",
+            "jvm::concat!(self.who_object(x), self.who_object(x))",
+        ),
+        ("Base::who_string", r#"jvm::concat!("Base", x)"#),
+        (
+            "Far::both",
+            "jvm::concat!(self.named_super_who_object(x), self.who_object(x), self.super_who_string(&Some(x.clone())))",
+        ),
+        ("Pairs::pairs_pair", r#"jvm::concat!("Pairs", b)"#),
+        ("Pair::pair", r#"jvm::concat!("Pair", a)"#),
+        (
+            "Checks::ok_string_int",
+            "x.as_ref().unwrap().length() <= most",
+        ),
+    ]);
+    // What JDK 25 prints.
+    let expected = "\
+Base1 Base2Base2\n\
+Base1 Base2Base2\n\
+Base1 Base2Base2\n\
+Base3 Named4Base4Base4\n\
+Named[5] Named[6]Named[6] Base7\n\
+Pair8\n\
+true false\n";
+    assert_eq!(printed, expected);
+
+    // Nothing calls the method of `Checks`, so its list may have a `null`.
+    let made = Made::from(
+        r#"
+import java.util.*;
+public class Main {
+    interface Asks<T> { boolean ok(List<T> all); }
+    static class Checks { public boolean ok(List<String> all) { return all.isEmpty(); } }
+    static class Asked extends Checks implements Asks<String> { }
+    interface Gives<T> { List<T> all(T x); }
+    static class Has { public List<String> all(String x) { return Arrays.asList(x, null); } }
+    static class Given extends Has implements Gives<String> { }
+    public static void main(String[] args) {
+        Asks<String> asks = new Asked();
+        Gives<String> gives = new Given();
+        System.out.println(asks.ok(List.of("a")) + " " + gives.all("b"));
+    }
+}
+"#,
+    );
+    let (sure, open) = ("jvm::List<jvm::JString>", "jvm::List<Option<jvm::JString>>");
+    let expected = [
+        format!("Main.java:4: a method whose parameter all is a {sure} for one whose is a {open}"),
+        format!("Main.java:9: a method that gives a {open} for one that gives a {sure}"),
+    ];
+    assert_eq!(made.stops(), expected);
+}
+
 /// The `compareTo` of a class with others below it, which can get `null`.
 #[test]
 fn a_closed_type_is_compared_where_null_can_be() {
@@ -5052,6 +5176,344 @@ jvm::system::out_println(&jvm::concat!(first.compare_to(&None), " ", first.compa
     ]);
     // What JDK 25 prints.
     assert_eq!(printed, "1 2 3 1 -2\n");
+}
+
+/// `List<String> first = all, items = first;` declares both of them: `items`
+/// is not the field there, and `this.items` is.
+#[test]
+fn a_variable_after_a_comma_is_one_too() {
+    let made = Made::from(
+        r#"
+import java.util.*;
+public class Main {
+    static class Local {
+        List<String> items = new ArrayList<>(List.of("x"));
+        String[] take(List<String> all) {
+            List<String> first = all, items = first;
+            return this.items.toArray(new String[items.size()]);
+        }
+    }
+    static class Param {
+        List<String> old = new ArrayList<>(), items = new ArrayList<>(List.of("x"));
+        String[] take(List<String> items) {
+            return this.items.toArray(new String[items.size()]);
+        }
+        String[] own() { return this.items.toArray(new String[items.size()]); }
+    }
+    static class Other {
+        List<String> old = new ArrayList<>(), items = new ArrayList<>(List.of("x"));
+        String[] own(int size) {
+            int one = Math.max(size, 1), more = one;
+            return this.items.toArray(new String[items.size()]);
+        }
+    }
+    public static void main(String[] args) {}
+}
+"#,
+    );
+    let longer = "toArray with an array that may be longer than the collection: the JVM runtime gives a new one";
+    assert_eq!(
+        made.stops(),
+        [8, 14, 16].map(|line| format!("Main.java:{line}: {longer}"))
+    );
+    // The `{ }` in a value are not the end of a statement.
+    for value in [
+        "new int[] { 1, 2 }[0]",
+        "switch (x) { case 1 -> 2; default -> 3; }",
+    ] {
+        let made = Made::from(&format!(
+            "public class Main {{\n    static boolean of(Object o) {{ return o instanceof int[]; }}\n    static void f(int x) {{ Integer a = {value}, b[] = {{ a }}; of(b); }}\n    public static void main(String[] args) {{}}\n}}\n"
+        ));
+        let boxed = "Main.java:2: instanceof int[]: the JVM runtime cannot tell one from a Integer[], which the program has";
+        assert_eq!(made.stops(), [boxed], "{value}");
+    }
+    // `b` is no array of objects here, so the cast asks what it is.
+    let made = Made::from(
+        "public class Main {\n    static String[] of(Object x) { Object a = x, b = a; return (String[]) b; }\n    static int of(String[] b) { return b.length; }\n    public static void main(String[] args) {}\n}\n",
+    );
+    assert_eq!(made.stops().len(), 1, "{:?}", made.stops());
+}
+
+/// `Throwable` and `Enum` are above the exceptions and the enums, and a method
+/// of a class comes before a default one.
+#[test]
+fn a_default_method_that_the_jdk_has_code_for_stops() {
+    let made = Made::from(
+        r#"
+public class Main {
+    interface Reason {
+        default String getMessage() { return "default"; }
+        default String getLocalizedMessage() { return "default"; }
+        default String getMessage(int n) { return "own" + n; }
+    }
+    static class Ex extends RuntimeException implements Reason { Ex() { super("m"); } }
+    static class Low extends Ex { }
+    interface Named { default String name() { return "default"; } default int ordinal() { return 9; } }
+    enum E implements Named { X, Y { } }
+    interface Ranked<T> { default int compareTo(T o) { return 7; } }
+    enum F implements Ranked<F> { A, B }
+    static class Plain implements Reason, Named { }
+    public static void main(String[] args) {}
+}
+"#,
+    );
+    let expected = [
+        "8: the default getLocalizedMessage() of Main.Reason, which Main.Ex has from java.lang.Throwable",
+        "8: the default getMessage() of Main.Reason, which Main.Ex has from java.lang.Throwable",
+        "11: the default name() of Main.Named, which Main.E has from java.lang.Enum",
+        "11: the default ordinal() of Main.Named, which Main.E has from java.lang.Enum",
+        "13: the default compareTo(java.lang.Object) of Main.Ranked, which Main.F has from java.lang.Enum",
+    ];
+    let expected = expected.map(|stop| format!("Main.java:{stop}"));
+    assert_eq!(made.stops(), expected);
+}
+
+/// The same for classes that have objects of their own and others below them.
+#[test]
+fn a_class_with_others_below_it_is_compared_where_null_can_be() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static class Base implements Comparable<Base> {
+        final int n;
+        Base(int n) { this.n = n; }
+        @Override public int compareTo(Base o) { return o == null ? 1 : n - o.n; }
+    }
+    static class Sub extends Base {
+        Sub(int n) { super(n); }
+    }
+    static class Low extends Sub {
+        Low(int n) { super(n); }
+    }
+    public static void main(String[] args) {
+        List<Base> all = new ArrayList<>(List.of(new Low(5), new Base(1), new Sub(3)));
+        Collections.sort(all);
+        for (Base one : all) System.out.print(one.n + " ");
+        Map<String, Base> map = new HashMap<>();
+        map.put("a", new Sub(7));
+        System.out.println(new Base(2).compareTo(map.get("b")) + " " + new Base(2).compareTo(map.get("a")));
+        List<Sub> subs = new ArrayList<>(List.of(new Low(6), new Sub(4)));
+        Collections.sort(subs);
+        System.out.println(subs.get(0).n + " " + subs.get(0).compareTo(new Base(9)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let all: jvm::List<Base> = jvm::ArrayList::from(&jvm::List::of([Low::new(5).into(), Base::new(1), Sub::new(3).into()]));
+jvm::collections::sort(&all);
+for one in &all { jvm::system::out_print(&jvm::concat!(one.n, " ")); }
+let map: jvm::Map<jvm::JString, Base> = jvm::HashMap::new();
+map.put("a".into(), Sub::new(7).into());
+let two = Base::new(2);
+jvm::system::out_println(&jvm::concat!(two.compare_to(&map.get(&"b".into())), " ", two.compare_to(&map.get(&"a".into()))));
+let subs: jvm::List<Sub> = jvm::ArrayList::from(&jvm::List::of([Low::new(6).into(), Sub::new(4)]));
+jvm::collections::sort(&subs);
+jvm::system::out_println(&jvm::concat!(subs.at(0).n, " ", subs.at(0).compare_to(&Some(Base::new(9)))));"#,
+        ),
+        ("BaseFields::new", "BaseFields { n }"),
+        (
+            "Base::compare_to",
+            "o.as_ref().map_or(1, |o| self.n - o.n)",
+        ),
+        ("SubFields::new", "SubFields { base: BaseFields::new(n) }"),
+        (
+            "Low::new",
+            "Low(Rc::new(LowFields { base: SubFields::new(n) }))",
+        ),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "1 3 5 1 -5\n4 -5\n");
+}
+
+/// A superclass that knows nothing of an interface can give a narrower type
+/// than its method, one with a default or without.
+#[test]
+fn a_method_of_a_superclass_can_give_a_narrower_type() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface HasText { default Object any() { return "any"; } }
+    static class Boxy { public String any() { return "boxy"; } }
+    static class Str extends Boxy implements HasText { }
+    static class Other implements HasText { }
+    interface Asked { Object any(); Object count(); }
+    static class Counts { public String any() { return "counted"; } public String count() { return "three"; } }
+    static class Both extends Counts implements Asked { }
+    static class Alone implements Asked {
+        @Override public Object any() { return 1; }
+        @Override public Object count() { return 4; }
+    }
+    interface Shape { default Shape twice() { return this; } String name(); }
+    static class Twin { public Square twice() { return new Square(2); } }
+    static class Square extends Twin implements Shape {
+        final int n;
+        Square(int n) { this.n = n; }
+        @Override public String name() { return "square" + n; }
+    }
+    static class Dot implements Shape { @Override public String name() { return "dot"; } }
+    public static void main(String[] args) {
+        for (HasText t : List.of(new Str(), new Other())) System.out.println(t.any());
+        for (Asked a : List.of(new Both(), new Alone())) System.out.println(a.any() + " " + a.count());
+        for (Shape s : List.of(new Square(1), new Dot())) System.out.println(s.twice().name());
+        System.out.println(new Str().any().length());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"for t in [HasText::from(Str::new()), Other::new().into()] { jvm::system::out_println(&t.any()); }
+for a in [Asked::from(Both::new()), Alone::new().into()] { jvm::system::out_println(&jvm::concat!(a.any(), " ", a.count())); }
+for s in [Shape::from(Square::new(1)), Dot::new().into()] { jvm::system::out_println(&s.twice().name()); }
+jvm::system::out_println(&Str::new().any().length());"#,
+        ),
+        ("HasText::has_text_any", r#"jvm::v("any")"#),
+        ("Boxy::any", r#""boxy".into()"#),
+        ("Counts::any", r#""counted".into()"#),
+        ("Counts::count", r#""three".into()"#),
+        ("Alone::any", "jvm::v(&1)"),
+        ("Alone::count", "jvm::v(&4)"),
+        ("Shape::shape_twice", "self.clone()"),
+        ("Twin::twice", "Square::new(2)"),
+        (
+            "Square::new",
+            "Square(Rc::new(SquareFields { base: TwinFields::new(), n }))",
+        ),
+        ("Square::name", r#"jvm::concat!("square", self.n)"#),
+        ("Dot::name", r#""dot".into()"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "boxy\nany\ncounted three\n1 4\nsquare2\ndot\n4\n");
+}
+
+/// A number and an enum constant are given as they are, and looked at where
+/// the method has a type parameter in their place.
+#[test]
+fn a_number_or_a_constant_can_stand_for_a_type_parameter() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    enum Color { RED, BLUE }
+    interface Typed<T> { String who(T x); default String twice(T x, int n) { return who(x) + n; } }
+    static class Num implements Typed<Integer> { public String who(Integer x) { return "num" + x; } }
+    static class Paint implements Typed<Color> { public String who(Color x) { return "paint" + x; } }
+    static class Maybe implements Typed<Integer> { public String who(Integer x) { return x == null ? "none" : "maybe" + x; } }
+    interface Whole extends Typed<Integer> { }
+    static class More implements Whole {
+        public String who(Integer x) { return "more" + x; }
+        @Override public String twice(Integer x, int n) { return "twice" + x + n; }
+    }
+    static class Base { public String who(Integer x) { return "base" + x; } }
+    static class Below extends Base implements Typed<Integer> { }
+    static String ask(Typed<Integer> t, int n) { return t.who(n) + t.twice(n, 2); }
+    public static void main(String[] args) {
+        Map<String, Integer> map = new HashMap<>();
+        System.out.println(ask(new Num(), 1) + ask(new Maybe(), 2) + ask(new More(), 3) + ask(new Below(), 4));
+        System.out.println(new Maybe().who(map.get("k")) + new Num().who(5));
+        Typed<Color> paint = new Paint();
+        Whole whole = new More();
+        System.out.println(paint.who(Color.RED) + new Paint().twice(Color.BLUE, 1) + whole.who(6));
+        Whole made = x -> "made" + x;
+        System.out.println(made.who(7) + ask(made, 8));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let map: jvm::Map<jvm::JString, i32> = jvm::HashMap::new();
+let ask = |t: Typed<Option<i32>>, n: i32| Main::ask(&t, n);
+let more = || More::new();
+jvm::system::out_println(&jvm::concat!(ask(Num::new().into(), 1), ask(Maybe::new().into(), 2), ask(more().into(), 3), ask(Below::new().into(), 4)));
+jvm::system::out_println(&jvm::concat!(Maybe::new().who_object(map.get(&"k".into())), Num::new().who_object(Some(5))));
+let (paint, whole): (Typed<Color>, Whole) = (Paint::new().into(), more().into());
+jvm::system::out_println(&jvm::concat!(paint.who_object(&Color::Red), Paint::new().twice(&Color::Blue, 1), whole.who_object(&Some(6))));
+let made = Whole::from_fn(|x| jvm::concat!("made", *x));
+jvm::system::out_println(&jvm::concat!(made.who_object(&Some(7)), ask(made.clone().into(), 8)));"#,
+        ),
+        (
+            "Main::ask",
+            "jvm::concat!(t.who_object(&Some(n)), t.twice(&Some(n), 2))",
+        ),
+        (
+            "Typed::typed_twice",
+            "jvm::concat!(self.who_object(x), n)",
+        ),
+        ("Num::who_object", r#"jvm::concat!("num", x)"#),
+        ("Paint::who_object", r#"jvm::concat!("paint", x)"#),
+        (
+            "Maybe::who_object",
+            r#"x.map_or("none".into(), |x| jvm::concat!("maybe", x))"#,
+        ),
+        ("More::who_object", r#"jvm::concat!("more", x)"#),
+        ("More::twice", r#"jvm::concat!("twice", x, n)"#),
+        ("Base::who_integer", r#"jvm::concat!("base", x)"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        "num1num12maybe2maybe22more3twice32base4base42\nnonenum5\npaintREDpaintBLUE1more6\nmade7made8made82\n"
+    );
+}
+
+/// `equals(Q)` alone is not the `equals` that an `Option` has too, and
+/// `is_some` would say something else of one.
+#[test]
+fn an_equals_of_another_type_has_a_name_of_its_own() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static class Q {
+        final int n;
+        Q(int n) { this.n = n; }
+        boolean equals(Q o) { return o != null && o.n == n; }
+        boolean isSome() { return n > 1; }
+        boolean isNone() { return n < 1; }
+    }
+    static class Own {
+        @Override public boolean equals(Object o) { return o instanceof Own; }
+        @Override public int hashCode() { return 1; }
+    }
+    static class Both {
+        boolean equals(Both o) { return o != null; }
+        @Override public boolean equals(Object o) { return o instanceof Both; }
+        @Override public int hashCode() { return 1; }
+    }
+    static class Many {
+        boolean equals(Many a, Many b) { return a == b; }
+    }
+    public static void main(String[] args) {
+        Map<String, Q> m = new HashMap<>();
+        m.put("q", new Q(1));
+        m.put("r", new Q(1));
+        System.out.println(m.get("q").equals(m.get("r")) + " " + m.get("q").isSome() + " " + m.get("q").isNone());
+        System.out.println(List.of(new Own()).contains(new Own()) + " " + List.of(new Q(1)).contains(new Q(1)) + " " + new Both().equals(new Both()));
+    }
+}
+"#,
+    );
+    made.has(&[
+        "    pub fn equals_q(&self, o: &Option<Q>) -> bool {",
+        "    pub fn is_some_(&self) -> bool {",
+        "    pub fn is_none_(&self) -> bool {",
+        "    pub fn equals_both(&self, o: &Both) -> bool {",
+        "    pub fn equals_object(&self, o: &Option<jvm::V>) -> bool {",
+        "    pub fn equals_many_many(&self, a: &Many, b: &Many) -> bool {",
+    ]);
+    // The one that every object has keeps its name.
+    assert_eq!(
+        made.signature("Own::equals"),
+        "pub fn equals(&self, o: &Option<jvm::V>) -> bool"
+    );
 }
 
 /// An object that other code has when its constructor ends in an exception stays
@@ -5826,6 +6288,99 @@ fn what_cannot_be_written_stops_with_its_place() {
             &format!("Main.java:7: {longer}"),
             &format!("Main.java:8: {longer}"),
         ],
+    );
+    // But not that of a method which only gives a field, or of a map.
+    stops(
+        r#"    static class Items {
+        java.util.List<String> items, more;
+        java.util.List<String> getItems() { return items; }
+        java.util.List<String> getMore() { return this.more; }
+        java.util.List<String> next() { items = more; return items; }
+        String[] a() { return getItems().toArray(new String[getItems().size()]); }
+        String[] b(Items other) { return other.getMore().toArray(new String[other.getMore().size()]); }
+        String[] c(Items other) { return other.getMore().toArray(new String[getMore().size()]); }
+        String[] d() { return next().toArray(new String[next().size()]); }
+    }
+    record Row(java.util.List<String> all) { }
+    interface Source { java.util.List<String> give(); }
+    record Given(java.util.List<String> give) implements Source { }
+    static void of(java.util.Map<String, java.util.List<String>> by, String k, java.util.List<Row> rows, int i, Source s) {
+        String[] a = by.get(k).toArray(new String[by.get(k).size()]);
+        String[] b = by.get("k").toArray(new String[by.get(k).size()]);
+        String[] c = rows.get(i).all().toArray(new String[rows.get(i).all().size()]);
+        String[] d = rows.get(i++).all().toArray(new String[rows.get(i++).all().size()]);
+        String[] e = s.give().toArray(new String[s.give().size()]);
+    }
+    static void at(java.util.List<String>[] all, int i) {
+        String[] a = all[i].toArray(new String[all[i].size()]);
+        String[] b = all[i++].toArray(new String[all[i++].size()]);
+    }"#,
+        &[
+            &format!("Main.java:9: {longer}"),
+            &format!("Main.java:10: {longer}"),
+            &format!("Main.java:17: {longer}"),
+            &format!("Main.java:19: {longer}"),
+            &format!("Main.java:20: {longer}"),
+            &format!("Main.java:24: {longer}"),
+        ],
+    );
+    // A `get` of the program can give another one each time.
+    stops(
+        r#"    static java.util.List<String> get(int i) { return new java.util.ArrayList<>(); }
+    static void of(java.util.function.Supplier<String> s) {
+        String[] a = get(1).toArray(new String[get(1).size()]);
+        String b = s.get();
+    }"#,
+        &[&format!("Main.java:4: {longer}")],
+    );
+    // An `int[]` and an `Integer[]` are never equal in Java.
+    for (arrays, reason) in [
+        (
+            "int[] a, Integer[] b",
+            "int[]: the JVM runtime cannot tell one from a Integer[], which the program has",
+        ),
+        (
+            "String a, Character... b",
+            "char[]: the JVM runtime cannot tell one from a Character[], which the program has",
+        ),
+        (
+            "java.util.List<Integer> a, int b[]",
+            "int[]: the JVM runtime cannot tell one from the Object[] with each Integer that toArray() gives",
+        ),
+    ] {
+        let first = match arrays.split_once(' ').unwrap().0 {
+            "String" => "a.toCharArray()",
+            "int[]" => "a",
+            _ => "a.toArray()",
+        };
+        stops(
+            &format!(
+                "    static boolean of({arrays}) {{\n        return java.util.Arrays.deepEquals(new Object[] {{ {first} }}, new Object[] {{ b }});\n    }}"
+            ),
+            &[&format!("Main.java:3: Arrays.deepEquals with {reason}")],
+        );
+    }
+    stops(
+        "    static boolean of(int[][] a, String[][] b) { return java.util.Arrays.deepEquals(a, a) && java.util.Arrays.deepEquals(b, b); }\n    static int of(Integer a) { return a; }",
+        &[],
+    );
+    // A function can get any array. The one that makes an array has the same
+    // name, so it stops in a program that has the other too.
+    stops(
+        r#"    static void of(java.util.List<String> l) {
+        java.util.function.Function<String[], String[]> a = l::toArray;
+        java.util.function.BiFunction<java.util.List<String>, String[], String[]> b = java.util.List::<String>toArray;
+        java.util.function.Supplier<Object[]> c = l::toArray;
+    }"#,
+        &[
+            &format!("Main.java:3: {longer}"),
+            &format!("Main.java:4: {longer}"),
+            &format!("Main.java:5: {longer}"),
+        ],
+    );
+    stops(
+        "    static java.util.function.Supplier<Object[]> of(java.util.List<String> l) { return l::toArray; }\n    static java.util.function.Function<java.util.function.IntFunction<String[]>, String[]> to(java.util.List<String> l) { return l::toArray; }",
+        &[],
     );
     // Once, from the class that it is in.
     stops(
