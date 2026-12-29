@@ -6,38 +6,43 @@ use super::entry::{Pair, SetValue};
 use super::exceptions::{null_pointer, unsupported_operation};
 use super::fixed_list::Fixed;
 use super::fixed_set::{
-    NO_HASH, add_new, empty_set, fixed_iterator, null_called, read_only_iterator, singleton,
+    Probed, empty_set, fixed_iterator, null_called, read_only_iterator, singleton,
 };
-use super::hash_table::{HashTable, Order, spread};
 use super::map::{Change, Each, MapOps, Refusal, View, Views, When};
-use super::red_black::NONE;
 use super::stream_sources::Start;
 use super::sub_map::{Bound, SortedOps};
 use super::{Collection, Comparator, Entry, Iterator, Map, Object, Set, Throwable, TreeMap, views};
 
 struct FixedMap<K, V> {
     made_by: Fixed,
-    entries: Rc<HashTable<K, V>>,
+    entries: Probed<K, V>,
 }
 
 /// `Map.of(entries)`.
 pub(super) fn map_of<K: Object, V: Object>(entries: Vec<(K, V)>) -> Map<K, V> {
-    let table = HashTable::new(Order::Bins);
-    let is_one = entries.len() == 1;
-    for (key, value) in entries {
+    map_of_all(entries, false)
+}
+
+/// The same for entries whose order may change from run to run.
+fn map_of_all<K: Object, V: Object>(entries: Vec<(K, V)>, varies: bool) -> Map<K, V> {
+    let check = |(key, value): &(K, V)| {
         if key.is_null() || value.is_null() {
             null_pointer();
         }
-        match is_one {
-            true => _ = table.add(NO_HASH, key, value),
-            false => add_new(&table, key, value, "duplicate key: "),
-        }
+    };
+    if entries.len() == 1 {
+        check(&entries[0]);
+        return map(Fixed::Of, Probed::few(entries));
+    }
+    let mut table = Probed::for_entries(entries.len(), varies);
+    for entry in entries {
+        check(&entry);
+        table.add_new(entry.0, entry.1, "duplicate key: ");
     }
     map(Fixed::Of, table)
 }
 
-fn map<K: Object, V: Object>(made_by: Fixed, table: HashTable<K, V>) -> Map<K, V> {
-    let entries = Rc::new(table);
+fn map<K: Object, V: Object>(made_by: Fixed, entries: Probed<K, V>) -> Map<K, V> {
     Map(Rc::new(FixedMap { made_by, entries }))
 }
 
@@ -51,7 +56,7 @@ pub(super) fn map_copy_of<K: Object, V: Object>(map: &Map<K, V>) -> Map<K, V> {
         return map.clone();
     }
     let pairs = map.any_order().map(|pair| (pair.key(), pair.value()));
-    map_of(pairs.collect())
+    map_of_all(pairs.collect(), map.0.varies())
 }
 
 /// `Map.entry(key, value)`.
@@ -64,14 +69,12 @@ pub(super) fn entry<K: Object, V: Object>(key: K, value: V) -> Entry<K, V> {
 
 /// `Collections.emptyMap()`.
 pub(super) fn empty_map<K: Object, V: Object>() -> Map<K, V> {
-    map(Fixed::Empty, HashTable::new(Order::Bins))
+    map(Fixed::Empty, Probed::few([]))
 }
 
 /// `Collections.singletonMap(key, value)`.
 pub(super) fn singleton_map<K: Object, V: Object>(key: K, value: V) -> Map<K, V> {
-    let table = HashTable::new(Order::Bins);
-    table.add(NO_HASH, key, value);
-    map(Fixed::Single, table)
+    map(Fixed::Single, Probed::few([(key, value)]))
 }
 
 impl<K: Object, V: Object> FixedMap<K, V> {
@@ -114,25 +117,22 @@ impl<K: Object, V: Object> MapOps<K, V> for FixedMap<K, V> {
     fn find(&self, key: &K) -> Option<Rc<Pair<K, V>>> {
         self.check_null(key.is_null(), None);
         if self.entries.len() < 2 {
-            let only = self.entries.pairs().into_iter().next();
+            let only = self.entries.pairs().next().cloned();
             return only.filter(|pair| key.equals(&pair.key()));
         }
-        match self.entries.find(spread(key).0, key) {
-            NONE => None,
-            at => Some(self.entries.pair(at)),
-        }
+        self.entries.find(key).cloned()
     }
 
     fn walk(self: Rc<Self>) -> Iterator<Rc<Pair<K, V>>> {
         if self.varies() {
             super::unsupported("the order of this Map.of, which changes from run to run,");
         }
-        fixed_iterator(self.entries.pairs(), self.made_by)
+        fixed_iterator(self.entries.pairs().cloned().collect(), self.made_by)
     }
 
     /// By the entries: here `null` is no error.
     fn contains_entry(&self, entry: &Entry<K, V>) -> bool {
-        let pairs = self.entries.pairs().into_iter();
+        let pairs = self.entries.pairs().cloned();
         let mut entries = pairs.map(|pair| Entry::over(pair, SetValue::Throws));
         entries.any(|other| entry.equals(&other))
     }
@@ -148,7 +148,7 @@ impl<K: Object, V: Object> MapOps<K, V> for FixedMap<K, V> {
 
     fn contains_value(self: Rc<Self>, value: &V) -> bool {
         self.check_null(value.is_null(), None);
-        let mut pairs = self.entries.pairs().into_iter();
+        let mut pairs = self.entries.pairs();
         pairs.any(|pair| value.equals(&pair.value()))
     }
 
@@ -204,7 +204,7 @@ impl<K: Object, V: Object> MapOps<K, V> for FixedMap<K, V> {
     }
 
     fn in_any_order(self: Rc<Self>) -> Vec<Rc<Pair<K, V>>> {
-        self.entries.pairs()
+        self.entries.pairs().cloned().collect()
     }
 
     fn set_value(&self) -> SetValue {
@@ -219,7 +219,7 @@ impl<K: Object, V: Object> MapOps<K, V> for FixedMap<K, V> {
     }
 
     fn own_views(self: Rc<Self>) -> Option<Views<K, V>> {
-        let pair = || self.entries.pairs().into_iter().next();
+        let pair = || self.entries.pairs().next().cloned();
         let entry = |pair| Entry::over(pair, self.set_value());
         Some(match self.made_by {
             Fixed::Empty => (empty_set(), empty_set().into(), empty_set()),
