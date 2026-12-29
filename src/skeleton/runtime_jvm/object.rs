@@ -1,6 +1,7 @@
 //! What every object can do, and `java.lang.Object` itself as a value.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -48,7 +49,9 @@ pub trait Object: Clone + 'static {
     /// copies are handles of one object writes it; for a value that never
     /// changes it is [`equals`](Object::equals).
     fn same(&self, other: &Self) -> bool {
-        self.equals(other)
+        let equal = self.equals(other);
+        SAME_ASKED_EQUALS.set(true);
+        equal
     }
 
     /// The object where the program has it as a `java.lang.Object`. An enum
@@ -102,6 +105,22 @@ pub trait Object: Clone + 'static {
     fn deep_equals(&self, other: &Self) -> bool {
         self.equals(other)
     }
+}
+
+thread_local! {
+    /// Whether the last `same` was that of a value: its `equals`.
+    static SAME_ASKED_EQUALS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `x == y || x.equals(y)`, the question of most collections. A value has no
+/// `==` of its own, and its `equals` is asked once: with twice at every
+/// level, a tree of records would take twice as long for each level.
+pub(super) fn same_or_equal<T: Object>(x: &T, y: &T) -> bool {
+    if T::PLAIN {
+        return x.equals(y);
+    }
+    SAME_ASKED_EQUALS.set(false);
+    x.same(y) || !SAME_ASKED_EQUALS.get() && x.equals(y)
 }
 
 macro_rules! plain_object {

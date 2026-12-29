@@ -93,7 +93,12 @@ impl Lines {
             if state.at == state.units.len() {
                 state.units.clear();
                 state.at = 0;
-                self.from.0.fetch(&mut state.units, self.size)?;
+                let read = self.from.0.fetch(&mut state.units, self.size);
+                if read.is_err() {
+                    // What came before the exception is lost.
+                    state.units.clear();
+                }
+                read?;
             }
             let first = state.units.get(state.at);
             let skip = state.skip_newline && first == Some(&NEWLINE);

@@ -151,6 +151,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         "src/jvm/buffered_reader.rs",
         include_str!("runtime_jvm/buffered_reader.rs"),
     ),
+    (
+        "src/jvm/buffered_writer.rs",
+        include_str!("runtime_jvm/buffered_writer.rs"),
+    ),
     ("src/jvm/byte.rs", include_str!("runtime_jvm/byte.rs")),
     (
         "src/jvm/character.rs",
@@ -174,6 +178,7 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     ),
     ("src/jvm/decimal.rs", include_str!("runtime_jvm/decimal.rs")),
     ("src/jvm/deque.rs", include_str!("runtime_jvm/deque.rs")),
+    ("src/jvm/disk.rs", include_str!("runtime_jvm/disk.rs")),
     ("src/jvm/double.rs", include_str!("runtime_jvm/double.rs")),
     ("src/jvm/entry.rs", include_str!("runtime_jvm/entry.rs")),
     (
@@ -191,6 +196,24 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/exceptions.rs"),
     ),
     ("src/jvm/field.rs", include_str!("runtime_jvm/field.rs")),
+    ("src/jvm/file.rs", include_str!("runtime_jvm/file.rs")),
+    (
+        "src/jvm/file_input_stream.rs",
+        include_str!("runtime_jvm/file_input_stream.rs"),
+    ),
+    (
+        "src/jvm/file_output_stream.rs",
+        include_str!("runtime_jvm/file_output_stream.rs"),
+    ),
+    (
+        "src/jvm/file_reader.rs",
+        include_str!("runtime_jvm/file_reader.rs"),
+    ),
+    (
+        "src/jvm/file_writer.rs",
+        include_str!("runtime_jvm/file_writer.rs"),
+    ),
+    ("src/jvm/files.rs", include_str!("runtime_jvm/files.rs")),
     (
         "src/jvm/fixed_list.rs",
         include_str!("runtime_jvm/fixed_list.rs"),
@@ -258,12 +281,25 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
         include_str!("runtime_jvm/optional.rs"),
     ),
     (
+        "src/jvm/output_stream.rs",
+        include_str!("runtime_jvm/output_stream.rs"),
+    ),
+    (
+        "src/jvm/output_stream_writer.rs",
+        include_str!("runtime_jvm/output_stream_writer.rs"),
+    ),
+    (
         "src/jvm/past_arrays.rs",
         include_str!("runtime_jvm/past_arrays.rs"),
     ),
+    ("src/jvm/path.rs", include_str!("runtime_jvm/path.rs")),
     (
         "src/jvm/print_stream.rs",
         include_str!("runtime_jvm/print_stream.rs"),
+    ),
+    (
+        "src/jvm/print_writer.rs",
+        include_str!("runtime_jvm/print_writer.rs"),
     ),
     (
         "src/jvm/priority_queue.rs",
@@ -292,6 +328,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     ("src/jvm/sorting.rs", include_str!("runtime_jvm/sorting.rs")),
     ("src/jvm/stack.rs", include_str!("runtime_jvm/stack.rs")),
     (
+        "src/jvm/standard_open_option.rs",
+        include_str!("runtime_jvm/standard_open_option.rs"),
+    ),
+    (
         "src/jvm/strict_math.rs",
         include_str!("runtime_jvm/strict_math.rs"),
     ),
@@ -303,6 +343,10 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     (
         "src/jvm/string_reader.rs",
         include_str!("runtime_jvm/string_reader.rs"),
+    ),
+    (
+        "src/jvm/string_writer.rs",
+        include_str!("runtime_jvm/string_writer.rs"),
     ),
     (
         "src/jvm/sub_list.rs",
@@ -327,6 +371,7 @@ pub const RUNTIME_JVM: &[(&str, &str)] = &[
     ),
     ("src/jvm/utf8.rs", include_str!("runtime_jvm/utf8.rs")),
     ("src/jvm/views.rs", include_str!("runtime_jvm/views.rs")),
+    ("src/jvm/writer.rs", include_str!("runtime_jvm/writer.rs")),
 ];
 
 /// The module of [`RUNTIME_GO`] the prompts describe only when the program
@@ -380,6 +425,7 @@ const RESERVED_MODULES: &[&str] = &[
     "py",
     "c",
     "go",
+    "jvm",
 ];
 
 /// Python files that would name a module the same as a dependency or a
@@ -3176,11 +3222,7 @@ impl Skeleton {
 
     /// The runtime files of the crate, by path.
     fn runtime_files(&self) -> Vec<(&'static str, &'static str)> {
-        if self.is_java() {
-            RUNTIME_JVM.to_vec()
-        } else {
-            self.runtime().files()
-        }
+        self.runtime().files()
     }
 
     /// Whether the prompts describe [`RUNTIME_GO_SCAN`].
@@ -3192,14 +3234,13 @@ impl Skeleton {
     /// [`Skeleton::render`] writes, and the only ones the crate check of
     /// every build takes as such (issue #101,
     /// [`crate::crate_check::Origin::Converted`]).
-    ///
-    /// The check does not know the runtime for Java yet: it holds those files
-    /// to the rules for the project's own code, which are stricter.
     pub fn runtime(&self) -> crate::crate_check::CoreRuntime {
         if self.is_c() {
             crate::crate_check::CoreRuntime::C
         } else if self.is_go() {
             crate::crate_check::CoreRuntime::Go
+        } else if self.is_java() {
+            crate::crate_check::CoreRuntime::Jvm
         } else {
             core_runtime(self.is_python())
         }

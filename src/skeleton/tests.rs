@@ -2105,7 +2105,8 @@ fn runtime_functions_that_change_files_are_the_listed_rt_names() {
 }
 
 /// The top-level module of every runtime file (`src/js.rs`, `src/py.rs`,
-/// `src/c.rs`, `src/go.rs`; not `src/py/csv.rs`) is a reserved module name,
+/// `src/c.rs`, `src/go.rs`, `src/jvm.rs`; not `src/py/csv.rs`) is a reserved
+/// module name,
 /// so no project module of any language is written at a runtime file's
 /// path (issue #99, Momus on PR #100), whichever runtimes come later.
 #[test]
@@ -2114,6 +2115,7 @@ fn every_runtime_module_name_is_reserved() {
         .into_iter()
         .chain(RUNTIME_PY.iter().map(|(path, _)| *path))
         .chain(RUNTIME_GO.iter().map(|(path, _)| *path))
+        .chain(RUNTIME_JVM.iter().map(|(path, _)| *path))
         .collect();
     let mut top = Vec::new();
     for path in paths {
@@ -2128,7 +2130,7 @@ fn every_runtime_module_name_is_reserved() {
         }
     }
     top.sort();
-    assert_eq!(top, ["c", "go", "js", "py"]);
+    assert_eq!(top, ["c", "go", "js", "jvm", "py"]);
 }
 
 /// A project module named like any language's runtime module takes the
@@ -2151,7 +2153,7 @@ fn modules_named_like_a_runtime_take_another_name() {
         ("go", "go 1.27.5", "go", "_go"),
     ] {
         let go = lang == "go";
-        let modules: Vec<serde_json::Value> = ["js", "py", "c", "go"]
+        let modules: Vec<serde_json::Value> = ["js", "py", "c", "go", "jvm"]
             .iter()
             .map(|name| {
                 if go {
@@ -2167,7 +2169,7 @@ fn modules_named_like_a_runtime_take_another_name() {
         });
         let s = generate(&Program::from_json(&program.to_string()).unwrap(), "demo");
         let names: BTreeSet<&str> = s.modules.iter().map(|m| m.name.as_str()).collect();
-        for runtime in ["js", "py", "c", "go"] {
+        for runtime in ["js", "py", "c", "go", "jvm"] {
             assert!(!names.contains(runtime), "{lang}: {names:?}");
             assert!(
                 names.contains(format!("{runtime}{suffix}").as_str()),

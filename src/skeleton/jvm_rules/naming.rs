@@ -353,7 +353,7 @@ fn modules(program: &Program) -> BTreeMap<String, String> {
     for module in &program.modules {
         let path = module.file[skipped..].trim_end_matches(".java");
         let mut name = names::module(path);
-        let reserved = RESERVED_MODULES.contains(&name.as_str()) || name == "jvm";
+        let reserved = RESERVED_MODULES.contains(&name.as_str());
         if reserved || !names::is_plain_ident(&name) {
             name.push_str("_java");
         }

@@ -32,6 +32,10 @@
 //! - A cast between integer types is Rust's `as` (`(byte) i` is `i as i8`,
 //!   `(int) c` is `c as i32`), and so is one from an integer to `double` or
 //!   `float`. From `double` or `float` it is [`to_int`] and the others.
+//! - A constructor that opens a file is `open`, not `new`:
+//!   `FileReader::open(name)?`. The functions of `Files` are in [`files`].
+//!   As in the JDK, a writer that is never closed or flushed loses the text
+//!   it still keeps.
 //! - Where the JDK's answer is not known here, the program stops with a
 //!   message (a panic, which no `catch` sees) instead of going on with
 //!   another one.
@@ -45,6 +49,7 @@ mod array_deque;
 mod array_list;
 pub mod arrays;
 mod buffered_reader;
+mod buffered_writer;
 pub mod byte;
 pub mod character;
 mod class_init;
@@ -53,6 +58,7 @@ pub mod collections;
 mod comparator;
 mod decimal;
 mod deque;
+mod disk;
 pub mod double;
 mod entry;
 mod enum_map;
@@ -61,6 +67,12 @@ pub mod enums;
 mod erased;
 mod exceptions;
 mod field;
+mod file;
+mod file_input_stream;
+mod file_output_stream;
+mod file_reader;
+mod file_writer;
+pub mod files;
 mod fixed_list;
 mod fixed_map;
 mod fixed_set;
@@ -85,8 +97,12 @@ pub mod math;
 mod object;
 pub mod objects;
 mod optional;
+mod output_stream;
+mod output_stream_writer;
 mod past_arrays;
+mod path;
 mod print_stream;
+mod print_writer;
 mod priority_queue;
 mod queue;
 mod radix;
@@ -101,10 +117,12 @@ pub mod short;
 mod sorted_set;
 mod sorting;
 mod stack;
+mod standard_open_option;
 pub mod strict_math;
 mod string;
 mod string_builder;
 mod string_reader;
+mod string_writer;
 mod sub_list;
 mod sub_map;
 pub mod system;
@@ -116,6 +134,7 @@ mod tree_map;
 mod tree_set;
 mod utf8;
 mod views;
+mod writer;
 
 #[allow(unused_imports)]
 pub use array::{Array, Initial};
@@ -126,6 +145,8 @@ pub use array_list::ArrayList;
 #[allow(unused_imports)]
 pub use buffered_reader::BufferedReader;
 #[allow(unused_imports)]
+pub use buffered_writer::BufferedWriter;
+#[allow(unused_imports)]
 pub use class_init::ClassInit;
 #[allow(unused_imports)]
 pub use collection::{Collection, ToCollection};
@@ -133,6 +154,8 @@ pub use collection::{Collection, ToCollection};
 pub use comparator::Comparator;
 #[allow(unused_imports)]
 pub use deque::Deque;
+
+pub(crate) use disk::seal_mode_caps;
 #[allow(unused_imports)]
 pub use entry::{Entry, SimpleEntry};
 #[allow(unused_imports)]
@@ -143,6 +166,16 @@ pub use enum_set::EnumSet;
 pub use enums::Enum;
 #[allow(unused_imports)]
 pub use field::{Constants, Field, Late, Static};
+#[allow(unused_imports)]
+pub use file::{File, FileName};
+#[allow(unused_imports)]
+pub use file_input_stream::FileInputStream;
+#[allow(unused_imports)]
+pub use file_output_stream::FileOutputStream;
+#[allow(unused_imports)]
+pub use file_reader::FileReader;
+#[allow(unused_imports)]
+pub use file_writer::FileWriter;
 #[allow(unused_imports)]
 pub use function::{Func0, Func1, Func2};
 #[allow(unused_imports)]
@@ -168,7 +201,15 @@ pub use object::{Object, V, Value, identity_text};
 #[allow(unused_imports)]
 pub use optional::Optional;
 #[allow(unused_imports)]
+pub use output_stream::OutputStream;
+#[allow(unused_imports)]
+pub use output_stream_writer::OutputStreamWriter;
+#[allow(unused_imports)]
+pub use path::Path;
+#[allow(unused_imports)]
 pub use print_stream::{Chars, PrintStream};
+#[allow(unused_imports)]
+pub use print_writer::{PrintTarget, PrintWriter};
 #[allow(unused_imports)]
 pub use priority_queue::PriorityQueue;
 #[allow(unused_imports)]
@@ -178,11 +219,13 @@ pub use random::Random;
 #[allow(unused_imports)]
 pub use reader::Reader;
 #[allow(unused_imports)]
-pub use scanner::Scanner;
+pub use scanner::{Scanned, Scanner};
 #[allow(unused_imports)]
 pub use set::Set;
 #[allow(unused_imports)]
 pub use stack::Stack;
+#[allow(unused_imports)]
+pub use standard_open_option::StandardOpenOption;
 #[allow(unused_imports)]
 #[cfg(test)]
 pub use string::COPIES;
@@ -193,12 +236,16 @@ pub use string_builder::StringBuilder;
 #[allow(unused_imports)]
 pub use string_reader::StringReader;
 #[allow(unused_imports)]
+pub use string_writer::StringWriter;
+#[allow(unused_imports)]
 pub use throw::{OrThrow, attempt, run_main, throw};
 pub use throwable::Throwable;
 #[allow(unused_imports)]
 pub use tree_map::{ToMap, TreeMap};
 #[allow(unused_imports)]
 pub use tree_set::TreeSet;
+#[allow(unused_imports)]
+pub use writer::Writer;
 
 /// Stops the program where the JDK goes on with an answer this runtime does
 /// not know. A panic, not an exception: the program must not catch it and
