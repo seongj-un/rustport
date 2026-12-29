@@ -13,8 +13,11 @@ import org.jetbrains.kotlin.ir.expressions.IrBranch;
 import org.jetbrains.kotlin.ir.expressions.IrConst;
 import org.jetbrains.kotlin.ir.expressions.IrExpression;
 import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression;
+import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression;
 import org.jetbrains.kotlin.ir.expressions.IrGetValue;
 import org.jetbrains.kotlin.ir.expressions.IrInstanceInitializerCall;
+import org.jetbrains.kotlin.ir.expressions.IrRichFunctionReference;
+import org.jetbrains.kotlin.ir.expressions.IrRichPropertyReference;
 import org.jetbrains.kotlin.ir.expressions.IrSetField;
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation;
 import org.jetbrains.kotlin.ir.expressions.IrVararg;
@@ -31,6 +34,29 @@ import org.jetbrains.kotlin.ir.util.IrUtilsKt;
 final class Statics {
     /** Words of the library tables that say a call may fail or run code of the program. */
     private static final Set<String> CALLS_BACK = Set.of("text", "equals", "hash", "order", "nonnull", "changes", "outside");
+
+    /**
+     * By their owner the functions of the libraries that only make a value,
+     * or keep a function they are given. Any other one may run that function,
+     * or read and write: {@code run}, {@code map}, {@code readLine}.
+     */
+    private static final Map<String, Set<String>> MAKE = Map.ofEntries(
+            Map.entry("kotlin", Set.of("to", "lazy", "emptyArray", "arrayOf", "intArrayOf", "longArrayOf", "doubleArrayOf", "floatArrayOf", "charArrayOf",
+                    "booleanArrayOf", "byteArrayOf", "shortArrayOf")),
+            Map.entry("kotlin.collections", Set.of("listOf", "listOfNotNull", "emptyList", "mutableListOf", "arrayListOf", "setOf", "setOfNotNull", "emptySet",
+                    "mutableSetOf", "linkedSetOf", "hashSetOf", "mapOf", "emptyMap", "mutableMapOf", "linkedMapOf", "hashMapOf")),
+            Map.entry("kotlin.sequences", Set.of("sequenceOf", "emptySequence")),
+            Map.entry("kotlin.random", Set.of("Random")),
+            Map.entry("kotlin.text", Set.of("trimIndent", "trimMargin", "trim", "lowercase", "uppercase", "lines", "split", "toRegex")),
+            Map.entry("java.util.List", Set.of("of")), Map.entry("java.util.Set", Set.of("of")), Map.entry("java.util.Map", Set.of("of", "entry")),
+            Map.entry("java.util.regex.Pattern", Set.of("compile")));
+    /** The same for constructors, by their class. */
+    private static final Set<String> MADE = Set.of("kotlin.Pair", "kotlin.Triple", "kotlin.text.Regex", "kotlin.collections.ArrayDeque", "kotlin.ranges.IntRange",
+            "kotlin.ranges.LongRange", "kotlin.ranges.CharRange", "java.lang.Object", "java.lang.StringBuilder", "java.lang.StringBuffer", "java.util.ArrayList",
+            "java.util.LinkedList", "java.util.ArrayDeque", "java.util.PriorityQueue", "java.util.HashMap", "java.util.LinkedHashMap", "java.util.TreeMap",
+            "java.util.HashSet", "java.util.LinkedHashSet", "java.util.TreeSet", "java.util.Random", "java.util.StringJoiner",
+            "java.util.concurrent.atomic.AtomicInteger", "java.util.concurrent.atomic.AtomicLong", "java.util.concurrent.atomic.AtomicBoolean",
+            "java.util.concurrent.atomic.AtomicReference");
 
     private record Asked(Object of, long upTo) {}
 
@@ -111,8 +137,15 @@ final class Statics {
     /** The same for an expression; its class has set the static fields up to the place {@code upTo}. */
     private boolean isPlain(Project.TypeInfo in, IrExpression tree, long upTo) {
         IrExpression at = Code.bare(tree);
-        if (at == null || at instanceof IrConst || Code.function(at) != null || Code.constant(project, at) != null) {
+        if (at == null || at instanceof IrConst || at instanceof IrFunctionExpression || Code.constant(project, at) != null) {
             return true;
+        }
+        if (at instanceof IrRichFunctionReference named) {
+            // What stands before the :: is made here.
+            return named.getBoundValues().stream().allMatch(b -> isPlain(in, b, upTo));
+        }
+        if (at instanceof IrRichPropertyReference named) {
+            return named.getBoundValues().stream().allMatch(b -> isPlain(in, b, upTo));
         }
         if (at instanceof IrGetValue read) {
             // A variable of an expression would have to be followed.
@@ -172,7 +205,8 @@ final class Statics {
             return false;
         }
         Library.Member member = project.library.method(null, called);
-        if (member == null) {
+        if (member == null || !(called instanceof IrConstructor ? MADE.contains(member.owner())
+                : MAKE.getOrDefault(member.owner(), Set.of()).contains(member.name()))) {
             return false;
         }
         List<IrExpression> args = tree.getArguments();

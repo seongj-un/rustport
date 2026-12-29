@@ -1930,6 +1930,46 @@ fun main() {
         assert!(main.lines().any(|l| l == line), "{line}\n{main}");
     }
 }
+
+/// Nobody can tell when a class of the ways with `yes` in `starts.txt` is
+/// initialised: they only make a value. The others run code, read or write,
+/// or ask what another class has now.
+#[test]
+fn a_class_that_does_something_when_it_starts_says_so() {
+    let mut files = vec![(
+        "Other.kt".to_string(),
+        "package other\n\nvar count = 1\n".to_string(),
+    )];
+    let mut main = String::from("fun main() {\n");
+    let mut expected = Vec::new();
+    for line in include_str!("fixtures/kotlin/starts.txt").lines() {
+        let (head, code) = line.split_once(": ").unwrap();
+        let (plain, name) = head.split_once(' ').unwrap();
+        files.push((
+            format!("{name}.kt"),
+            format!("package s_{name}\n\nimport other.count\n\n{code}\nfun touch() {{ }}\n"),
+        ));
+        main.push_str(&format!("    s_{name}.touch()\n"));
+        expected.push((name, plain == "yes"));
+    }
+    files.push(("Main.kt".to_string(), main + "}\n"));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let program = read_files(&files);
+    assert_eq!(unsupported(&program), []);
+    let found: Vec<_> = expected
+        .iter()
+        .map(|(name, _)| {
+            let file = format!("{name}.kt");
+            let module = program.modules.iter().find(|m| m.file == file).unwrap();
+            let mut types = module.items.iter().map(|i| i.jvm().unwrap());
+            (*name, types.find(|t| t.file).unwrap().static_plain)
+        })
+        .collect();
+    assert_eq!(found, expected);
+}
 /// After `x is String` the value is a text, whatever else `x` can be: the
 /// object that has none of its own is not shown.
 #[test]

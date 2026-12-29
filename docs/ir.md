@@ -155,6 +155,7 @@ Kotlin 프런트엔드(issue #345)는 위의 "Java 필드"를 같은 뜻으로 �
   - `kind`가 `data`: `data class`, `data object`, 값 클래스(`@JvmInline value class`). 컴파일러가 더하는 `equals`, `hashCode`, `toString`, `copy`, `component1()`은 메서드로 적지 않고, 그것들이 쓰는 필드를 `components`에 순서대로 적습니다. `toString`은 `Row(name=a, qty=1)` 모양이고, `data object`는 이름만입니다.
   - `object`: 값으로 쓰이는 `object`. 하나뿐인 객체가 정적 필드 `INSTANCE`에 있고, `static_init`에서 그 이름을 적은 마지막 단계가 만듭니다. 이름으로만 쓰이는 `object`는 멤버가 모두 정적인 클래스이고, 그런 `companion object`의 멤버는 바깥 클래스의 정적 멤버입니다.
   - `lambda`: 람다나 함수 참조가 객체가 되는 인터페이스(`fun interface`).
+  - `static_plain`: 표준 라이브러리의 호출은 값을 만들거나 받은 함수를 담아 두기만 하는 것(`listOf(1, 2)`, `lazy { .. }`)일 때만 참입니다. 람다를 그 자리에서 돌리는 것(`run`, `map`, `buildString`)과 읽고 쓰는 것이 있으면 거짓입니다.
   - `captures`의 `changed`: 가져다 쓰는 지역 `var`를 객체가 만들어진 뒤에 어느 한쪽이 바꾸고, 둘 다 그 값을 봅니다.
 - 메서드의 `jvm`
   - `property`(`name`, `kind`): 프로퍼티의 접근자(`getArea()`는 `{"name": "area", "kind": "get"}`). 접근자를 따로 쓰지 않은 프로퍼티는 필드만 적습니다. 그 접근자가 재정의하거나 재정의되거나 추상이면 `implicit`으로 적습니다.
