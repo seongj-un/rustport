@@ -28,6 +28,8 @@ import javax.lang.model.type.TypeVariable;
 final class SamePlace {
     /** Values given to names, and steps to find those: without an end they could be the square of the program. */
     private static final int MOST_GIVEN = 1_000_000;
+    /** The nodes of all of those: a type with many arguments has one for each. */
+    private static final int MOST_LINKED = 4_000_000;
     private static final int MOST_STEPS = 200_000_000;
 
     /** Nodes of which each is asked for once: a new question costs nothing, however many nodes there are. */
@@ -87,6 +89,7 @@ final class SamePlace {
     /** Set once all is read. */
     private Shapes.Shape none;
     private int given;
+    private int linked;
     private long steps;
 
     SamePlace(Shapes shapes, Graph graph) {
@@ -186,7 +189,7 @@ final class SamePlace {
     }
 
     private boolean isTooMuch() {
-        return given > MOST_GIVEN || steps > MOST_STEPS;
+        return given > MOST_GIVEN || linked > MOST_LINKED || steps > MOST_STEPS;
     }
 
     /** One value given to a place that holds others may give those a new name: then there is another round. */
@@ -286,6 +289,7 @@ final class SamePlace {
         }
         given++;
         if (shapes.mayBe(value, name)) {
+            linked += Math.max(value.size(), name.size());
             shapes.flow(value, name);
         }
     }

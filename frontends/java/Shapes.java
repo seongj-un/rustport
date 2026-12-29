@@ -52,6 +52,15 @@ final class Shapes {
         Shape element() {
             return args[0];
         }
+
+        /** How many nodes it has. */
+        int size() {
+            int all = 1;
+            for (Shape arg : args) {
+                all += arg.size();
+            }
+            return all;
+        }
     }
 
     /**

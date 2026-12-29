@@ -2664,6 +2664,27 @@ fn a_shared_array_with_far_too_many_values_is_listed_too() {
     assert_eq!(unsupported(&program), [(0, why)]);
 }
 
+/// So is one with fewer values whose types have many arguments: each of those
+/// goes to each name too.
+#[test]
+fn a_shared_array_with_values_of_large_types_is_listed_too() {
+    let mut text = String::from(
+        "public class Main {\n    static class P<A, B> { }\n    static void put(Object[] all) { }\n",
+    );
+    for i in 0..450 {
+        let ty = (0..5).fold(format!("B{i}"), |ty, _| format!("P<{ty}, {ty}>"));
+        writeln!(
+            text,
+            "    static class B{i} {{ }}\n    static void f{i}({ty}[] a, {ty} v) {{ a[0] = v; put(a); }}"
+        )
+        .unwrap();
+    }
+    text.push_str("    public static void main(String[] args) { }\n}\n");
+    let program = read_files(&[("Main.java", &text)]);
+    let why = "too many values in containers that have several types";
+    assert_eq!(unsupported(&program), [(0, why)]);
+}
+
 /// Its own text is not made of what it holds, and nothing comes out of a
 /// `Comparable<Person>`: a printer of any value is no stop for them.
 #[test]
