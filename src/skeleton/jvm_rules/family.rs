@@ -96,7 +96,7 @@ impl<'p> Gen<'p> {
             );
         }
         let equals = match self.special(id, "equals(java.lang.Object)") {
-            Some(at) => self.closed_call(id, at, &self.other(id, at)),
+            Some(at) => self.closed_call(id, at, &self.other(id, "", at)),
             None => "self.to_v().equals(&other.to_v())".into(),
         };
         let _ = write!(
@@ -106,7 +106,7 @@ impl<'p> Gen<'p> {
             indented(&arms(&|_| "x.to_v()".into()), 8),
         );
         if let Some(at) = self.comparison(id) {
-            let call = self.closed_call(id, at, &self.other(id, at));
+            let call = self.closed_call(id, at, &self.other(id, "", at));
             let _ = write!(
                 text,
                 "\n    fn compare_to(&self, other: &Self) -> Option<i32> {{\n        Some({call})\n    }}\n"

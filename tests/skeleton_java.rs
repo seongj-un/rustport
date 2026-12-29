@@ -5238,6 +5238,67 @@ public class Main {
     assert_eq!(made.stops(), expected);
 }
 
+/// The same for classes that have objects of their own and others below them.
+#[test]
+fn a_class_with_others_below_it_is_compared_where_null_can_be() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static class Base implements Comparable<Base> {
+        final int n;
+        Base(int n) { this.n = n; }
+        @Override public int compareTo(Base o) { return o == null ? 1 : n - o.n; }
+    }
+    static class Sub extends Base {
+        Sub(int n) { super(n); }
+    }
+    static class Low extends Sub {
+        Low(int n) { super(n); }
+    }
+    public static void main(String[] args) {
+        List<Base> all = new ArrayList<>(List.of(new Low(5), new Base(1), new Sub(3)));
+        Collections.sort(all);
+        for (Base one : all) System.out.print(one.n + " ");
+        Map<String, Base> map = new HashMap<>();
+        map.put("a", new Sub(7));
+        System.out.println(new Base(2).compareTo(map.get("b")) + " " + new Base(2).compareTo(map.get("a")));
+        List<Sub> subs = new ArrayList<>(List.of(new Low(6), new Sub(4)));
+        Collections.sort(subs);
+        System.out.println(subs.get(0).n + " " + subs.get(0).compareTo(new Base(9)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let all: jvm::List<Base> = jvm::ArrayList::from(&jvm::List::of([Low::new(5).into(), Base::new(1), Sub::new(3).into()]));
+jvm::collections::sort(&all);
+for one in &all { jvm::system::out_print(&jvm::concat!(one.n, " ")); }
+let map: jvm::Map<jvm::JString, Base> = jvm::HashMap::new();
+map.put("a".into(), Sub::new(7).into());
+let two = Base::new(2);
+jvm::system::out_println(&jvm::concat!(two.compare_to(&map.get(&"b".into())), " ", two.compare_to(&map.get(&"a".into()))));
+let subs: jvm::List<Sub> = jvm::ArrayList::from(&jvm::List::of([Low::new(6).into(), Sub::new(4)]));
+jvm::collections::sort(&subs);
+jvm::system::out_println(&jvm::concat!(subs.at(0).n, " ", subs.at(0).compare_to(&Some(Base::new(9)))));"#,
+        ),
+        ("BaseFields::new", "BaseFields { n }"),
+        (
+            "Base::compare_to",
+            "o.as_ref().map_or(1, |o| self.n - o.n)",
+        ),
+        ("SubFields::new", "SubFields { base: BaseFields::new(n) }"),
+        (
+            "Low::new",
+            "Low(Rc::new(LowFields { base: SubFields::new(n) }))",
+        ),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "1 3 5 1 -5\n4 -5\n");
+}
+
 /// An object that other code has when its constructor ends in an exception stays
 /// as far as it came.
 #[test]
