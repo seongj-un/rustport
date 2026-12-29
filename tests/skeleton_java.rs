@@ -5735,6 +5735,43 @@ match done {
     assert_eq!(printed, "2, not Comparable, not Comparable\n");
 }
 
+/// In the body of an enum constant `super` is the enum, with the code that it
+/// has itself or from an interface.
+#[test]
+fn a_constant_with_a_body_calls_the_code_of_its_enum() {
+    let made = Made::good(
+        r#"
+public class Main {
+    interface Named { default String text() { return "n"; } }
+    enum Op implements Named {
+        ADD { @Override public String text() { return "a" + super.text(); } },
+        SUB
+    }
+    enum Own implements Named {
+        ONE { @Override public String text() { return "1" + super.text(); } },
+        TWO;
+        @Override public String text() { return "o" + Named.super.text(); }
+    }
+    public static void main(String[] args) {
+        System.out.println(Op.ADD.text() + Op.SUB.text() + " " + Own.ONE.text() + Own.TWO.text());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"jvm::system::out_println(&jvm::concat!(Op::Add.text(), Op::Sub.text(), " ", Own::One.text(), Own::Two.text()));"#,
+        ),
+        ("Named::named_text", r#""n".into()"#),
+        ("Op::add_text", r#"jvm::concat!("a", self.super_text())"#),
+        ("Own::one_text", r#"jvm::concat!("1", self.super_text())"#),
+        ("Own::own_text", r#"jvm::concat!("o", self.named_super_text())"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "ann 1onon\n");
+}
+
 /// `equals(Q)` alone is not the `equals` that an `Option` has too, and
 /// `is_some` would say something else of one.
 #[test]

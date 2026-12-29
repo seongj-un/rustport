@@ -705,8 +705,13 @@ impl<'p> Gen<'p> {
             let interface = self.decls.super_interface(id, name)?;
             let there = interface.and_then(|i| self.decls.group_in(i, signature));
             let group = there.unwrap_or(own);
-            // The plain `super` is the superclass and never an interface.
-            let above = interface.or_else(|| self.decls.superclass(id));
+            // The plain `super` is the superclass and never an interface. In
+            // the body of an enum constant it is the enum, which has that code.
+            let class = match self.decls[id].jvm.kind {
+                JvmKind::Enum => Some(id),
+                _ => self.decls.superclass(id),
+            };
+            let above = interface.or(class);
             let code = above.and_then(|a| self.decls.implementation(a, group));
             calls.extend(code.map(|code| (interface, code)));
         }
