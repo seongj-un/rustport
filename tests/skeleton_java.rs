@@ -4131,6 +4131,80 @@ fn static_fields_and_methods_take_time_in_proportion() {
     panic!("{took:?}");
 }
 
+/// Four times as many methods whose names are one, and records in a line, take
+/// less than eight times as long.
+#[test]
+fn names_and_records_take_time_in_proportion() {
+    let program = |body: String| {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "public class Main {{\n{body}    public static void main(String[] args) {{ }}\n}}\n"
+        );
+        fs::write(dir.path().join("Main.java"), source).unwrap();
+        extract_java(dir.path()).unwrap()
+    };
+    // `f(C1.X)` and `f(C2.X)` are `f_x` and `f_x2`.
+    let names = |count: usize| {
+        let one = |i| {
+            format!(
+                "    static class C{i} {{ static class X {{ }} }}\n    static void f(C{i}.X x) {{ }}\n"
+            )
+        };
+        program((0..count).map(one).collect())
+    };
+    let records = |count: usize| {
+        let one = |i| format!("    record R{i}(R{} in) {{ }}\n", i - 1);
+        program(format!(
+            "    record R0(int x) {{ }}\n{}",
+            (1..count).map(one).collect::<String>()
+        ))
+    };
+    for programs in [[names(400), names(1600)], [records(500), records(2000)]] {
+        let mut took = [f64::MAX; 2];
+        for _ in 0..5 {
+            for (program, fastest) in programs.iter().zip(&mut took) {
+                let started = Instant::now();
+                let made = skeleton::generate(program, "probe");
+                *fastest = fastest.min(started.elapsed().as_secs_f64());
+                assert!(!made.slots.is_empty());
+            }
+            if took[1] < 8.0 * took[0] {
+                break;
+            }
+        }
+        assert!(took[1] < 8.0 * took[0], "{took:?}");
+    }
+}
+
+/// Interfaces that meet again at each of eleven steps are gone past once: four
+/// ways at each are four million.
+#[test]
+fn interfaces_that_meet_again_are_walked_once() {
+    let steps = |count: usize| {
+        let mut body = String::from("    interface I0 { int f(); }\n");
+        for i in 1..=count {
+            for way in ["A", "B", "C", "D"] {
+                body += &format!("    interface {way}{i} extends I{} {{ }}\n", i - 1);
+            }
+            body += &format!("    interface I{i} extends A{i}, B{i}, C{i}, D{i} {{ }}\n");
+        }
+        Made::from(&format!(
+            "public class Main {{\n{body}    record Low(int f) implements I{count} {{ }}\n    public static void main(String[] args) {{ new Low(1).f(); }}\n}}\n"
+        ))
+    };
+    let took = |count: usize| {
+        let program = steps(count).program;
+        let once = || {
+            let started = Instant::now();
+            assert!(!skeleton::generate(&program, "probe").slots.is_empty());
+            started.elapsed().as_secs_f64()
+        };
+        (0..3).map(|_| once()).fold(f64::MAX, f64::min)
+    };
+    let took = [took(5), took(11)];
+    assert!(took[1] < 40.0 * took[0], "{took:?}");
+}
+
 /// Whether a name is always that of an array is found once: a cast of each
 /// of four times as many takes less than eight times as long.
 #[test]

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{JvmKind, Program, Type};
 
-use super::super::names::{self, Given};
+use super::super::names::{self, Given, Numbers};
 use super::super::{RESERVED_MODULES, types::RESERVED_TYPE_NAMES};
 use super::decls::{Decls, Form, Id};
 use super::source::Kind;
@@ -210,7 +210,14 @@ impl Names {
         }
         let mut taken: BTreeMap<(usize, String), &str> = BTreeMap::new();
         let mut rust: BTreeMap<usize, String> = BTreeMap::new();
+        let mut numbers: Numbers<usize> = Numbers::default();
+        let mut given: BTreeMap<(usize, &str), String> = BTreeMap::new();
         for (group, (family, java, signature)) in &groups {
+            // The same signature again is the same name.
+            if let Some(name) = given.get(&(*family, *signature)) {
+                rust.insert(*group, name.clone());
+                continue;
+            }
             let overloaded = signatures[&(*family, *java)].len() > 1;
             let name = method(java, overloaded.then_some(signature));
             let free = |n: &str| {
@@ -218,8 +225,9 @@ impl Names {
                     .get(&(*family, n.to_string()))
                     .is_some_and(|s| s != signature)
             };
-            let name = names::unique(name, free);
+            let name = numbers.unique(name, *family, free);
             taken.insert((*family, name.clone()), signature);
+            given.insert((*family, signature), name.clone());
             rust.insert(*group, name);
         }
         self.methods = decls
