@@ -2656,7 +2656,10 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     ) -> Result<RTy, String> {
         let shape: Vec<String> = fields
             .iter()
-            .map(|f| format!("{}{}:{:?}", f.name, if f.optional { "?" } else { "" }, f.ty))
+            .map(|f| {
+                let optional = if f.optional { "?" } else { "" };
+                format!("{}{optional}:{:?}", part_name(&f.name), f.ty)
+            })
             .collect();
         let shape = shape.join(",");
         let key = (module.to_string(), format!("struct:{hint}:{shape}"));
@@ -2679,6 +2682,27 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         self.t().anon.insert(key, (ty.clone(), used));
         Ok(ty)
     }
+}
+
+/// The name of a field in the text an unnamed object type is told apart by
+/// ([`Pass::anonymous_struct`]): `name:type`, `name?:type` for an optional
+/// one, with `,` between two. Those three letters in a name get a `\` in
+/// front, and so does a `\`: the one field `"a:String,b": number` read as
+/// the two fields `a: string; b: number`, and at a place of the same name
+/// took the struct declared for them (issue #170).
+fn part_name(name: &str) -> std::borrow::Cow<'_, str> {
+    const MARKS: [char; 4] = [':', ',', '?', '\\'];
+    if !name.contains(MARKS) {
+        return name.into();
+    }
+    let mut escaped = String::with_capacity(name.len() + 2);
+    for c in name.chars() {
+        if MARKS.contains(&c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped.into()
 }
 
 /// How many bytes of the program's text a reason shows at its end, so that
