@@ -5299,6 +5299,78 @@ jvm::system::out_println(&jvm::concat!(subs.at(0).n, " ", subs.at(0).compare_to(
     assert_eq!(printed, "1 3 5 1 -5\n4 -5\n");
 }
 
+/// A number and an enum constant are given as they are, and looked at where
+/// the method has a type parameter in their place.
+#[test]
+fn a_number_or_a_constant_can_stand_for_a_type_parameter() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    enum Color { RED, BLUE }
+    interface Typed<T> { String who(T x); default String twice(T x, int n) { return who(x) + n; } }
+    static class Num implements Typed<Integer> { public String who(Integer x) { return "num" + x; } }
+    static class Paint implements Typed<Color> { public String who(Color x) { return "paint" + x; } }
+    static class Maybe implements Typed<Integer> { public String who(Integer x) { return x == null ? "none" : "maybe" + x; } }
+    interface Whole extends Typed<Integer> { }
+    static class More implements Whole {
+        public String who(Integer x) { return "more" + x; }
+        @Override public String twice(Integer x, int n) { return "twice" + x + n; }
+    }
+    static class Base { public String who(Integer x) { return "base" + x; } }
+    static class Below extends Base implements Typed<Integer> { }
+    static String ask(Typed<Integer> t, int n) { return t.who(n) + t.twice(n, 2); }
+    public static void main(String[] args) {
+        Map<String, Integer> map = new HashMap<>();
+        System.out.println(ask(new Num(), 1) + ask(new Maybe(), 2) + ask(new More(), 3) + ask(new Below(), 4));
+        System.out.println(new Maybe().who(map.get("k")) + new Num().who(5));
+        Typed<Color> paint = new Paint();
+        Whole whole = new More();
+        System.out.println(paint.who(Color.RED) + new Paint().twice(Color.BLUE, 1) + whole.who(6));
+        Whole made = x -> "made" + x;
+        System.out.println(made.who(7) + ask(made, 8));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let map: jvm::Map<jvm::JString, i32> = jvm::HashMap::new();
+let ask = |t: Typed<Option<i32>>, n: i32| Main::ask(&t, n);
+let more = || More::new();
+jvm::system::out_println(&jvm::concat!(ask(Num::new().into(), 1), ask(Maybe::new().into(), 2), ask(more().into(), 3), ask(Below::new().into(), 4)));
+jvm::system::out_println(&jvm::concat!(Maybe::new().who_object(map.get(&"k".into())), Num::new().who_object(Some(5))));
+let (paint, whole): (Typed<Color>, Whole) = (Paint::new().into(), more().into());
+jvm::system::out_println(&jvm::concat!(paint.who_object(&Color::Red), Paint::new().twice(&Color::Blue, 1), whole.who_object(&Some(6))));
+let made = Whole::from_fn(|x| jvm::concat!("made", *x));
+jvm::system::out_println(&jvm::concat!(made.who_object(&Some(7)), ask(made.clone().into(), 8)));"#,
+        ),
+        (
+            "Main::ask",
+            "jvm::concat!(t.who_object(&Some(n)), t.twice(&Some(n), 2))",
+        ),
+        (
+            "Typed::typed_twice",
+            "jvm::concat!(self.who_object(x), n)",
+        ),
+        ("Num::who_object", r#"jvm::concat!("num", x)"#),
+        ("Paint::who_object", r#"jvm::concat!("paint", x)"#),
+        (
+            "Maybe::who_object",
+            r#"x.map_or("none".into(), |x| jvm::concat!("maybe", x))"#,
+        ),
+        ("More::who_object", r#"jvm::concat!("more", x)"#),
+        ("More::twice", r#"jvm::concat!("twice", x, n)"#),
+        ("Base::who_integer", r#"jvm::concat!("base", x)"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        "num1num12maybe2maybe22more3twice32base4base42\nnonenum5\npaintREDpaintBLUE1more6\nmade7made8made82\n"
+    );
+}
+
 /// `equals(Q)` alone is not the `equals` that an `Option` has too, and
 /// `is_some` would say something else of one.
 #[test]

@@ -45,7 +45,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - null이 올 수 있는 자리만 `Option<T>`입니다. IR의 `jvm_nullable`이 정하고, 없으면 `T`입니다.
 - 인자는 `Copy`이면 값, 아니면 `&T`입니다. 생성자의 인자는 담아 두는 것이라 값입니다. 돌려주는 것은 값입니다.
 - 예외가 밖으로 나갈 수 있는 함수(IR의 `raises`)는 `Result<T, jvm::Throwable>`을 돌려줍니다. 프로그램의 어떤 코드도 잡지 않는 것(`traps`)뿐이면 `T`를 그대로 돌려주고, 본문이 그 자리에서 `.or_throw()`로 끝냅니다.
-- 제네릭의 매개변수는 `T: jvm::Object`입니다. 타입 인자에 null이 올 수 있으면 그 자리가 `Option`입니다(`Maker<Option<jvm::JString>>`). 이때 제네릭 타입의 `T?`는 `Option` 안의 `Option`이 되는데, 런타임의 `equals`, `is_null`, 글로 바꾸기는 둘을 같은 null로 봅니다.
+- 제네릭의 매개변수는 `T: jvm::Object`입니다. 타입 인자에 null이 올 수 있으면 그 자리가 `Option`입니다(`Maker<Option<jvm::JString>>`). 이때 제네릭 타입의 `T?`는 `Option` 안의 `Option`이 되는데, 런타임의 `equals`, `is_null`, 글로 바꾸기는 둘을 같은 null로 봅니다. `T`로 받는 인자는 숫자나 열거형이어도 빌려 받습니다: `Typed<Integer>`의 `who(T)`는 `who(&5)`이고, 그것을 구현한 클래스의 `who(Integer)`는 `who(5)`입니다.
 
 ### 클래스와 레코드
 

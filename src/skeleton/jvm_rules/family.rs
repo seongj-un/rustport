@@ -15,7 +15,7 @@ use crate::skeleton::names;
 
 use super::decls::{Form, Id, Leaf, has, substitute};
 use super::items::{indented, matching};
-use super::types::{Sig, angle};
+use super::types::{Sig, Types, angle};
 use super::{Gen, Put};
 
 /// A class behind a [`Form::Closed`] type.
@@ -381,17 +381,8 @@ impl<'p> Gen<'p> {
             };
             return Ok(Seen { name, sig, returns });
         };
-        let mut f: Function = f.clone();
-        for p in &mut f.params {
-            p.ty = with(&p.ty);
-        }
-        f.returns = with(&f.returns);
-        let sig = types.signature(&f, false, None, Vec::new())?;
-        Ok(Seen {
-            name,
-            sig,
-            returns: f.returns,
-        })
+        let (sig, returns) = with_types(&types, f, &with)?;
+        Ok(Seen { name, sig, returns })
     }
 
     /// The name of the function with the method's own code: a longer one
@@ -645,17 +636,9 @@ impl<'p> Gen<'p> {
         let m = &self.decls[at.0].methods[at.1];
         let above = self.decls.args_above(leaf, at.0).unwrap_or_default();
         if let Some(f) = m.func {
-            let mut f: Function = f.clone();
-            for p in &mut f.params {
-                p.ty = with(&substitute(&p.ty, self.decls[at.0].type_params(), &above));
-            }
-            f.returns = with(&substitute(
-                &f.returns,
-                self.decls[at.0].type_params(),
-                &above,
-            ));
-            seen.sig = types.signature(&f, false, None, Vec::new())?;
-            seen.returns = f.returns;
+            let params = self.decls[at.0].type_params();
+            let with = |ty: &Type| with(&substitute(ty, params, &above));
+            (seen.sig, seen.returns) = with_types(&types, f, &with)?;
         } else {
             seen.returns = with(&seen.returns);
             seen.sig.returns = types.owned(&seen.returns)?;
@@ -968,17 +951,8 @@ impl<'p> Gen<'p> {
             };
             return Ok(Seen { name, sig, returns });
         };
-        let mut f: Function = f.clone();
-        for p in &mut f.params {
-            p.ty = with(&p.ty);
-        }
-        f.returns = with(&f.returns);
-        let sig = types.signature(&f, false, None, Vec::new())?;
-        Ok(Seen {
-            name,
-            sig,
-            returns: f.returns,
-        })
+        let (sig, returns) = with_types(&types, f, &with)?;
+        Ok(Seen { name, sig, returns })
     }
 
     /// The handle of a lambda for the functional interface `id`, whose one
@@ -1038,6 +1012,33 @@ impl<'p> Gen<'p> {
     }
 }
 
+/// The signature of `f`, and what it gives, where `with` says what its types
+/// are there. A parameter of the type `T` is a `&T` where the method is
+/// declared, so it is a `&i32` for an `Integer`.
+fn with_types(
+    types: &Types,
+    f: &Function,
+    with: &dyn Fn(&Type) -> Type,
+) -> Result<(Sig, Type), String> {
+    let is_param = |ty: &Type| match ty {
+        Type::JvmNullable { target } => matches!(**target, Type::TypeParam { .. }),
+        ty => matches!(ty, Type::TypeParam { .. }),
+    };
+    let looked_at: Vec<bool> = f.params.iter().map(|p| is_param(&p.ty)).collect();
+    let mut f = f.clone();
+    for p in &mut f.params {
+        p.ty = with(&p.ty);
+    }
+    f.returns = with(&f.returns);
+    let mut sig = types.signature(&f, false, None, Vec::new())?;
+    for ((_, text), looked_at) in sig.params.iter_mut().zip(looked_at) {
+        if looked_at && !text.starts_with('&') {
+            text.insert(0, '&');
+        }
+    }
+    Ok((sig, f.returns))
+}
+
 /// The parameter `name`, whose type is written `have`, for one written
 /// `want`.
 pub(super) fn argument(name: &str, have: &str, want: &str) -> Result<String, String> {
@@ -1071,11 +1072,12 @@ pub(super) fn argument(name: &str, have: &str, want: &str) -> Result<String, Str
         (None, None) => match optional(want) {
             Some(inner) if inner == have => Ok(format!("Some({name})")),
             _ => Err(format!(
-                "a method whose parameter {name} is a {have} for one whose is a {want}"
+                "a method whose parameter {} is a {have} for one whose is a {want}",
+                name.trim_start_matches('*')
             )),
         },
-        _ => Err(format!(
-            "a method whose parameter {name} is a {have} for one whose is a {want}"
-        )),
+        // A number is one itself but where it stands for a type parameter.
+        (Some(have), None) => argument(&format!("*{name}"), have, want),
+        (None, Some(want)) => Ok(format!("&{}", argument(name, have, want)?)),
     }
 }
