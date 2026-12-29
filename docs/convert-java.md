@@ -107,7 +107,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
   - 이름이 같고 인자의 타입만 다른 것은 표에 하나씩 적습니다(`write(int)`는 `write`, `write(String)`은 `write_text`, `write(byte[])`는 `write_bytes`). 적지 않은 것은 이름만으로 찾습니다. 파일이나 폴더를 만드는 멤버는 함수의 이름이 `rt_`로 시작해서 모두 적습니다.
   - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
-- `Locale.ROOT`, `US`, `ENGLISH`가 아닌 로캘. 이 셋은 `printf`와 `format`의 결과가 로캘이 없을 때와 같아서 규칙이 빼고, 다른 로캘(`Locale.GERMANY`, `Locale.getDefault()`, 매개변수로 받은 `Locale`)은 소수점과 자릿점이 달라질 수 있어 멈춥니다. 문자 집합도 `StandardCharsets.UTF_8`만 받습니다.
+- `Locale.ROOT`, `US`, `ENGLISH`가 아닌 로캘. 이 셋은 `printf`와 `format`의 결과가 로캘이 없을 때와 같아서 규칙이 빼고, 다른 로캘(`Locale.GERMANY`, `Locale.getDefault()`, 매개변수로 받은 `Locale`)은 소수점과 자릿점이 달라질 수 있어 멈춥니다. 문자 집합도 `StandardCharsets.UTF_8`만 받습니다. `Charset` 타입의 필드, 매개변수, 레코드의 칸, 반환값은 값이 `UTF_8`이어도 멈춥니다(`the JVM runtime has no java.nio.charset.Charset`). 메서드 안의 변수에 담는 것은 괜찮습니다.
 - 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴의 값을 모르면 프런트엔드가 `regular expression outside the v1 range`로 멈춥니다.
 - 실행마다 달라지는 값: 씨앗 없는 `new Random()`, `Math.random()`, 지금 시각. 출력이 실행마다 달라 똑같이 실행되는지 확인할 수 없습니다. 씨앗을 주거나(`new Random(42L)`) 인자로 받게 고치면 됩니다.
 - `StackOverflowError`, `OutOfMemoryError`, `VirtualMachineError`를 잡는 `catch`. Rust에서는 스택이 넘치거나 메모리가 모자라면 잡을 수 없이 끝납니다.
