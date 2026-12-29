@@ -1,0 +1,61 @@
+list_of_checked List<String> NullPointerException: fun out(): List<String> = listOf(none()!!)
+list_of_value List<String> NullPointerException: fun out(): List<String> { val s: String = none(); return listOf(s) }
+returned String NullPointerException: fun out(): String = none()
+parameter String NullPointerException: fun taken(s: String): String = s; fun out(): String = taken(none())
+parameter_of_read String NullPointerException: fun all(): List<String> = listOf(none()); fun taken(s: String): String = s; fun out(): String = taken(all()[0])
+parameter_of_any String NullPointerException: fun <T : Any> taken(t: T): T = t; fun out(): String = taken(none())
+parameter_of_class Name NullPointerException: class Name(val s: String); fun out(): Name = Name(none())
+asked_of_read i32 NullPointerException: fun all(): List<String> = listOf(none()); fun out(): Int = all()[0].length
+asked_in_lambda List<Box(i32)> NullPointerException: fun all(): List<String> = listOf(none()); fun out(): List<Int> = all().map { it.length }
+asked_of_box i32 NullPointerException: fun made(): Box<String> = Box(none()); fun out(): Int = made().held.length
+or_else String: fun out(): String = none() ?: "a"
+list_or_else List<String>: fun out(): List<String> = listOf(none() ?: "a")
+list_not_null List<String>: fun out(): List<String> = listOf(none()).filterNotNull()
+list_of_not_null List<String>: fun out(): List<String> = listOfNotNull(none())
+list_mapped_not_null List<String>: fun out(): List<String> = listOf("A").mapNotNull { System.getenv(it) }
+list_asked List<String>: fun out(): List<String> { val s = none(); return if (s != null) listOf(s) else listOf() }
+list_let List<String>?: fun out(): List<String>? = none()?.let { listOf(it) }
+nullable_not_null List<String>: fun all(): List<String?> = listOf(null, "a"); fun out(): List<String> = all().filterNotNull()
+nullable_or_else List<String>: fun all(): List<String?> = listOf(null, "a"); fun out(): List<String> = all().map { it ?: "b" }
+nullable_mapped List<String>: fun all(): List<String?> = listOf(null, "a"); fun out(): List<String> = all().mapNotNull { it }
+nullable_asked List<String>: fun found(s: String?): List<String> = if (s == null) listOf() else listOf(s); fun out(): List<String> = found(null) + found("a")
+nullable_when String: fun shown(s: String?): String = when (s) { null -> "none"; else -> s }; fun out(): String = shown(null)
+nullable_returned String: fun shown(s: String?): String { if (s == null) return "none"; return s }; fun out(): String = shown(null)
+nullable_kept Name: class Name(val s: String); fun named(s: String?): Name { val n = s ?: "none"; return Name(n) }; fun out(): Name = named(null)
+nullable_found Name: class Name(val s: String); fun out(): Name { val all = HashMap<String, Name>(); return all["a"] ?: Name("b") }
+nullable_found_first Name: class Name(val s: String); fun all(): List<Name?> = listOf(null, Name("a")); fun out(): Name = all().firstOrNull { it != null } ?: Name("b")
+nullable_node_asked Node: class Node(val n: Int, var next: Node?); fun last(first: Node): Node { var at: Node = first; while (true) { val next = at.next ?: return at; at = next } }; fun out(): Node = last(Node(1, null))
+two_boxes Box<String>: fun out(): Box<String> { println(Box(none()).held); return Box("a") }
+two_lists List<String>: fun <T> wrapped(t: T): List<T> = listOf(t); fun out(): List<String> { println(wrapped(none())); return wrapped("a") }
+cast String NullPointerException: fun out(): String = none() as String
+cast_of_read String NullPointerException: fun all(): List<String> = listOf(none()); fun out(): String = all()[0] as String
+cast_of_any String NullPointerException: fun all(): List<Any> = listOf(none()); fun out(): String = all()[0] as String
+asked_for_null i32 NullPointerException: fun all(): List<String> = listOf(none()); fun out(): Int = all()[0]!!.length
+receiver String NullPointerException: fun String.own(): String = this; fun out(): String = none().own()
+receiver_of_read String NullPointerException: fun all(): List<String> = listOf(none()); fun String.own(): String = this; fun out(): String = all()[0].own()
+library_of_read String NullPointerException: fun all(): List<String> = listOf(none()); fun out(): String = all()[0].repeat(2)
+property_set String NullPointerException: class Kept(var s: String); fun out(): String { val k = Kept("a"); k.s = none(); return k.s }
+property_set_of_read String NullPointerException: fun all(): List<String> = listOf(none()); class Kept(var s: String); fun out(): String { val k = Kept("a"); k.s = all()[0]; return k.s }
+constructor_of_read Kept NullPointerException: fun all(): List<String> = listOf(none()); class Kept(val s: String); fun out(): Kept = Kept(all()[0])
+list_built List<String> NullPointerException: fun out(): List<String> = buildList { add(none()) }
+array_made String[] NullPointerException: fun out(): Array<String> = Array(1) { none() }
+map_of_keys Map<String, String> NullPointerException: fun out(): Map<String, String> = listOf("a").associateBy { none() }
+map_grouped Map<String, List<String>> NullPointerException: fun out(): Map<String, List<String>> = listOf("a").groupBy { none() }
+box_changed Slot<String> NullPointerException: class Slot<T>(var held: T); fun out(): Slot<String> { val s = Slot("a"); s.held = none(); return s }
+box_filled Bag<String> NullPointerException: class Bag<T> { val all = ArrayList<T>(); fun put(t: T) { all.add(t) } }; fun out(): Bag<String> { val b = Bag<String>(); b.put(none()); return b }
+lambda_parameter String NullPointerException: fun all(): List<String> = listOf(none()); fun out(): String { val taken = { s: String -> s }; return taken(all()[0]) }
+lambda_result String NullPointerException: fun out(): String { val made: () -> String = { none() }; return made() }
+lambda_kept List<String> NullPointerException: fun all(): List<String> = listOf(none()); fun out(): List<String> { val same: (String) -> String = { it }; return all().map(same) }
+lambda_of_sequence List<String> NullPointerException: fun all(): List<String> = listOf(none()); fun out(): List<String> = all().asSequence().map { it }.toList()
+lambda_of_join String NullPointerException: fun all(): List<String> = listOf(none()); fun out(): String = all().joinToString { it }
+lambda_of_order List<String?> NullPointerException: fun all(): List<String> = listOf(none(), none()); fun out(): List<String> = all().sortedWith { a, b -> a.length - b.length }
+set_of_open String NullPointerException: fun all(): List<String> = listOf(none()); open class Kept { open var s: String = "a"; fun set(): String { s = all()[0]; return s } }; fun out(): String = Kept().set()
+set_from_nested String NullPointerException: fun all(): List<String> = listOf(none()); class Kept { var s: String = "a"; class In { fun set(k: Kept): String { k.s = all()[0]; return k.s } } }; fun out(): String = Kept.In().set(Kept())
+set_from_inner String NullPointerException: fun all(): List<String> = listOf(none()); class Kept { var s: String = "a"; inner class In { fun set(): String { s = all()[0]; return s } } }; fun out(): String = Kept().In().set()
+set_from_object String NullPointerException: fun all(): List<String> = listOf(none()); interface R { fun go() }; class Kept { var s: String = "a"; fun set(): String { val r = object : R { override fun go() { s = all()[0] } }; r.go(); return s } }; fun out(): String = Kept().set()
+set_in_companion String NullPointerException: fun all(): List<String> = listOf(none()); class Kept { var s: String = "a"; companion object { fun set(k: Kept): String { k.s = all()[0]; return k.s } } }; fun out(): String = Kept.set(Kept())
+set_of_object_outside String NullPointerException: fun all(): List<String> = listOf(none()); object Kept { var s: String = "a" }; fun out(): String { Kept.s = all()[0]; return Kept.s }
+set_from_below String NullPointerException: fun all(): List<String> = listOf(none()); open class Up { var s: String = "a" }; class Low : Up() { fun set(): String { s = all()[0]; return s } }; fun out(): String = Low().set()
+set_with_setter String NullPointerException: fun all(): List<String> = listOf(none()); class Kept { var s: String = "a"; set(v) { field = v }; fun set(): String { s = all()[0]; return s } }; fun out(): String = Kept().set()
+set_in_extension String NullPointerException: fun all(): List<String> = listOf(none()); class Kept { var s: String = "a" }; fun Kept.set(): String { s = all()[0]; return s }; fun out(): String = Kept().set()
+set_of_other_file String NullPointerException: fun all(): List<String> = listOf(none()); fun out(): String { shared = all()[0]; return shared }

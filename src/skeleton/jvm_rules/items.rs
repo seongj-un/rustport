@@ -105,6 +105,7 @@ impl<'p> Gen<'p> {
             JvmKind::Record => "record",
             JvmKind::Enum => "enum",
             JvmKind::Interface => "interface",
+            JvmKind::Data => "data class",
         };
         let name = crate::text::escape_controls(&decl.jvm.binary_name);
         format!("\n/// Java {kind} `{name}`{more}\n")
