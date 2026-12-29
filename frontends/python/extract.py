@@ -3046,6 +3046,13 @@ class Scope:
         taken = self.taken(node)
         return self.defined(taken) if taken else None
 
+    def dotted_by(self, root, names):
+        """`dotted` for `root.b.c`, with `names` for what follows the root."""
+        if not names:
+            return self.dotted(root)
+        taken = self.taken_by(root, names)
+        return self.defined(taken) if taken else None
+
     def defined(self, found):
         """A name of a project module, where it is defined."""
         return self.program.origin(*found[1:]) if found[0] == "project" and found[2] is not None else found
@@ -3054,14 +3061,12 @@ class Scope:
         """The same for an attribute, a name of a project module as that
         module has it: ("project", "util.py", "os") for `util.os`. A loop: a
         chain is as long as the program makes it."""
-        names = []
-        while isinstance(node, ast.Attribute):
-            names.append(node.attr)
-            node = node.value
-        if not names or not isinstance(node, ast.Name):
-            return None
-        found = self.dotted(node)
-        for i, attr in enumerate(reversed(names)):
+        root, names = steps_of(node)
+        return self.taken_by(root, names) if names and isinstance(root, ast.Name) else None
+
+    def taken_by(self, root, names):
+        found = self.dotted(root)
+        for i, attr in enumerate(names):
             kind, where, name = self.defined(found) if i else found
             if kind == "std":
                 found = ("std", where if name is None else f"{where}.{name}", attr)
@@ -10726,15 +10731,13 @@ def root_of(e):
     return e
 
 
-def with_root(e, root):
-    """`e` with another root: `sys.stdout` for `s.stdout`."""
-    parts = []
+def steps_of(e):
+    """`a` and ["b", "c"] of `a.b.c`."""
+    names = []
     while isinstance(e, ast.Attribute):
-        parts.append(e)
+        names.append(e.attr)
         e = e.value
-    for part in reversed(parts):
-        root = ast.copy_location(ast.Attribute(value=root, attr=part.attr, ctx=ast.Load()), part)
-    return root
+    return e, names[::-1]
 
 
 class OutsideUses:
@@ -10754,6 +10757,7 @@ class OutsideUses:
         self.imports = {}  # file -> what `imported` gives for it
         self.names_given = {}  # (file, name, by a star) -> what `given` gives for it
         self.named_values = {}  # file -> (the function around, name) -> the names it is set to
+        self.values_read = {}  # a name of the source -> what `values_at` gives for it
         # Every folder and module name of the project: an import of one of
         # these that finds no file is no package.
         self.own = {part for rel in program.files for part in rel[: -len(".py")].split("/")}
@@ -10815,23 +10819,30 @@ class OutsideUses:
     def standard_name(self, rel, of):
         """What `of` is as a name of a standard module or a builtin, also by
         way of a variable set to one: `s.stdout` after `s = sys` (issue
-        #315). One value of the variable is enough."""
-        work = [of]
-        for of in work:
-            root = root_of(of)
+        #315). One value of the variable is enough. Each comes with the names
+        that follow it: every step of a chain of variables adds some."""
+        work = [(of, ())]
+        for of, after in work:
+            root, names = steps_of(of)
             if not isinstance(root, ast.Name):
                 continue
-            here = self.program.bound_here_at(rel, root, root.id)
-            found = None if here else self.scopes[rel].dotted(of)
+            names = (*names, *after)
+            here, values = self.values_at(rel, root)
+            found = None if here else self.scopes[rel].dotted_by(root, names)
             if found and (found[0] == "std" or found == ("builtin", None, "__builtins__")):
                 return found
-            around = [id(each) for each, _, _ in self.program.around(rel, root) if isinstance(each, FUNCTION_NODES)]
-            for function in around[-1:] if here else [*around[::-1], None]:
-                values = self.values_named(rel).get((function, root.id), ())
-                if values:
-                    work += [each for each in (with_root(of, value) for value in values) if len(work) < 64]
-                    break
+            work += [(value, names) for value in values if len(work) < 64]
         return None
+
+    def values_at(self, rel, root):
+        """Whether a function around the name has a variable of it, and the
+        names that the variable is set to."""
+        if id(root) not in self.values_read:
+            here = self.program.bound_here_at(rel, root, root.id)
+            around = [id(each) for each, _, _ in self.program.around(rel, root) if isinstance(each, FUNCTION_NODES)]
+            found = (self.values_named(rel).get((function, root.id)) for function in (around[-1:] if here else [*around[::-1], None]))
+            self.values_read[id(root)] = here, next(filter(None, found), ())
+        return self.values_read[id(root)]
 
     def values_named(self, rel):
         """The assignments of a file that give a variable a name or an
