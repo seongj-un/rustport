@@ -10,6 +10,7 @@
 
 pub mod accept;
 pub mod prompt;
+mod runtime_java;
 
 use std::time::Instant;
 
