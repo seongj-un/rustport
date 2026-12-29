@@ -2169,6 +2169,132 @@ export function throughConf(p: string): boolean { return p === conf.member; }
     }
 }
 
+/// Issue #314 (the review of PR #361): a function that takes members a
+/// core can write out of a `node:path` another file passes on (`const {
+/// join } = path`) stays what it was before issue #353, a candidate. Only
+/// a member read (`path.join`) counted as the core's to write, so taking
+/// `join` out of the module was a use of the whole module and left the
+/// function out as `framework`, though the core calls the same
+/// `js::path_join`. The rule is the pattern's: every name it takes is one
+/// of the members a core can write, by its own name, another one, a string
+/// key or with a default, out of `path`, `path.posix` or a namespace that
+/// is the module. A name a core cannot write (`resolve`), the rest
+/// (`...rest`), a pattern inside the pattern, a computed key, an
+/// assignment and `path.win32` are a use of the module as before, and so
+/// is the module held under another name (`const p = path`): what is done
+/// with `p` afterwards is not followed.
+///
+/// Only inside a function, whose text a request shows. At module level
+/// (`const { join: put } = path`) the pattern stands in no request, and
+/// `put(a, "x")` alone does not say what `put` is: a function that uses
+/// such a name, or a constant made with one, is left out as before.
+#[test]
+fn ts_facts_leave_path_members_taken_out_of_the_module_to_a_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("apart");
+    let src = project.join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("h.ts"),
+        r#"export { default as path } from "node:path";
+export * as whole from "node:path";
+"#,
+    );
+    write(
+        &src.join("consts.ts"),
+        r#"import nodePath from "node:path";
+import { path } from "./h.ts";
+
+const { join: put, sep } = path;
+const { extname } = nodePath;
+
+export const joined = `${put("a", "b")}${sep}`;
+export const ext = `${extname("a.txt")}!`;
+export const called = `${(() => { const { basename: b } = path; return b("a/b.txt"); })()}!`;
+export function callsPut(a: string): string { return put(a, "x"); }
+export function readsSep(a: string): boolean { return a === sep; }
+"#,
+    );
+    write(
+        &src.join("core.ts"),
+        r#"import { called, ext, joined } from "./consts.ts";
+import { path, whole } from "./h.ts";
+
+export function direct(a: string): string { return path.join(a, "x"); }
+export function taken(a: string): string { const { join } = path; return join(a, "x"); }
+export function renamedKey(a: string): string { const { join: j, sep } = path; return j(a, sep); }
+export function stringKey(a: string): string { const { "join": j } = path; return j(a, "x"); }
+export function withDefault(a: string): string { const { join = (...parts: string[]) => parts[0] } = path; return join(a, "x"); }
+export function ofPosix(a: string): string { const { join } = path.posix; return join(a, "x"); }
+export function ofNamespace(a: string): string { const { basename } = whole; return basename(a); }
+export function behindCast(a: string): string { const { join } = (path as typeof path); return join(a, "x"); }
+export function inClosure(a: string[]): string[] { return a.map((x) => { const { dirname } = path; return dirname(x); }); }
+export function held(a: string): string { const p = path; return p.join(a, "x"); }
+export function notWritable(a: string): string { const { resolve } = path; return resolve(a, "x"); }
+export function oneNotWritable(a: string): string { const { join, resolve } = path; return join(a, resolve("x")); }
+export function withRest(a: string): string { const { join, ...rest } = path; return join(a, String(Object.keys(rest).length)); }
+export function nested(a: string): string { const { posix: { join } } = path; return join(a, "x"); }
+export function assigned(a: string): string { let join: (...parts: string[]) => string; ({ join } = path); return join(a, "x"); }
+export function computedKey(a: string, k: "join"): string { const { [k]: j } = path; return j(a, "x"); }
+export function ofWin32(a: string): string { const { join } = path.win32; return join(a, "x"); }
+export function handedOn(a: string): string { return String(Object.keys(path).length) + a; }
+export function isJoined(p: string): boolean { return p === joined; }
+export function isExt(p: string): boolean { return p === ext; }
+export function isCalled(p: string): boolean { return p === called; }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let kept = [
+        "core.ts:direct",
+        "core.ts:taken",
+        "core.ts:renamedKey",
+        "core.ts:stringKey",
+        "core.ts:withDefault",
+        "core.ts:ofPosix",
+        "core.ts:ofNamespace",
+        "core.ts:behindCast",
+        "core.ts:inClosure",
+        "core.ts:isCalled",
+    ];
+    let used = [
+        "core.ts:held",
+        "core.ts:notWritable",
+        "core.ts:oneNotWritable",
+        "core.ts:withRest",
+        "core.ts:nested",
+        "core.ts:assigned",
+        "core.ts:computedKey",
+        "core.ts:ofWin32",
+        "core.ts:handedOn",
+        "core.ts:isJoined",
+        "core.ts:isExt",
+        "consts.ts:callsPut",
+        "consts.ts:readsSep",
+    ];
+    for (ids, modules) in [(&kept[..], ""), (&used[..], "path")] {
+        for id in ids {
+            let f = facts.facts.functions.iter().find(|f| f.id == *id);
+            let f = f.unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(f.external.join(","), modules, "{id}");
+        }
+    }
+
+    // So `suggest` leaves out the functions that use the module, and no
+    // other for it.
+    let report = suggest(&project, dir.path());
+    for id in used {
+        let found = codes(entry(&report, id));
+        assert!(found.iter().any(|c| c == "framework"), "{id}: {found:?}");
+    }
+    for id in kept {
+        let found = codes(entry(&report, id));
+        assert!(
+            !found.iter().any(|c| c == "io" || c == "framework"),
+            "{id}: {found:?}"
+        );
+    }
+}
+
 /// Issue #314 (the review of PR #361): a function an initializer calls
 /// where it is written runs with the initializer, so what it names counts
 /// for the readers of the binding as what the initializer names itself

@@ -779,17 +779,39 @@ function originOf(symbol) {
   return undefined;
 }
 
+/** Whether `e`, standing for `node:path` or its `posix`, is only taken
+ * apart there, inside a function, into members a core can write: `const {
+ * join, sep: s } = path` (issue #314: a function that did so was a use of
+ * the whole module). Not a pattern inside the pattern (`{ posix: { join }
+ * }`), the rest (`...others`), a computed key or an assignment (`({ join }
+ * = path)`): those stay a use of the module. Nor a pattern at module
+ * level: a request shows the function that calls `put(a, "x")`, not the
+ * `const { join: put } = path` above it, so what `put` is would be a guess
+ * of the model's. */
+function takenApart(e) {
+  const whole = wrapped(e);
+  const d = whole.parent;
+  return ts.isVariableDeclaration(d) && d.initializer === whole && ts.isObjectBindingPattern(d.name)
+    && ts.findAncestor(d, isFunctionLike) !== undefined
+    && d.name.elements.every((element) => {
+      const key = element.propertyName ?? element.name;
+      return !element.dotDotDotToken && ts.isIdentifier(element.name) && (ts.isIdentifier(key) || ts.isStringLiteral(key))
+        && CORE_PATH_MEMBERS.has(key.text);
+    });
+}
+
 /** Whether a core can write what `node` is used for, `node` being a name
  * from outside as `origin` says: a member of `node:path` in the list
- * above, named itself or read of the module (`path.join`,
- * `path.posix.join`). The module used any other way is not. */
+ * above, named itself, read of the module (`path.join`, `path.posix.join`)
+ * or taken out of it (`takenApart`). The module used any other way is not:
+ * held under another name (`const p = path`), handed on. */
 function coreCanWrite(node, origin) {
   if (!origin.list.core) return false;
   let at = node;
   let member = origin.name;
   while (member === "*" || member === "posix") {
     const read = namespaceRead(at);
-    if (!read) return false;
+    if (!read) return takenApart(at);
     at = read.node;
     member = read.name;
   }
