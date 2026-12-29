@@ -691,7 +691,8 @@ pub struct ClassField {
     pub mutated: bool,
     /// Java: the value of a compile-time constant (`static final int MAX =
     /// 4 * 1024`); a `char` is its number. JSON has no number for NaN and
-    /// the infinities: they are `"NaN"`, `"Infinity"` and `"-Infinity"`.
+    /// the infinities: they are `"NaN"`, `"Infinity"` and `"-Infinity"`, and
+    /// the Kotlin frontend leaves them out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub literal: Option<serde_json::Value>,
 }
