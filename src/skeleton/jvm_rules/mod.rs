@@ -300,6 +300,7 @@ impl<'p> Gen<'p> {
             mode_caps_widened: Vec::new(),
             model_types: Vec::new(),
             classes: BTreeMap::new(),
+            above: Default::default(),
             recursion_limit: String::new(),
         }
     }

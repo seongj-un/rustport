@@ -657,10 +657,66 @@ pub struct Skeleton {
     /// (Rust module, struct name). Partial conversion reads its records'
     /// fields there. Empty for C and Go.
     pub classes: BTreeMap<(String, String), (String, String)>,
+    /// The project classes above the error classes, for the prompts.
+    pub above: ClassesAbove,
     /// The line of the crate's root that lets rustc follow types that hold
     /// each other in a long chain or a large circle ([`recursion_limit`]).
     /// Empty for every other program, and for C and Go.
     pub recursion_limit: String,
+}
+
+/// The project classes above the error classes whose constructor the model
+/// writes, each once with its source (issue #388): what a class inherits is
+/// said there, maybe in a file the prompt does not show.
+#[derive(Debug, Clone, Default)]
+pub struct ClassesAbove {
+    classes: Vec<ClassAbove>,
+    /// The place in `classes` of the nearest one, by the constructor's slot.
+    nearest: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClassAbove {
+    /// The file of the class.
+    pub file: String,
+    pub source: String,
+    /// The place of the class above this one.
+    above: Option<usize>,
+}
+
+impl ClassesAbove {
+    /// How many bytes of these classes one prompt shows.
+    pub const SHOWN_BYTES: usize = 256 << 10;
+
+    /// The classes above those that `slots` construct, each once, without
+    /// the ones the prompt has `already`; and how many more there are that
+    /// [`ClassesAbove::SHOWN_BYTES`] leaves no place for.
+    pub fn of(
+        &self,
+        slots: &[&Slot],
+        already: impl Fn(&ClassAbove) -> bool,
+    ) -> (Vec<&ClassAbove>, usize) {
+        let (mut shown, mut more, mut bytes) = (Vec::new(), 0, 0);
+        let mut met = BTreeSet::new();
+        for slot in slots {
+            let mut at = self.nearest.get(&slot.id).copied();
+            // What is above a class that was met was met with it.
+            while let Some(place) = at.filter(|place| met.insert(*place)) {
+                let class = &self.classes[place];
+                at = class.above;
+                if already(class) {
+                    continue;
+                }
+                if bytes + class.source.len() > Self::SHOWN_BYTES {
+                    more += 1;
+                    continue;
+                }
+                bytes += class.source.len();
+                shown.push(class);
+            }
+        }
+        (shown, more)
+    }
 }
 
 /// How a C crate starts (see [`Skeleton::main_rs`]).
@@ -945,6 +1001,8 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         states: BTreeMap::new(),
         pattern_names: vec![String::new(); program.regex_patterns.len()],
         class_states: BTreeMap::new(),
+        above: ClassesAbove::default(),
+        above_places: BTreeMap::new(),
         python,
     };
     builder.name_values();
@@ -1002,6 +1060,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         mode_caps_widened: Vec::new(),
         model_types: Vec::new(),
         classes,
+        above: builder.above,
         recursion_limit: recursion_limit(builder.types.depth),
     }
 }
@@ -1199,6 +1258,10 @@ struct Gen<'p> {
     /// Python: the thread-local of each class attribute the program
     /// changes, by (file, class, attribute).
     class_states: BTreeMap<(String, String, String), String>,
+    /// What [`Gen::show_above`] found, with the place of each class by
+    /// (file, name).
+    above: ClassesAbove,
+    above_places: BTreeMap<(String, String), usize>,
     python: bool,
 }
 
@@ -2557,7 +2620,7 @@ impl Gen<'_> {
                     // class's, whose methods are slots of their own.
                     slot.regex_helper = self.class_body_regex_helper(&module.file, class);
                 }
-                slot.hints.extend(self.shown_above(class));
+                slot.hints.extend(self.show_above(&slot.id, &owner, class));
                 self.slots.push(slot);
             }
             None => self.default_constructor(module, rust_mod, &owner, class),
@@ -2704,7 +2767,8 @@ impl Gen<'_> {
         form: &FunctionForm,
         fields: &[ClassField],
     ) -> Option<(String, Vec<ClassField>)> {
-        let above = types::classes_above(class, |file, name| self.program.item(file, name));
+        let program = self.program;
+        let above = types::classes_above(class, |file, name| program.item(file, name));
         let worded = |c: &ir::Class| c.methods.iter().any(|m| m.function.name == "__str__");
         let passed = (form.params.iter()).all(|p| is_plain_value(&p.ty))
             && (fields.iter())
@@ -2726,22 +2790,30 @@ impl Gen<'_> {
         Some((path, theirs))
     }
 
-    /// For the model: the classes above the error class `class` that have
-    /// fields or a constructor, as written. They may be in another file,
-    /// which the prompt does not show.
-    fn shown_above(&self, class: &ir::Class) -> Option<String> {
-        let above = types::classes_above(class, |file, name| self.program.item(file, name));
-        let shown: Vec<&str> = (above.iter())
-            .filter(|(_, c)| c.constructor.is_some() || c.fields.iter().any(|f| !f.is_static))
-            .map(|(_, c)| c.snippet.source.as_str())
-            .collect();
-        if shown.is_empty() {
-            return None;
+    /// For the model, which writes the constructor `slot` of the error class
+    /// `class`: where its values come from. The prompt shows the classes
+    /// above it once, however many constructors need them
+    /// ([`ClassesAbove`]).
+    fn show_above(&mut self, slot: &str, owner: &str, class: &ir::Class) -> Option<String> {
+        let program = self.program;
+        let above = types::classes_above(class, |file, name| program.item(file, name));
+        let mut nearest = None;
+        for (file, class) in above.iter().rev() {
+            let classes = &mut self.above.classes;
+            let key = (file.to_string(), class.name.clone());
+            let place = self.above_places.entry(key).or_insert_with(|| {
+                classes.push(ClassAbove {
+                    file: file.to_string(),
+                    source: class.snippet.source.clone(),
+                    above: nearest,
+                });
+                classes.len() - 1
+            });
+            nearest = Some(*place);
         }
-        let (fence, name) = (if self.python { "python" } else { "ts" }, &class.name);
+        self.above.nearest.insert(slot.to_string(), nearest?);
         Some(format!(
-            "`{name}` has the fields of the classes it extends, with the values they get there, and their constructor when it has none of its own:\n```{fence}\n{}\n```",
-            shown.join("\n\n")
+            "`{owner}` has the fields of the classes it extends, shown above, with the values they get there, and their constructor when it has none of its own."
         ))
     }
 
@@ -2853,12 +2925,13 @@ impl Gen<'_> {
         let mut hints = self.enum_values(&module.file, |line| {
             (class.snippet.span.line..=class.snippet.span.end_line).contains(line)
         });
+        let id = format!("{rust_mod}::{owner}::new");
         if rule_body.is_none() {
-            hints.extend(self.shown_above(class));
+            hints.extend(self.show_above(&id, owner, class));
         }
         self.slots.push(Slot {
             state: None,
-            id: format!("{rust_mod}::{owner}::new"),
+            id,
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
             owner: Some(owner.to_string()),

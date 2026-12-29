@@ -352,6 +352,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         json_reads: Default::default(),
         model_types,
         classes: BTreeMap::new(),
+        above: Default::default(),
         recursion_limit: String::new(),
     }
 }

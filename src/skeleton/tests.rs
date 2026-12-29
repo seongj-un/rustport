@@ -5159,6 +5159,71 @@ fn an_error_class_whose_parent_is_not_there_is_refused() {
     );
 }
 
+/// Review of PR #393: the class between two others that has only a method
+/// was left out of the request, and the constructor two classes up gives
+/// `status` what that method returns. Every class above is shown, once for
+/// all that extend it, and not again in the file that is shown whole.
+#[test]
+fn a_request_shows_the_classes_above_in_other_files_once() {
+    let source = |mut class: serde_json::Value, source: &str| {
+        class["snippet"]["source"] = source.into();
+        class
+    };
+    let error =
+        |name: &str, line, file: &str, above: &[&str]| ir_error(name, line, (file, above), vec![]);
+    let base = "class AppError extends Error {\n  status: number;\n  constructor(message: string) {\n    super(message);\n    this.status = this.statusCode();\n  }\n  statusCode() { return 500; }\n}";
+    let http = "class NotFoundError extends AppError {\n  override statusCode() { return 404; }\n}";
+    let user = "class UserNotFound extends NotFoundError {}\n";
+    let mut app = with_constructor(
+        source(error("AppError", 1, "base.ts", &["Error"]), base),
+        &[("message", ir_kind("string"))],
+        "constructor(message: string) {\n    super(message);\n    this.status = this.statusCode();\n  }",
+    );
+    app["fields"] = serde_json::json!([ir_class_field("status", ir_kind("number"), None)]);
+    let above: &[&str] = &["NotFoundError", "AppError", "Error"];
+    let below = |name: &str, line| source(error(name, line, "http.ts", above), user);
+    let program = Program::from_json(
+        &serde_json::json!({
+            "schema_version": 2, "lang": "typescript", "frontend": "typescript",
+            "modules": [
+                {"file": "base.ts", "statements": [], "imports": [], "items": [app]},
+                {"file": "http.ts", "statements": [], "imports": [],
+                    "items": [source(error("NotFoundError", 1, "base.ts", &["AppError", "Error"]), http)]},
+                {"file": "main.ts", "statements": [], "imports": [], "items": [
+                    below("UserNotFound", 1), below("PageNotFound", 2),
+                    source(error("Own", 3, "main.ts", &["UserNotFound", "NotFoundError", "AppError", "Error"]), "class Own")]},
+            ],
+            "unsupported": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let s = generate(&program, "demo");
+    let main: BTreeMap<String, String> = [("main.ts".to_string(), user.to_string())].into();
+    let prompt = |ids: &[&str], sources: &BTreeMap<String, String>| {
+        let slots: Vec<&Slot> = ids.iter().map(|id| s.slot(id).unwrap()).collect();
+        crate::fill::prompt::fill(&s, &Filled::default(), "main_ts", sources, &slots, &[])
+    };
+    let new = |name: &str| format!("main_ts::{name}::new");
+    let (user_new, page_new, own_new) = (new("UserNotFound"), new("PageNotFound"), new("Own"));
+    let all = prompt(&[&user_new, &page_new, &own_new], &main);
+    let shown = format!(
+        "The classes that classes of these functions extend:\n\nTypeScript `http.ts`:\n\n```ts\n{http}\n```\n\nTypeScript `base.ts`:\n\n```ts\n{base}\n```\n\n"
+    );
+    assert!(all.contains(&shown), "{all}");
+    for text in [http, base, user.trim_end()] {
+        assert_eq!(all.matches(text).count(), 1, "{text}\n{all}");
+    }
+    // One constructor asked for again still has them, and without the file
+    // the class in it is shown too.
+    assert!(prompt(&[&own_new], &main).contains(&shown));
+    let alone = prompt(&[&own_new], &BTreeMap::new());
+    assert!(
+        alone.contains("extend:\n\nTypeScript `main.ts`:\n\n```ts\nclass UserNotFound"),
+        "{alone}"
+    );
+}
+
 /// Issue #226: `Exception` has a variant for each error class and no type
 /// parameters of its own, so `class Failure<T> extends Error` stood in
 /// `src/thrown.rs` without its argument (E0107) and the whole crate failed.
