@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{self, Function, Item, JvmKind, JvmType, Program, Type};
 
-use super::source::{self, Token};
+use super::source::{self, Kind, Token};
 
 pub(super) type Id = usize;
 
@@ -764,24 +764,36 @@ impl<'p> Decls<'p> {
         }
     }
 
-    /// Every name after `new` and before `::new`: each of `Outer.Inner`.
+    /// Every name between `new` and its arguments, and the one before `::new`:
+    /// each of `Outer<String>.Inner`. That a type argument is one of them does
+    /// no harm.
     fn made(&self) -> BTreeSet<&'p str> {
         let mut made = BTreeSet::new();
         for d in &self.all {
             for (at, _) in d.tokens.iter().enumerate().filter(|(_, t)| t.is("new")) {
-                let mut name = d.tokens[at + 1..].iter();
-                while let Some(part) = name.next() {
-                    made.insert(part.text);
-                    if !name.next().is_some_and(|t| t.is(".")) {
-                        break;
-                    }
-                }
+                let rest = &d.tokens[at + 1..];
+                let names = rest.iter().enumerate().take_while(|(i, t)| match t.text {
+                    "(" | ")" | "{" | ";" => false,
+                    // `Outer<int[]>`, not `new int[2]`.
+                    "[" => rest.get(i + 1).is_some_and(|t| t.is("]")),
+                    _ => true,
+                });
+                let words = names.filter(|(_, t)| t.kind == Kind::Word);
+                made.extend(words.map(|(_, t)| t.text));
             }
-            let of = d
-                .tokens
-                .windows(3)
-                .filter(|w| w[1].is("::") && w[2].is("new"));
-            made.extend(of.map(|w| w[0].text));
+            let news = d.tokens.windows(2).enumerate();
+            for (at, _) in news.filter(|(_, w)| w[0].is("::") && w[1].is("new")) {
+                let mut depth = 0;
+                let of = d.tokens[..at].iter().rev().find(|t| {
+                    match t.text {
+                        ">" => depth += 1,
+                        "<" => depth -= 1,
+                        _ => return depth == 0,
+                    }
+                    false
+                });
+                made.extend(of.map(|t| t.text));
+            }
         }
         made
     }
