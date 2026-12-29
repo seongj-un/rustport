@@ -3817,7 +3817,6 @@ public class Main {
             r#"Main.java:10: threads and the running JVM (java.lang.Thread): new Thread(() -> System.out.println("x")).start();"#,
             "Main.java:6: a constant of the enum Main.Op with fields of its own: ADD { int uses; int apply(int a) { return a + ++uses; } };",
             "Main.java:11: the JVM runtime has no java.lang.Math.sin(double): System.out.println(Math.sin(Op.ADD.apply(1)));",
-            r#"Main.java:12: the JVM runtime has no java.nio.file.Path.of(String,String[]): Files.delete(Path.of("x"));"#,
         ])
     );
     assert_eq!(
