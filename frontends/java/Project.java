@@ -8,11 +8,14 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Stream;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
@@ -190,6 +193,7 @@ final class Project {
     /** The methods of the JDK that code of the program stands for. */
     private final Set<ExecutableElement> replaced = new HashSet<>();
     private final Map<TypeElement, Map<String, List<ExecutableElement>>> membersByName = new HashMap<>();
+    private final Map<TypeElement, Map<String, ExecutableElement>> byErased = new HashMap<>();
     private final Map<ExecutableElement, List<Object>> paramsOf = new HashMap<>();
     private final Map<TypeElement, Optional<ExecutableElement>> functional = new HashMap<>();
     private final Map<String, TypeElement> named = new HashMap<>();
@@ -390,7 +394,51 @@ final class Project {
         }
         if (!info.isInterface()) {
             linkLibrary(info, above);
+            standsByType(info, above);
         }
+    }
+
+    /**
+     * The JVM takes a method of a superclass for one of an interface where
+     * their erased types are the same. The compiler asks for more: that the
+     * one overrides the other. {@code class Base { String greet(Object o) }}
+     * does not do that for {@code interface Greeter<T> { default String greet(T t) }}.
+     */
+    private void standsByType(TypeInfo info, Set<TypeElement> above) {
+        List<TypeElement> classes = above.stream().filter(t -> t.getKind().isClass() && t != object).toList();
+        if (classes.isEmpty() || info.element.getInterfaces().isEmpty()) {
+            return;
+        }
+        for (TypeElement asking : above) {
+            for (ExecutableElement asked : asking.getKind().isInterface() ? erasedMembers(asking).values() : List.<ExecutableElement>of()) {
+                String erased = erased(asked);
+                // Its own method is the nearest, then that of the class next above it.
+                ExecutableElement taken = Stream.concat(Stream.of(info.element), classes.stream()).map(t -> erasedMembers(t).get(erased))
+                        .filter(Objects::nonNull).findFirst().orElse(null);
+                // An abstract one never runs: the classes below have the method that does.
+                if (taken != null && !taken.getModifiers().contains(Modifier.ABSTRACT) && !elements.overrides(taken, asked, info.element)) {
+                    source.report.unsupported(info.unit, info.tree, "a method of a superclass that takes the place of one of an interface only when it runs ("
+                            + erasedName(owner(taken).asType()) + "." + signature(taken) + " for " + erasedName(asking.asType()) + "." + signature(asked) + ")");
+                }
+            }
+        }
+    }
+
+    /** The methods an object can be asked for, by what the JVM tells them apart by. */
+    private Map<String, ExecutableElement> erasedMembers(TypeElement type) {
+        return byErased.computeIfAbsent(type, t -> {
+            Map<String, ExecutableElement> all = new LinkedHashMap<>();
+            for (ExecutableElement method : ElementFilter.methodsIn(t.getEnclosedElements())) {
+                if (!method.getModifiers().contains(Modifier.STATIC) && !method.getModifiers().contains(Modifier.PRIVATE)) {
+                    all.put(erased(method), method);
+                }
+            }
+            return all;
+        });
+    }
+
+    private String erased(ExecutableElement method) {
+        return signature(method) + erasedName(method.getReturnType());
     }
 
     /** The JDK class above a class may have the method an interface of the program asks for. */
