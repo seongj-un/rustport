@@ -4,7 +4,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{self, Import, Item, LibraryUse, Module, Program, Type, Unsupported};
+use crate::ir::{self, Import, Item, JvmKind, LibraryUse, Module, Program, Type, Unsupported};
 
 use super::decls::{Decls, Form, Id, has};
 use super::library;
@@ -44,17 +44,83 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
             found.push(at(decls, id, decls[id].line(), reason));
         }
     }
+    found.extend(kept_by_the_jdk(decls));
     let asking = Asking::new(program, decls);
+    if let Some(reason) = asking.mixed_arrays() {
+        let deep = |u: &&LibraryUse| u.member.starts_with("java.util.Arrays.deepEquals(");
+        for LibraryUse { file, line, .. } in program.library_uses.iter().filter(deep) {
+            let reason = format!("Arrays.deepEquals with {reason}");
+            found.push(in_file(decls, file, *line, reason));
+        }
+    }
+    let steady = Steady::of(program, decls);
     let fills = |member: &String| member.ends_with(".toArray(Object[])");
     let fills = program.library_calls.iter().any(fills);
     for (id, code) in decls.ids().zip(&asking.code) {
         found.extend(asking.asked(id, code));
         let fields = decls[id].fields().into_iter().chain(decls[id].statics());
         let fields: BTreeSet<&str> = fields.map(|f| f.name.as_str()).collect();
-        let filled = filled_arrays(code, &fields).into_iter();
+        let filled = filled_arrays(code, &fields, &steady).into_iter();
         for line in filled.filter(|_| fills) {
             let reason = "toArray with an array that may be longer than the collection: the JVM runtime gives a new one";
             found.push(at(decls, id, line, reason.into()));
+        }
+    }
+    found
+}
+
+/// The methods of `java.lang.Throwable` and of `java.lang.Enum` that an
+/// interface can have a default one for, each with how many parameters it has.
+const OF_THROWABLE: &[(&str, usize)] = &[
+    ("addSuppressed", 1),
+    ("fillInStackTrace", 0),
+    ("getCause", 0),
+    ("getLocalizedMessage", 0),
+    ("getMessage", 0),
+    ("getStackTrace", 0),
+    ("getSuppressed", 0),
+    ("initCause", 1),
+    ("printStackTrace", 0),
+    ("printStackTrace", 1),
+    ("setStackTrace", 1),
+];
+const OF_ENUM: &[(&str, usize)] = &[
+    ("compareTo", 1),
+    ("describeConstable", 0),
+    ("getDeclaringClass", 0),
+    ("name", 0),
+    ("ordinal", 0),
+];
+
+/// The exceptions and enums with a default method of an interface that their
+/// class in the JDK has too. A method of a class comes first in Java, and that
+/// class is none of the program's: `implementation` finds the default one.
+fn kept_by_the_jdk(decls: &Decls) -> Vec<Unsupported> {
+    let mut found = Vec::new();
+    for id in decls.ids() {
+        let (class, methods) = match decls[id].form {
+            Form::Exception => ("java.lang.Throwable", OF_THROWABLE),
+            Form::Enum => ("java.lang.Enum", OF_ENUM),
+            _ => continue,
+        };
+        let told = decls.superclass(id).map(|up| decls.above(up));
+        let told = told.unwrap_or_default();
+        for up in decls.above(id).into_iter().filter(|up| !told.contains(up)) {
+            if decls[up].jvm.kind != JvmKind::Interface {
+                continue;
+            }
+            for (i, m) in decls[up].methods.iter().enumerate() {
+                let params = m.func.map_or(0, |f| f.params.len());
+                if methods.contains(&(m.java, params))
+                    && decls.implementation(id, m.group) == Some((up, i))
+                {
+                    let reason = format!(
+                        "the default {} of {}, which {} has from {class}",
+                        m.signature, decls[up].name, decls[id].name
+                    );
+                    found.push(at(decls, id, decls[id].line(), reason));
+                }
+            }
         }
     }
     found
@@ -113,8 +179,10 @@ struct Asking<'a, 'p> {
     type_params: BTreeSet<&'p str>,
     /// The `[]` that a variable of each name has at least.
     arrays: BTreeMap<&'p str, usize>,
-    /// The types like `Integer` that the program has arrays of.
+    /// The types like `Integer` that the program has arrays of, and those
+    /// like `int`.
     boxes: BTreeSet<&'static str>,
+    numbers: BTreeSet<&'static str>,
     /// It asks a collection or a stream for an `Object[]`, which is an array
     /// of what is in it here.
     has_to_array: bool,
@@ -134,6 +202,7 @@ impl<'a, 'p> Asking<'a, 'p> {
             type_params: BTreeSet::new(),
             arrays: declared(decls),
             boxes: BTreeSet::new(),
+            numbers: numbers_of(&program.library_calls),
             has_to_array: program.library_calls.iter().any(|m| gives_objects(m)),
         };
         for id in decls.ids() {
@@ -160,8 +229,10 @@ impl<'a, 'p> Asking<'a, 'p> {
                 let any = asking.type_params.contains(t.text);
                 let named = |of: &&&str| any || **of == t.text;
                 let mut boxes = BOXES.iter().filter(named).peekable();
-                if boxes.peek().is_some() && has_arrays(&tokens[i + 1..]) {
+                let number = PRIMITIVES.iter().find(|p| **p == t.text);
+                if (boxes.peek().is_some() || number.is_some()) && has_arrays(&tokens[i + 1..]) {
                     asking.boxes.extend(boxes);
+                    asking.numbers.extend(number);
                 }
             }
         }
@@ -169,6 +240,7 @@ impl<'a, 'p> Asking<'a, 'p> {
             ir::each_type(decls[id].item, &mut |ty| {
                 if let Type::JvmArray { element } = ty {
                     asking.boxes.extend(boxed(element));
+                    asking.numbers.extend(primitive(element));
                 }
             });
         }
@@ -471,6 +543,13 @@ impl Asking<'_, '_> {
         Some(format!("{name}{}: {reason}", "[]".repeat(marks)))
     }
 
+    /// Why nothing says whether two arrays have elements of one type: the
+    /// program has an `int[]` and what the runtime cannot tell from one.
+    fn mixed_arrays(&self) -> Option<String> {
+        let mut numbers = self.numbers.iter();
+        numbers.find_map(|number| self.untold_array(number, 1))
+    }
+
     fn is_object(&self, id: Place, name: &str) -> bool {
         let java = library::java_type(name);
         java == Some("java.lang.Object") && !self.shadowed(id, name, "java.lang.Object")
@@ -697,12 +776,13 @@ fn has_arrays(after: &[Token]) -> bool {
         [a, b, ..] if a.kind == Kind::Word && !b.is("(") => {}
         _ => return false,
     }
-    let mut depth = 0;
+    let (mut depth, mut has_value) = (0, false);
     for (i, t) in after.iter().enumerate() {
         let before = i.checked_sub(1).map(|i| &after[i]);
         match t.text {
-            // The body of a method.
-            "{" if depth == 0 && !before.is_some_and(|b| b.is("=")) => return false,
+            "=" => has_value = true,
+            // `case Integer i -> { .. }`: no part of a value.
+            "{" if depth == 0 && !has_value => return false,
             "(" | "[" | "{" => depth += 1,
             ")" | "]" | "}" if depth == 0 => return false,
             ")" | "]" | "}" => depth -= 1,
@@ -726,17 +806,34 @@ fn has_arrays(after: &[Token]) -> bool {
 fn declared<'p>(decls: &Decls<'p>) -> BTreeMap<&'p str, usize> {
     let mut found = BTreeMap::new();
     for id in decls.ids() {
-        for (name, marks) in declarations(&decls[id].tokens) {
-            let fewest = found.entry(name).or_insert(marks);
-            *fewest = marks.min(*fewest);
+        for variable in declarations(&decls[id].tokens) {
+            let fewest = found.entry(variable.name).or_insert(variable.marks);
+            *fewest = variable.marks.min(*fewest);
         }
     }
     found
 }
 
-/// The variables with a type that `tokens` declares, each with how many `[]`
-/// it has.
-fn declarations<'p>(tokens: &[Token<'p>]) -> Vec<(&'p str, usize)> {
+/// A variable at a place that declares it.
+struct Variable<'p> {
+    name: &'p str,
+    /// How many `[]` it has.
+    marks: usize,
+    /// How many brackets the place is in: one for a field, that of its type.
+    depth: usize,
+}
+
+/// A statement, or what is in a pair of brackets.
+#[derive(Clone, Copy, Default)]
+struct Statement {
+    /// The `[]` of the type that its variables have.
+    marks: Option<usize>,
+    /// It is in the value of a variable, where a pattern can have a type too.
+    in_a_value: bool,
+}
+
+/// The variables with a type that `tokens` declares.
+fn declarations<'p>(tokens: &[Token<'p>]) -> Vec<Variable<'p>> {
     const BEFORE_A_VALUE: &[&str] = &[
         "return",
         "new",
@@ -749,9 +846,40 @@ fn declarations<'p>(tokens: &[Token<'p>]) -> Vec<(&'p str, usize)> {
         "do",
     ];
     let mut found = Vec::new();
-    for i in 1..tokens.len() {
+    let mut statements = vec![Statement::default()];
+    for (i, t) in tokens.iter().enumerate() {
+        let depth = statements.len() - 1;
+        let there = &mut statements[depth];
+        match t.text {
+            "=" => there.in_a_value = true,
+            "," => there.in_a_value = false,
+            ";" => *there = Statement::default(),
+            "(" | "[" | "{" => statements.push(Statement::default()),
+            ")" | "]" | "}" if depth > 0 => _ = statements.pop(),
+            _ => {}
+        }
         let (mut before, after) = (&tokens[..i], &tokens[i + 1..]);
-        if tokens[i].kind != Kind::Word || after.first().is_some_and(|t| t.is("(")) {
+        if t.kind != Kind::Word || after.first().is_some_and(|t| t.is("(")) {
+            continue;
+        }
+        let there = &mut statements[depth];
+        let own = array_marks(after);
+        let mut declares = |marks: usize| {
+            found.push(Variable {
+                name: t.text,
+                marks: marks + own,
+                depth,
+            });
+        };
+        // `List<String> first = all, second = first`.
+        if let Some(marks) = there.marks
+            && before.last().is_some_and(|t| t.is(","))
+        {
+            match &after[2 * own..] {
+                [a, b, ..] if a.is("=") && b.is("=") => {}
+                [a, ..] if ["=", ",", ";"].iter().any(|end| a.is(end)) => declares(marks),
+                _ => {}
+            }
             continue;
         }
         let mut marks = 0;
@@ -772,7 +900,10 @@ fn declarations<'p>(tokens: &[Token<'p>]) -> Vec<(&'p str, usize)> {
             t.is(">") || t.kind == Kind::Word && !BEFORE_A_VALUE.contains(&t.text)
         });
         if is_type {
-            found.push((tokens[i].text, marks + array_marks(after)));
+            declares(marks);
+            if !there.in_a_value {
+                there.marks = Some(marks);
+            }
         }
     }
     found
@@ -969,12 +1100,95 @@ fn gives_objects(member: &str) -> bool {
     of.is_some_and(|of| of == "java.util.stream.Stream" || !of.starts_with("java.util.stream."))
 }
 
+/// The types like `int` that a member of the JDK in `calls` gives an array of.
+fn numbers_of(calls: &[String]) -> BTreeSet<&'static str> {
+    let gives = |member: &String| {
+        let (of, name) = member.split_once('(')?.0.rsplit_once('.')?;
+        Some(match (of, name) {
+            (_, "toCharArray" | "toChars") => "char",
+            (_, "getBytes" | "readAllBytes" | "readNBytes" | "toByteArray") => "byte",
+            ("java.util.stream.IntStream", "toArray") => "int",
+            ("java.util.stream.LongStream", "toArray") => "long",
+            ("java.util.stream.DoubleStream", "toArray") => "double",
+            _ => return None,
+        })
+    };
+    calls.iter().filter_map(gives).collect()
+}
+
+/// The calls that give the same object each time.
+struct Steady<'p> {
+    /// The methods without parameters that only give a field, all of that
+    /// name: `getItems` of `getItems() { return items; }`.
+    getters: BTreeSet<&'p str>,
+    /// `rows.get(key)` is that of a map or of a list.
+    get: bool,
+}
+
+impl<'p> Steady<'p> {
+    fn of(program: &'p Program, decls: &Decls<'p>) -> Steady<'p> {
+        let mut only: BTreeMap<&str, bool> = BTreeMap::new();
+        for m in decls.ids().flat_map(|id| &decls[id].methods) {
+            let gives_a_field = m.func.is_none_or(|f| {
+                let code = super::source::tokens(&f.snippet.source, 1);
+                let code = match &code[..] {
+                    [code @ .., semicolon, end] if semicolon.is(";") && end.is("}") => code,
+                    _ => return false,
+                };
+                let code = match code {
+                    [code @ .., this, dot, _] if this.is("this") && dot.is(".") => code,
+                    [code @ .., field] if field.kind == Kind::Word => code,
+                    _ => return false,
+                };
+                let starts = |open: &Token, gives: &Token| open.is("{") && gives.is("return");
+                f.params.is_empty() && matches!(code, [.., a, b] if starts(a, b))
+            });
+            let all = only.entry(m.java).or_insert(true);
+            *all &= gives_a_field;
+        }
+        let get = !only.contains_key("get");
+        // `Queue.poll()` where the program has a `poll()` too.
+        for member in &program.library_calls {
+            let name = member.strip_suffix("()").and_then(|m| m.rsplit_once('.'));
+            name.map(|(_, name)| only.remove(name));
+        }
+        Steady {
+            get,
+            getters: only.into_iter().filter(|m| m.1).map(|m| m.0).collect(),
+        }
+    }
+
+    /// Whether `tokens` are the same object where they are written twice.
+    fn is_same(&self, tokens: &[Token]) -> bool {
+        let changes = |t: &[Token]| t[0].text == t[1].text && (t[0].is("+") || t[0].is("-"));
+        if tokens.windows(2).any(changes) || tokens.iter().any(|t| t.is("=")) {
+            return false;
+        }
+        let is_plain = |t: &Token| t.is(".") || t.kind != Kind::Mark;
+        let mut calls = tokens.iter().enumerate().filter(|(_, t)| t.is("("));
+        calls.all(|(at, _)| {
+            let args = &tokens[at + 1..];
+            let args = &args[..closing(args)];
+            let name = at.checked_sub(1).map_or("", |name| tokens[name].text);
+            match args.is_empty() {
+                true => self.getters.contains(name),
+                false => self.get && name == "get" && args.iter().all(is_plain),
+            }
+        })
+    }
+}
+
 /// The lines where `list.toArray(there)` fills an array that is there: Java
 /// gives that one back when it is long enough, and the runtime a new one. The
 /// array is new and no longer than the collection in `new T[0]`, `new T[] {}`
 /// and `list.toArray(new T[list.size()])`, also where one of the two has a
 /// `this.` before it. `fields` are those of the type that `tokens` are of.
-fn filled_arrays(tokens: &[Token], fields: &BTreeSet<&str>) -> Vec<u32> {
+/// Nothing says which array `list::toArray` gets.
+fn filled_arrays<'p>(
+    tokens: &[Token<'p>],
+    fields: &BTreeSet<&'p str>,
+    steady: &Steady,
+) -> Vec<u32> {
     let mut found = Vec::new();
     let hidden = OnceCell::new();
     let is_field = |name: &str| {
@@ -982,46 +1196,55 @@ fn filled_arrays(tokens: &[Token], fields: &BTreeSet<&str>) -> Vec<u32> {
             .get_or_init(|| hidden_fields(tokens, fields))
             .contains(name)
     };
-    for (at, call) in tokens.windows(2).enumerate() {
-        if !(call[0].is("toArray") && call[1].is("(")) {
-            continue;
-        }
-        let Some(of) = called_on(&tokens[..at]) else {
+    for (at, name) in tokens.iter().enumerate().filter(|(_, t)| t.is("toArray")) {
+        let Some(dot) = before_type_args(&tokens[..at]) else {
             continue;
         };
+        if tokens[dot].is("::") {
+            found.push(name.line);
+            continue;
+        }
+        if !(tokens[dot].is(".") && tokens.get(at + 1).is_some_and(|t| t.is("("))) {
+            continue;
+        }
+        let of = &tokens[..dot];
         let args = &tokens[at + 2..];
         let end = closing(args);
         let args = &args[..end];
         let makes = args.iter().any(|t| t.is("::") || t.is("->"));
-        if args.is_empty() || makes || is_small(args, of, &is_field) {
+        if args.is_empty() || makes || is_small(args, of, &is_field, steady) {
             continue;
         }
-        found.push(call[0].line);
+        found.push(name.line);
     }
     found
 }
 
-/// The tokens up to the `.` that `before`, the ones before the name of a
+/// Where the `.` or `::` is that `before`, the tokens before the name of a
 /// method, end with: also in `list.<String>toArray(..)`.
-fn called_on<'t, 'p>(before: &'t [Token<'p>]) -> Option<&'t [Token<'p>]> {
+fn before_type_args(before: &[Token]) -> Option<usize> {
     let mut depth = 0;
-    let end = before.iter().rposition(|t| {
+    before.iter().rposition(|t| {
         match t.text {
             ">" => depth += 1,
             "<" => depth -= 1,
             _ => return depth == 0,
         }
         false
-    })?;
-    before[end].is(".").then(|| &before[..end])
+    })
 }
 
 /// The names that are not always the field of that name: a variable of a
-/// method or a parameter has them too.
-fn hidden_fields<'p>(tokens: &[Token<'p>], fields: &BTreeSet<&str>) -> BTreeSet<&'p str> {
-    let mut left = fields.clone();
-    let declared = declarations(tokens).into_iter().map(|(name, _)| name);
-    let mut hidden: BTreeSet<&str> = declared.filter(|name| !left.remove(name)).collect();
+/// method or a parameter has them too. So are `fields` without a place that
+/// declares them.
+fn hidden_fields<'p>(tokens: &[Token<'p>], fields: &BTreeSet<&'p str>) -> BTreeSet<&'p str> {
+    let declared = declarations(tokens);
+    let names = |of_type: bool| {
+        let there = declared.iter().filter(move |v| (v.depth == 1) == of_type);
+        there.map(|v| v.name).collect::<BTreeSet<_>>()
+    };
+    let mut hidden = names(false);
+    hidden.extend(fields.difference(&names(true)));
     // `x -> ..` and `(x, y) -> ..`.
     for (i, _) in tokens.iter().enumerate().filter(|(_, t)| t.is("->")) {
         let before = tokens[..i].iter().rev().enumerate();
@@ -1065,11 +1288,12 @@ fn closing(tokens: &[Token]) -> usize {
 /// Whether `array` is `new T[..]` with no more places than what `before` ends
 /// with, a collection, has elements. `is_field` says that a name is that field
 /// without a `this.` too. What a call gives can be another one the next time,
-/// unless it is a view of a map.
+/// unless it is `steady` or a view of a map.
 fn is_small<'t, 'p>(
     array: &'t [Token<'p>],
     before: &'t [Token<'p>],
     is_field: &impl Fn(&str) -> bool,
+    steady: &Steady,
 ) -> bool {
     let is = |tokens: &[Token], texts: &[&str]| {
         tokens.len() == texts.len() && tokens.iter().zip(texts).all(|(t, text)| t.is(text))
@@ -1101,7 +1325,7 @@ fn is_small<'t, 'p>(
         let mut views = ["keySet", "values", "entrySet"].into_iter();
         views.any(|v| is(view, &[".", v, "(", ")"])).then_some(map)
     };
-    if view_of(of).unwrap_or(of).iter().any(|t| t.is("(")) {
+    if !steady.is_same(view_of(of).unwrap_or(of)) {
         return false;
     }
     // `map.keySet().toArray(new T[map.size()])` too.
@@ -1216,6 +1440,23 @@ mod tests {
             ("java.util.List.toArray(Object[])", false),
         ] {
             assert_eq!(gives_objects(member), gives, "{member}");
+        }
+    }
+
+    #[test]
+    fn a_member_that_gives_an_array_of_numbers_says_which() {
+        for (member, gives) in [
+            ("java.lang.String.toCharArray()", Some("char")),
+            ("java.lang.String.getBytes(Charset)", Some("byte")),
+            ("java.util.stream.IntStream.toArray()", Some("int")),
+            ("java.util.stream.LongStream.toArray()", Some("long")),
+            ("java.util.stream.DoubleStream.toArray()", Some("double")),
+            ("java.util.stream.Stream.toArray()", None),
+            ("java.util.List.toArray()", None),
+            ("java.util.List.size()", None),
+        ] {
+            let found = numbers_of(&[member.to_string()]);
+            assert_eq!(Vec::from_iter(found), Vec::from_iter(gives), "{member}");
         }
     }
 }

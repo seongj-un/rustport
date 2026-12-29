@@ -314,10 +314,12 @@ impl<T: Object> CollectionOps<T> for Heap<T> {
                 "java.lang.IllegalArgumentException",
             ));
         }
+        let mut is_any = false;
         for x in other {
             self.offer(x);
+            is_any = true;
         }
-        !other.is_empty()
+        is_any
     }
 
     fn remove(self: Rc<Self>, x: &T) -> bool {

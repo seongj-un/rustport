@@ -12,6 +12,8 @@ use jvm::{
     arrays, collections,
 };
 
+#[path = "tests_asked.rs"]
+mod asked;
 #[path = "tests_cases.rs"]
 mod cases;
 #[path = "tests_held.rs"]

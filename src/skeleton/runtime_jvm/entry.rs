@@ -15,6 +15,8 @@ use super::{Comparator, JString, Object, Throwable, hash, throw, unsupported};
 pub struct Entry<K, V> {
     data: Rc<Pair<K, V>>,
     set: SetValue,
+    /// The object that this one is, where that is not the one of the map.
+    itself: Option<Rc<()>>,
 }
 
 /// What `setValue` does: it changes the entry, or it throws an
@@ -27,6 +29,9 @@ pub(super) enum SetValue {
     /// alone does not ask a key or a value about itself.
     WorksInTable,
     Throws,
+    /// The same in an entry of a view that cannot change the map: each walk
+    /// makes other ones, and an `equals` does not ask one about itself.
+    ThrowsInView,
     ThrowsNotSupported,
 }
 
@@ -101,7 +106,8 @@ impl SimpleEntry {
 
 impl<K: Object, V: Object> Entry<K, V> {
     pub(super) fn over(data: Rc<Pair<K, V>>, set: SetValue) -> Entry<K, V> {
-        Entry { data, set }
+        let itself = (set == SetValue::ThrowsInView).then(|| Rc::new(()));
+        Entry { data, set, itself }
     }
 
     /// `new AbstractMap.SimpleImmutableEntry<>(entry)`: a copy that cannot
@@ -143,7 +149,7 @@ impl<K: Object, V: Object> Entry<K, V> {
                 }
                 self.data.set_value(value)
             }
-            SetValue::Throws => unsupported_operation(),
+            SetValue::Throws | SetValue::ThrowsInView => unsupported_operation(),
             SetValue::ThrowsNotSupported => throw(Throwable::new(
                 "java.lang.UnsupportedOperationException",
                 "not supported",
@@ -161,7 +167,8 @@ impl<K: Object, V: Object> Entry<K, V> {
 
     /// `e == other`: the same entry.
     pub fn same(&self, other: &Entry<K, V>) -> bool {
-        Rc::ptr_eq(&self.data, &other.data)
+        let itself = |entry: &Entry<K, V>| entry.itself.as_ref().map(Rc::as_ptr);
+        Rc::ptr_eq(&self.data, &other.data) && itself(self) == itself(other)
     }
 
     /// `Map.Entry.comparingByKey()`.
@@ -192,7 +199,8 @@ impl<K: Object, V: Object> Object for Entry<K, V> {
     }
 
     fn equals(&self, other: &Entry<K, V>) -> bool {
-        if self.set == SetValue::WorksInTable && self.same(other) {
+        let knows_itself = matches!(self.set, SetValue::WorksInTable | SetValue::ThrowsInView);
+        if knows_itself && self.same(other) {
             return true;
         }
         let (key, value) = (self.asks_for(), self.asks_for());
