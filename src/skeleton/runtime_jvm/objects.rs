@@ -3,9 +3,10 @@
 use super::map::not_null;
 use super::{Comparator, JString, Object, Text, Throwable, Value};
 
-/// `Objects.equals(a, b)`: `null` equals `null`.
+/// `Objects.equals(a, b)`: `null` equals `null`, and an object that is `b`
+/// itself is not asked.
 pub fn equals<T: Object>(a: &T, b: &T) -> bool {
-    a.equals(b)
+    a.asks() && a.same(b) || a.equals(b)
 }
 
 /// `Objects.hashCode(x)`: 0 for `null`.

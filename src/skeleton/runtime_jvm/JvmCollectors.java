@@ -175,6 +175,20 @@ public class JvmCollectors extends JvmStreams {
             m.get(true).add(9);
             return b + "" + m;
         });
+        all.put("what a partition asks", () -> {
+            Map<Boolean, Thing> m = things(3, 4).stream().collect(Collectors.partitioningBy(x -> x.n > 3, Collectors.collectingAndThen(Collectors.toList(), l -> l.get(0))));
+            Thing four = m.get(true), other = new Thing(4), five = new Thing(5);
+            Map<Boolean, Thing> copy = new HashMap<>(m), unlike = new HashMap<>(m);
+            unlike.put(true, five);
+            StringBuilder b = new StringBuilder();
+            for (Call c : List.<Call>of(() -> "" + m.containsValue(five), () -> "" + m.containsValue(four), () -> "" + m.values().contains(other),
+                () -> "" + m.entrySet().contains(Map.entry(true, five)), () -> "" + m.entrySet().contains(Map.entry(true, four)), () -> "" + m.entrySet().contains(Map.entry(false, five)),
+                () -> "" + m.entrySet().remove(Map.entry(true, five)), () -> "" + m.entrySet().remove(Map.entry(true, other)),
+                () -> "" + m.values().remove(five), () -> "" + m.values().remove(other),
+                () -> "" + m.equals(copy), () -> "" + copy.equals(m), () -> "" + m.equals(unlike), () -> "" + unlike.equals(m)))
+                b.append(note("|", result(c)));
+            return b.toString();
+        });
         all.put("a map that is given", () -> {
             Map<Integer, Long> m = new TreeMap<>(Comparator.reverseOrder());
             Map<Integer, Long> r = nums(7).stream().collect(Collectors.groupingBy(x -> x % 3, () -> m, Collectors.counting()));

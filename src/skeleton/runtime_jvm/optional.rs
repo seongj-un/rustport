@@ -158,7 +158,7 @@ impl<T: Object> Object for Optional<T> {
     }
 
     fn equals(&self, other: &Optional<T>) -> bool {
-        self.0.equals(&other.0)
+        super::objects::equals(&self.0, &other.0)
     }
 
     fn hash_code(&self) -> i32 {
