@@ -9,8 +9,8 @@ use super::super::{Show, jvm};
 use super::call;
 use super::held::stopped;
 use jvm::{
-    ArrayList, HashMap, HashSet, JString, LinkedHashMap, LinkedHashSet, List, Map, Object, OrThrow,
-    Set, TreeMap, hash,
+    ArrayList, Comparator, HashMap, HashSet, JString, LinkedHashMap, LinkedHashSet, LinkedList,
+    List, Map, Object, OrThrow, PriorityQueue, Set, TreeMap, hash,
 };
 
 thread_local! {
@@ -282,6 +282,34 @@ fn contains_value_goes_on_when_an_equals_changes_the_map() {
     told.is(VALUES);
 }
 
+/// A comparator can empty the list that the queue is filled from.
+#[test]
+fn a_queue_says_whether_an_element_came() {
+    let told = Told::default();
+    let clears = |list: &List<i32>| {
+        let list = list.clone();
+        let queue = PriorityQueue::with_comparator(&Comparator::new(move |a: i32, b: i32| {
+            list.clear();
+            Ok(a - b)
+        }));
+        queue.add(7);
+        queue
+    };
+    let from = LinkedList::from(&List::of([3, 1, 2]));
+    let queue = clears(&from.clone().into());
+    let add = || {
+        let added = queue.add_all(&from);
+        format!("{added} {}", queue.to_jstring())
+    };
+    told.tell("queue", add);
+    told.tell("queue none", add);
+    let list = ArrayList::from(&List::of([3, 1, 2]));
+    let queue = clears(&list);
+    told.tell("queue list", || queue.add_all(&list));
+    told.tell("queue after", || queue.to_jstring());
+    told.is(QUEUE);
+}
+
 const OF: &str = "\
 never:false #a #b b=a #c c=a c=b #a a=a a=b a=c\n\
 never get:null #a #b b=a #a a=a a=b\n\
@@ -394,4 +422,11 @@ tree found view:true B=a B=b\n\
 tree remove both:false q=a\n\
 tree remove both view:false q=a\n\
 part:java.util.ConcurrentModificationException q=a\n\
+";
+
+const QUEUE: &str = "\
+queue:true [3, 7]\n\
+queue none:false [3, 7]\n\
+queue list:java.util.ConcurrentModificationException\n\
+queue after:[3, 7]\n\
 ";
