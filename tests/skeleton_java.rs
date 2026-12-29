@@ -5618,6 +5618,123 @@ public class Main {
     assert_eq!(made.stops(), [maybe]);
 }
 
+/// `class Card extends Back implements Ranked`: `Back` has the `compareTo` of
+/// the `Comparable` that only `Card` is, for a `Ranked` that `Back` is not.
+#[test]
+fn a_class_can_be_comparable_with_a_method_from_above() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Ranked extends Comparable<Ranked> { int rank(); }
+    static class Back {
+        final int r;
+        Back(int r) { this.r = r; }
+        public int rank() { return r; }
+        public int compareTo(Ranked o) { return o.rank() - r; }
+    }
+    static class Card extends Back implements Ranked { Card(int r) { super(r); } }
+    static class Low extends Card { Low(int r) { super(r); } }
+    static class Joker implements Ranked {
+        @Override public int rank() { return 9; }
+        @Override public int compareTo(Ranked o) { return -1; }
+    }
+    public static void main(String[] args) {
+        List<Card> cards = new ArrayList<>(List.of(new Card(1), new Low(3), new Card(2)));
+        Collections.sort(cards);
+        List<Ranked> all = new ArrayList<>(List.of(new Card(4), new Low(6), new Joker(), new Card(5)));
+        Collections.sort(all);
+        String text = "";
+        for (Card c : cards) text += c.rank() + " ";
+        for (Ranked c : all) text += c.rank() + " ";
+        System.out.println(text + new Back(1).compareTo(new Card(5)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let cards: jvm::List<Card> = jvm::ArrayList::from(&jvm::List::of([Card::new(1), Low::new(3).into(), Card::new(2)]));
+jvm::collections::sort(&cards);
+let all: jvm::List<Ranked> = jvm::ArrayList::from(&jvm::List::of([Card::new(4).into(), Low::new(6).into(), Joker::new().into(), Card::new(5).into()]));
+jvm::collections::sort(&all);
+for c in &cards { jvm::system::out_print(&jvm::concat!(c.rank(), " ")); }
+for c in &all { jvm::system::out_print(&jvm::concat!(c.rank(), " ")); }
+jvm::system::out_println(&Back::new(1).compare_to(&Some(Card::new(5).into())));"#,
+        ),
+        ("BackFields::new", "BackFields { r }"),
+        ("Back::rank", "self.r"),
+        ("Back::compare_to", "o.as_ref().unwrap().rank() - self.r"),
+        ("CardFields::new", "CardFields { base: BackFields::new(r) }"),
+        ("Low::new", "Low(Rc::new(LowFields { base: CardFields::new(r) }))"),
+        ("Joker::rank", "9"),
+        ("Joker::compare_to", "-1"),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "3 2 1 9 6 5 4 4\n");
+}
+
+/// The same where the class above could be compared with itself: a `TreeSet`
+/// still takes none of it, as it is not `Comparable`.
+#[test]
+fn a_method_of_that_name_makes_no_class_comparable() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static class Page {
+        final int n;
+        Page(int n) { this.n = n; }
+        public int compareTo(Page o) { return n - o.n; }
+    }
+    static class Leaf extends Page implements Comparable<Page> { Leaf(int n) { super(n); } }
+    static String kept(Object a, Object b) {
+        Set<Object> set = new TreeSet<>();
+        try {
+            set.add(a);
+            set.add(b);
+            return "" + set.size();
+        } catch (ClassCastException e) {
+            return "not Comparable";
+        }
+    }
+    public static void main(String[] args) {
+        System.out.println(kept(new Leaf(1), new Leaf(2)) + ", " + kept(new Page(1), new Page(2)) + ", " + kept(new Leaf(1), new Page(2)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let page = |n| jvm::v(&Page::new(n));
+let leaf = |n| jvm::v(&Leaf::new(n));
+let kept = |a: jvm::V, b: jvm::V| Main::kept(&a, &b);
+jvm::system::out_println(&jvm::concat!(kept(leaf(1), leaf(2)), ", ", kept(page(1), page(2)), ", ", kept(leaf(1), page(2))));"#,
+        ),
+        (
+            "Main::kept",
+            r#"let set = jvm::TreeSet::<jvm::V>::new();
+let done = jvm::attempt(|| {
+    set.add(a.clone());
+    set.add(b.clone());
+    Ok(())
+});
+match done {
+    Ok(()) => jvm::string_of(&set.size()),
+    Err(e) if e.is_instance("java.lang.ClassCastException") => "not Comparable".into(),
+    Err(e) => jvm::throw(e),
+}"#,
+        ),
+        ("PageFields::new", "PageFields { n }"),
+        ("Page::compare_to", "self.n - o.as_ref().unwrap().n"),
+        ("Leaf::new", "Leaf(Rc::new(LeafFields { base: PageFields::new(n) }))"),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "2, not Comparable, not Comparable\n");
+}
+
 /// `equals(Q)` alone is not the `equals` that an `Option` has too, and
 /// `is_some` would say something else of one.
 #[test]
