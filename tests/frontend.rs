@@ -9207,15 +9207,18 @@ fn shared_stops(source: &str) -> usize {
 }
 
 /// Issue #278: a field holds the part of a top-level value that a function
-/// gave, and `same(row)` is `row` itself, whose other fields may change.
+/// gave, and `same(row)` is `row` itself, whose other fields may change. What
+/// `find` gives is any part: it goes on from its parameter to the next one.
 #[test]
 fn a_part_of_an_argument_that_a_field_holds_is_refused_when_it_changes() {
-    let base = "type Row = { n: number; m: number };
+    let base = "type Row = { n: number; m: number; next?: Row };
 class View { constructor(private row: Row) {} show(): number { return this.row.n; } }
 function pick(rs: Row[]): Row { return rs[0]!; }
 function same(r: Row): Row { return r; }
+function find(r: Row | undefined, m: number): Row | undefined { while (r) { if (r.m === m) return r; r = r.next; } return undefined; }
+function get(from: Row, m: number): Row { return find(from, m)!; }
 const rows: Row[] = [{ n: 1, m: 1 }];
-const row: Row = { n: 1, m: 1 };
+const row: Row = { n: 1, m: 1, next: { n: 2, m: 2 } };
 ";
     for (held, then, stops) in [
         ("pick(rows)", "rows[0]!.n = 9;", 1),
@@ -9225,6 +9228,9 @@ const row: Row = { n: 1, m: 1 };
         ("row", "same(row).n = 9;", 1),
         ("same(row)", "row.m = 9;", 0),
         ("row", "same(row).m = 9;", 0),
+        ("find(row, 2)!", "row.next!.n = 9;", 1),
+        ("row.next!", "find(row, 2)!.n = 9;", 1),
+        ("get(row, 2)", "row.next!.n = 9;", 1),
     ] {
         let source =
             format!("{base}const view = new View({held});\n{then}\nconsole.log(view.show());\n");

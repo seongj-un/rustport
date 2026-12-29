@@ -2457,7 +2457,8 @@ function scanUnit(body, params, unit) {
       const last = (renewed.get(symbol) ?? []).filter(({ node }) => node.end <= e.pos && holds(node.parent, e)).at(-1);
       if (last !== undefined) return last.v;
       if (aliases.has(symbol)) return aliases.get(symbol);
-      if (paramSymbols.has(symbol)) return { who: paramSymbols.get(symbol), copy: false, read: e.pos };
+      // `while (node) { if (node.key === key) return node; node = node.next; }`
+      if (paramSymbols.has(symbol)) return { who: paramSymbols.get(symbol), copy: false, inner: assignedIn(e.getSourceFile()).has(symbol), read: e.pos };
       const read = constant(symbol);
       return read && { ...read, read: e.pos };
     }
