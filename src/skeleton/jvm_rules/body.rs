@@ -131,7 +131,7 @@ impl<'p> Gen<'p> {
                 ),
             );
         }
-        self.super_calls(id, at)
+        self.super_calls(id, (id, at))
     }
 
     /// `Main.add`, with the parameter types of one of several.

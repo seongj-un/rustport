@@ -4278,6 +4278,98 @@ no order
 "#
     );
 }
+
+/// A field with the name of one above it is another field, and `super.who()`
+/// is the code of the nearest class above that has some.
+#[test]
+fn a_hidden_field_and_a_super_call_are_those_of_their_class() {
+    let made = Made::good(
+        r#"
+public class Main {
+    static class Base {
+        int x = 1;
+        String name = "base";
+        int x() { return x; }
+        String told() { return name + x + who(); }
+        String who() { return "B"; }
+        static String kind() { return "KB"; }
+    }
+    static class Mid extends Base {
+        String who() { return "M" + super.who(); }
+        String all() { return super.told() + super.x(); }
+    }
+    static class Low extends Mid {
+        int x = 2;
+        String name = "low";
+        Low() { super.x = 5; x += 10; }
+        String who() { return "L" + super.who() + super.x + this.x + ((Base) this).name + name; }
+        String told() { return "<" + super.told() + ">"; }
+        String all() { return "[" + super.all() + super.told() + "]"; }
+        static String kind() { return "KL"; }
+    }
+    public static void main(String[] args) {
+        Low low = new Low();
+        Base base = low;
+        System.out.println(low.x + " " + base.x + " " + ((Mid) low).name + " " + low.name + " " + base.x());
+        System.out.println(low.told() + base.who());
+        System.out.println(low.all());
+        System.out.println(new Mid().all() + Base.kind() + Low.kind());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let low = Low::new();
+let base: Base = low.clone().into();
+let mid: Mid = low.clone().into();
+let print = |x: jvm::JString| jvm::system::out_println(&x);
+print(jvm::concat!(low.x, " ", base.x.get(), " ", mid.name, " ", low.name, " ", base.x()));
+print(jvm::concat!(low.told(), base.who()));
+print(low.all());
+print(jvm::concat!(Mid::new().all(), Base::kind(), Low::kind()));"#,
+        ),
+        ("Base::x", r#"self.x.get()"#),
+        (
+            "Base::base_told",
+            r#"jvm::concat!(self.name, self.x.get(), self.who())"#,
+        ),
+        ("Base::base_who", r#""B".into()"#),
+        ("Base::kind", r#""KB".into()"#),
+        ("Mid::mid_who", r#"jvm::concat!("M", self.super_who())"#),
+        (
+            "Mid::mid_all",
+            r#"jvm::concat!(self.super_told(), self.super_x())"#,
+        ),
+        (
+            "Low::new",
+            r#"let base = MidFields::new();
+base.x.set(5);
+Low(Rc::new(LowFields { base, x: 2 + 10, name: "low".into() }))"#,
+        ),
+        (
+            "Low::who",
+            r#"let base: Base = self.clone().into();
+jvm::concat!("L", self.super_who(), self.base.x.get(), self.x, base.name, self.name)"#,
+        ),
+        ("Low::told", r#"jvm::concat!("<", self.super_told(), ">")"#),
+        (
+            "Low::all",
+            r#"jvm::concat!("[", self.super_all(), self.super_told(), "]")"#,
+        ),
+        ("Low::kind", r#""KL".into()"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        r#"12 5 base low 5
+<base5LMB512baselow>LMB512baselow
+[base5LMB512baselow5base5LMB512baselow]
+base1MB1KBKL
+"#
+    );
+}
 /// Outside of a family of classes that Java hands an object or a variable to
 /// without a word: those come before the constructor.
 #[test]

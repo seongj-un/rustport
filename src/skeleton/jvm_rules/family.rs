@@ -712,13 +712,16 @@ impl<'p> Gen<'p> {
             given.push(seen.name.clone());
             let signature = seen.sig.text(true, &seen.name, true);
             self.put(id, Put::rule(&ty, &seen.name, &java, signature, &body));
+            self.super_calls(id, at)?;
         }
         Ok(())
     }
 
-    /// `super.describe()` of a class that overrides it: `super_describe`.
-    pub(super) fn super_calls(&mut self, id: Id, at: usize) -> Result<(), String> {
-        let m = &self.decls[id].methods[at];
+    /// `super.describe()` in the class `id`: `super_describe`. The method is
+    /// its own or, at `at`, that of a class above: then a class below can have
+    /// another one, which `self.describe()` is.
+    pub(super) fn super_calls(&mut self, id: Id, at: (Id, usize)) -> Result<(), String> {
+        let m = &self.decls[at.0].methods[at.1];
         let (group, java) = (m.group, m.java);
         if m.is_static || !self.decls[id].of_super.contains(java) {
             return Ok(());
@@ -729,7 +732,7 @@ impl<'p> Gen<'p> {
         }) else {
             return Ok(());
         };
-        let seen = self.seen(id, (id, at))?;
+        let seen = self.seen(id, at)?;
         let to = self.seen(id, code)?;
         let up = self.names.path(&self.decls, &self.module(id), code.0, "");
         let of = format!("{up}::from(self.clone())");
