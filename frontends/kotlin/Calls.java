@@ -276,7 +276,12 @@ final class Calls extends Walk {
 
     /** A method that a library calls on values of a type, and on what they hold. */
     private void callsBack(IrElement at, IrType on, String method, int depth) {
-        if (on == null || depth > MAX_DEPTH || Types.unboxed(on) != null || Types.isString(on) || Types.isUnit(on) || Types.isNothing(on)) {
+        if (on == null) {
+            // List<*>: what it holds can be of any class.
+            current.calls(handler, choice(method), calling(method, at));
+            return;
+        }
+        if (depth > MAX_DEPTH || Types.unboxed(on) != null || Types.isString(on) || Types.isUnit(on) || Types.isNothing(on)) {
             return;
         }
         IrType held = Types.bound(on);
