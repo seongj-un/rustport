@@ -6035,6 +6035,58 @@ true"#,
     );
 }
 
+/// `Name` has no `hashCode`, so where a `Set.of` keeps a record that holds
+/// one is up to the JVM, and with it what `contains` says of an equal record.
+#[test]
+fn a_record_that_holds_one_without_a_hash_code_is_not_looked_for() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static final class Name {
+        final String text;
+        Name(String text) { this.text = text; }
+        @Override public boolean equals(Object o) { return o instanceof Name n && n.text.equals(text); }
+    }
+    record Held(Name name, int n) { }
+    record Plain(String name, int n) { }
+    static Held held(int n) { return new Held(new Name("a"), n); }
+    public static void main(String[] args) {
+        Set<Plain> plain = Set.of(new Plain("a", 1), new Plain("a", 2), new Plain("a", 3));
+        System.out.println(plain.contains(new Plain("a", 1)) + " " + plain.contains(new Plain("a", 4)));
+        Held one = held(1);
+        Set<Held> all = Set.of(one, held(2), held(3));
+        System.out.println(all.contains(one));
+        System.out.println(all.contains(held(1)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        ("Name::new", "Name(Rc::new(NameFields { text }))"),
+        (
+            "Name::equals",
+            "o.as_ref().and_then(|o| o.downcast::<Name>()).is_some_and(|n| n.text.equals(&self.text))",
+        ),
+        ("Main::held", r#"Held::new(Name::new("a".into()), n)"#),
+        (
+            "Main::main",
+            r#"let row = |n| Plain::new("a".into(), n);
+let plain = jvm::Set::of([row(1), row(2), row(3)]);
+jvm::system::out_println(&jvm::concat!(plain.contains(&row(1)), " ", plain.contains(&row(4))));
+let one = Main::held(1);
+let all = jvm::Set::of([one.clone(), Main::held(2), Main::held(3)]);
+jvm::system::out_println(&all.contains(&one));
+jvm::system::out_println(&all.contains(&Main::held(1)));"#,
+        ),
+    ]);
+    // JDK 25 ends with true or false: that changes with the number of objects
+    // whose hash code was asked for before.
+    assert!(printed.starts_with("true false\ntrue\n"), "{printed}");
+    let reason = "where the answer changes from run to run, is outside rustport's JVM runtime";
+    assert!(printed.contains(reason), "{printed}");
+}
+
 /// A stream that is a parameter, a result or a field owns its closures, and
 /// each member goes to the function for its arguments.
 #[test]
