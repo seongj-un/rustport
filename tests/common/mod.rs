@@ -27,11 +27,12 @@ pub fn rustport() -> Run {
 /// start (`clippy.toml`): orphan cleanup in a test process that also calls
 /// `exec::run` then never ends it. Same methods as the parts of
 /// `std::process::Command` the tests use; stdin is empty, as with
-/// `Command::output`.
+/// `Command::output`, unless [`Run::input`] gives it something.
 pub struct Run {
     argv: Vec<OsString>,
     cwd: Option<PathBuf>,
     env: Vec<(OsString, OsString)>,
+    input: Option<Vec<u8>>,
 }
 
 impl Run {
@@ -40,6 +41,7 @@ impl Run {
             argv: vec![program.as_ref().to_os_string()],
             cwd: None,
             env: Vec::new(),
+            input: None,
         }
     }
 
@@ -70,6 +72,12 @@ impl Run {
         self
     }
 
+    /// What the program reads from its stdin, which ends there.
+    pub fn input(&mut self, bytes: impl AsRef<[u8]>) -> &mut Run {
+        self.input = Some(bytes.as_ref().to_vec());
+        self
+    }
+
     /// This process's environment with the added variables.
     fn environment(&self) -> Vec<(OsString, OsString)> {
         let mut all: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
@@ -85,7 +93,7 @@ impl Run {
                 .clone()
                 .unwrap_or_else(|| std::env::current_dir().unwrap()),
             env: Env::Clean(self.environment()),
-            stdin: Stdin::Null,
+            stdin: self.input.clone().map_or(Stdin::Null, Stdin::Bytes),
             timeout,
             output_cap: exec::MAX_OUTPUT_BYTES,
             limits: None,

@@ -330,17 +330,24 @@ func (u *localUses) appendsKey(to *ast.AssignStmt, v *types.Var, def *ast.Ident)
 }
 
 // madeInPlace: g is a variable of the function, a map or slice whose
-// elements are made where they are put in it (`map[string]int{}`,
-// `append(g[k], word)`), so no two of them share anything. A function that
-// gets g could put one in two places.
+// elements are maps or slices that are made where they are put in it
+// (`map[string]int{}`, `append(g[k], word)`), so no two of them share
+// anything. They have none in them, for two could get the same one later
+// (`g["a"].items = m`, `g["a"]["x"] = m`). A function that gets g could put
+// one in two places.
 func (u *localUses) madeInPlace(g *types.Var) bool {
 	info := u.info
 	if len(u.defs[g]) != 1 {
 		return false
 	}
-	switch g.Type().Underlying().(type) {
-	case *types.Map, *types.Slice:
-	default:
+	ofParts := func(t types.Type) bool {
+		switch t.Underlying().(type) {
+		case *types.Map, *types.Slice:
+			return true
+		}
+		return false
+	}
+	if t := g.Type(); !ofParts(t) || !ofParts(elemType(t)) || u.x.mayShare(elemType(elemType(t))) {
 		return false
 	}
 	def := u.defs[g][0]

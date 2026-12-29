@@ -566,7 +566,7 @@ final class LibraryTable {
         print(boolean); print(char); print(int); print(long); print(float); print(double); print(char[]); print(String); print(Object) text
         println(); println(boolean); println(char); println(int); println(long); println(float); println(double); println(char[])
         println(String); println(Object) text; printf(String,Object[]) format text; format(String,Object[]) format text
-        printf(Locale,String,Object[]) format text; checkError()
+        printf(Locale,String,Object[]) format text; format(Locale,String,Object[]) format text; checkError()
         = java.io.File outside
         new(String); new(String,String); new(File,String); separator; getName(); getPath(); getParent() null; toString(); toPath()
         exists(); isFile(); isDirectory(); length(); mkdir() folder; mkdirs() folder; createNewFile() file

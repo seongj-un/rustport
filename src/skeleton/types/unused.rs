@@ -8,7 +8,8 @@
 //! for its methods: `impl<T> Parser` is E0207.) An enum and an alias have no
 //! place for a field and are refused with the reason.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use super::refused::named_in;
 use super::{Decl, DeclBody, FieldCode, RTy, Types, names, params_shown};
@@ -74,10 +75,12 @@ impl<'d> Uses<'d> {
         let positions: BTreeMap<&str, usize> = (decl.type_params.iter().enumerate())
             .map(|(position, param)| (param.as_str(), position))
             .collect();
-        // The types left to read, with the parameters each is handed to.
-        let mut open: Vec<(&RTy, Vec<Param>)> = (decl.held().into_iter())
-            .map(|ty| (ty, Vec::new()))
+        // The types left to read, with the parameters each is handed to:
+        // the ones of a tuple share those of the tuple (issue #200).
+        let mut open: Vec<(&RTy, Rc<[Param]>)> = (decl.held().into_iter())
+            .map(|ty| (ty, Rc::default()))
             .collect();
+        let mut seen = BTreeSet::new();
         while let Some((ty, way)) = open.pop() {
             let names: Vec<&str> = match ty {
                 RTy::Param(name) => vec![name],
@@ -101,11 +104,11 @@ impl<'d> Uses<'d> {
                     let of = named_in(path, module).next();
                     let of = of.and_then(|name| numbers.get(&name)).copied();
                     for (position, arg) in args.iter().enumerate() {
-                        let mut way = way.clone();
-                        way.extend(
-                            of.filter(|of| position < self.used[*of].len())
-                                .map(|of| (of, position)),
-                        );
+                        let to = of.filter(|of| position < self.used[*of].len());
+                        let way = match to {
+                            Some(of) => way.iter().copied().chain([(of, position)]).collect(),
+                            None => way.clone(),
+                        };
                         open.push((arg, way));
                     }
                     continue;
@@ -114,10 +117,13 @@ impl<'d> Uses<'d> {
             };
             for position in names.iter().filter_map(|name| positions.get(name)) {
                 let param = (number, *position);
+                if !seen.insert((*position, way.clone())) {
+                    continue;
+                }
                 if way.is_empty() {
                     found.push(param);
                 }
-                for through in &way {
+                for through in way.iter() {
                     let waiting = self.waiting.entry(*through).or_default();
                     waiting.push(self.places.len());
                 }

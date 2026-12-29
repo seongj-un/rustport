@@ -63,10 +63,12 @@ type extractor struct {
 	flagTargets    map[*types.Var][]flagTarget
 	otherAddressed map[*types.Var]bool
 	constOf        map[*types.Var]*Const
-	// pkgUses indexes every use of a package variable (pkgVarFlags),
-	// initials their initial values, and funcUses where each function of
-	// the project is named (oneRun).
-	pkgUses  map[*types.Var][]pkgVarUse
+	// bodies are the bodies of the functions and function literals, and the
+	// files, in the index of their files, usedIn the files that use each
+	// package variable, initials the initial values of those, and funcUses
+	// where each function of the project is named (indexCode, oneRun).
+	bodies   map[ast.Node]bodyAt
+	usedIn   map[*types.Var][]*codeIndex
 	initials map[*types.Var]initial
 	funcUses map[*types.Func]*funcUse
 	// bounds holds what the permission bounds of the file modes read
@@ -90,6 +92,11 @@ type extractor struct {
 	reentrant    map[*types.Func]bool
 	declOf       map[*types.Func]funcDecl
 	methodsNamed map[string][]*types.Func
+	// pointedAt are the types a package variable is a pointer to, inPlace
+	// the ones with a value that is such a variable or a part of a value
+	// one may hold (findRegistered).
+	pointedAt map[*types.TypeName]bool
+	inPlace   map[*types.TypeName]bool
 	// genericNamed are the names of the methods of generic types.
 	genericNamed map[string]bool
 	// ifaceFlags is what the implementing methods together do with each
@@ -119,16 +126,18 @@ type extractor struct {
 	funcValues    []*types.Signature
 	unknownValues []types.Type
 	litOwner      map[*types.Var]funcDecl
-	// partsIn holds what holdsParts found of a type, reachedAll reached.
+	// partsIn holds what holdsParts found of a type, reachedAll reached, and
+	// touchedBy receiverTouches of a method.
 	partsIn    map[types.Type]bool
+	touchedBy  map[*types.Func]*touched
 	reachedAll map[reachedBy]*touched
 	// litFlags is what the literals do with their parameters, for the
 	// analysis of keepers only (analyzeParams).
 	litFlags map[*types.Var]useFlags
-	// bodies are the functions in which aliases are followed, and
-	// aliasFlags what was read of each alias since a variable was last
+	// behindVars is what varBehind has told.
+	behindVars map[*types.Var]bool
+	// aliasFlags is what was read of each alias since a variable was last
 	// asked about (usesOf).
-	bodies     map[ast.Node]*bodyUses
 	aliasFlags map[aliasAt]useFlags
 }
 
@@ -200,6 +209,7 @@ func extract(src, goroot string) (*Program, error) {
 	}
 	prog.LibraryCalls = x.libraryCalls()
 	x.checkKept()
+	x.checkInPlace()
 	x.settleFlagTargets()
 	if main, ok := m.pkgs[m.path]; ok && main.name == "main" {
 		for _, f := range main.files {
@@ -483,7 +493,8 @@ func (x *extractor) typeItem(p *pkg, f *file, d *ast.GenDecl, s *ast.TypeSpec) I
 	switch u := obj.Type().Underlying().(type) {
 	case *types.Struct:
 		c := &Class{Item: "class", Name: s.Name.Name, Exported: exported, TypeParams: params,
-			ErrorChain: []string{}, Fields: []ClassField{}, Methods: []*Method{}, Snippet: snip, ByEffect: x.followsEffect(obj)}
+			ErrorChain: []string{}, Fields: []ClassField{}, Methods: []*Method{}, Snippet: snip,
+			ByEffect: x.followsEffect(obj), InPlace: x.followsEffect(obj) && x.inPlace[obj]}
 		for i := 0; i < u.NumFields(); i++ {
 			fv := u.Field(i)
 			if fv.Embedded() {
@@ -518,7 +529,8 @@ func (x *extractor) typeItem(p *pkg, f *file, d *ast.GenDecl, s *ast.TypeSpec) I
 		return i
 	default:
 		return &TypeAlias{Item: "type_alias", Name: s.Name.Name, Exported: exported, TypeParams: params,
-			Ty: x.typ(u), Snippet: snip, Defined: true, Methods: methods, ByEffect: x.followsEffect(obj)}
+			Ty: x.typ(u), Snippet: snip, Defined: true, Methods: methods,
+			ByEffect: x.followsEffect(obj), InPlace: x.followsEffect(obj) && x.inPlace[obj]}
 	}
 }
 

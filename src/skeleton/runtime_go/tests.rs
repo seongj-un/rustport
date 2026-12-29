@@ -622,6 +622,15 @@ fn os_matches_go() {
     compare_pairs(kv, OS);
 }
 
+/// Go gives the byte 0xff for the first four and `ea 61` for the last, which
+/// no `String` is: an error, not another text (issue #166).
+#[test]
+fn unquoted_text_that_is_not_utf8_is_an_error() {
+    for s in [r#""\xff""#, r"'\xff'", r#""\377""#, r"'\377'", r#""\xeaa""#] {
+        assert_eq!(res(go::strconv::unquote(s)), "err:invalid syntax", "{s}");
+    }
+}
+
 /// Issue #103, a known difference (docs/convert-go.md): Go's strings keep
 /// bytes that are not UTF-8, the runtime's hold U+FFFD in their place. What
 /// stays bytes keeps them. The Go values beside each line are what the original
