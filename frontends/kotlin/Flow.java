@@ -315,7 +315,17 @@ final class Flow {
 
     private void holds(Project.TypeInfo data, int node, int marks) {
         List<IrTypeParameter> params = Shapes.parameters(data.tree);
-        data.components().forEach(c -> holds(field(c), node, marks, params));
+        for (Project.FieldInfo each : data.components()) {
+            Shapes.Shape part = field(each);
+            if (Types.isArray(each.type)) {
+                // It is shown by Arrays.toString, and hashed by Arrays.hashCode.
+                for (Shapes.Shape arg : part.args()) {
+                    holds(arg, node, marks, params);
+                }
+            } else {
+                holds(part, node, marks, params);
+            }
+        }
     }
 
     /** What the class has for its type parameters, each object shows as its own. */

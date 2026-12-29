@@ -2053,6 +2053,32 @@ fun main() {
     assert!(main.lines().any(|l| l == line), "{main}");
 }
 
+/// The compiler shows an array in a data class by its elements. An array in
+/// an array has no text of its own there.
+#[test]
+fn an_array_of_a_data_class_has_a_text() {
+    let program = read(
+        r#"data class Row(val name: String, val cells: IntArray)
+data class Words(val all: Array<String>)
+data class Rows(val all: Array<IntArray>)
+data class Held<T>(val one: T)
+
+fun main() {
+    println(Row("a", intArrayOf(1, 2)))
+    println(Row("a", intArrayOf(1, 2)).hashCode())
+    println(Words(arrayOf("a")))
+    println(Words(arrayOf("a")).hashCode())
+    println(Rows(arrayOf(intArrayOf(1))))
+    println(Rows(arrayOf(intArrayOf(1))).hashCode())
+    println(Held(intArrayOf(1)))
+}
+"#,
+    );
+    let text = "text that differs from run to run (toString of an array)";
+    let hash = "hash code that differs from run to run (hashCode of an array)";
+    assert_eq!(unsupported(&program), [(11, text), (12, hash), (13, text)]);
+}
+
 /// With a default of another type than the values it is no member of `Map`,
 /// but an extension of the library.
 #[test]
