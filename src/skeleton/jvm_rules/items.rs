@@ -374,7 +374,7 @@ impl<'p> Gen<'p> {
 
     /// `other`, a reference to a `from`, as the one parameter of the method
     /// at `at` wants it.
-    fn other(&self, id: Id, at: (Id, usize)) -> String {
+    pub(super) fn other(&self, id: Id, at: (Id, usize)) -> String {
         let param = self.decls[at.0].methods[at.1]
             .func
             .and_then(|f| f.params.first());
@@ -492,10 +492,15 @@ impl<'p> Gen<'p> {
             None if record => {
                 let one =
                     |(_, n): &(&str, &str)| format!("jvm::objects::equals(&self.{n}, &other.{n})");
-                own.iter()
-                    .map(one)
-                    .collect::<Vec<_>>()
-                    .join("\n            && ")
+                // JDK 25 looks at the last field first, and at no field of a
+                // record that is the same object.
+                let fields: Vec<String> = own.iter().rev().map(one).collect();
+                let same = if handle {
+                    "Rc::ptr_eq(&self.0, &other.0)\n            || "
+                } else {
+                    ""
+                };
+                format!("{same}{}", fields.join("\n            && "))
             }
             None => "Rc::ptr_eq(&self.0, &other.0)".into(),
         };

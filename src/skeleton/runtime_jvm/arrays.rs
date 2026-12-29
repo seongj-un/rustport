@@ -170,9 +170,10 @@ pub fn equals<T: Object>(a: &Array<T>, b: &Array<T>) -> bool {
     alike(a, b, super::objects::equals)
 }
 
-/// `Arrays.deepEquals(a, b)` for arrays of arrays.
+/// `Arrays.deepEquals(a, b)` for arrays of arrays, or of objects that can be
+/// some.
 pub fn deep_equals<T: Object>(a: &Array<T>, b: &Array<T>) -> bool {
-    alike(a, b, T::deep_equals)
+    alike(a, b, |x, y| x.asks() && x.same(y) || x.deep_equals(y))
 }
 
 fn alike<T: Object>(a: &Array<T>, b: &Array<T>, equal: impl Fn(&T, &T) -> bool) -> bool {
