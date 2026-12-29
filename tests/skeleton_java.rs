@@ -4976,6 +4976,130 @@ task5 10\n";
     assert_eq!(printed, expected);
 }
 
+/// `who(T)` of `Named<T>` is `who(String)` in a class that implements
+/// `Named<String>`, and the superclass has the code for it.
+#[test]
+fn a_method_of_a_superclass_answers_for_an_interface_with_type_arguments() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Named<T> {
+        default String who(T x) { return "Named" + x; }
+        default String twice(T x) { return who(x) + who(x); }
+    }
+    static class Base {
+        public String who(String x) { return "Base" + x; }
+    }
+    static class Won extends Base implements Named<String> { }
+    static class Under extends Won { }
+    static class Far extends Base implements Named<String> {
+        String both(String x) { return Named.super.who(x) + who(x) + super.who(x); }
+    }
+    static class Plain implements Named<List<String>> { }
+    static class Other extends Base implements Named<List<String>> { }
+
+    interface Pairs<B> {
+        default String pair(B b) { return "Pairs" + b; }
+    }
+    static class Pair<A> {
+        public String pair(A a) { return "Pair" + a; }
+    }
+    static class Two<X> extends Pair<X> implements Pairs<X> { }
+
+    interface Asks<T> {
+        boolean ok(T x, int most);
+    }
+    static class Checks {
+        public boolean ok(String x, int most) { return x.length() <= most; }
+    }
+    static class Asked extends Checks implements Asks<String> { }
+
+    public static void main(String[] args) {
+        List<Named<String>> all = List.of(new Won(), new Under(), new Far());
+        for (Named<String> one : all) System.out.println(one.who("1") + " " + one.twice("2"));
+        System.out.println(new Won().who("3") + " " + new Far().both("4"));
+        Named<List<String>> plain = new Plain(), other = new Other();
+        System.out.println(plain.who(List.of("5")) + " " + other.twice(List.of("6")) + " " + new Other().who("7"));
+        Pairs<String> two = new Two<>();
+        System.out.println(two.pair("8"));
+        Asks<String> asks = new Asked();
+        System.out.println(asks.ok("a", 1) + " " + asks.ok("bc", 1));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let all: jvm::List<Named<jvm::JString>> = jvm::List::of([Won::new().into(), Under::new().into(), Far::new().into()]);
+for one in &all {
+    jvm::system::out_println(&jvm::concat!(one.who_object(&"1".into()), " ", one.twice(&"2".into())));
+}
+jvm::system::out_println(&jvm::concat!(Won::new().who_string(&Some("3".into())), " ", Far::new().both(&"4".into())));
+let one = |x: &str| jvm::List::of([jvm::JString::from(x)]);
+let (plain, other): (Named<jvm::List<jvm::JString>>, Named<jvm::List<jvm::JString>>) = (Plain::new().into(), Other::new().into());
+jvm::system::out_println(&jvm::concat!(plain.who_object(&one("5")), " ", other.twice(&one("6")), " ", Other::new().who_string(&Some("7".into()))));
+let two: Pairs<jvm::JString> = Two::new().into();
+jvm::system::out_println(&two.pair(&"8".into()));
+let asks: Asks<jvm::JString> = Asked::new().into();
+jvm::system::out_println(&jvm::concat!(asks.ok_object_int(&"a".into(), 1), " ", asks.ok_object_int(&"bc".into(), 1)));"#,
+        ),
+        ("Named::named_who_object", r#"jvm::concat!("Named", x)"#),
+        (
+            "Named::twice",
+            "jvm::concat!(self.who_object(x), self.who_object(x))",
+        ),
+        ("Base::who_string", r#"jvm::concat!("Base", x)"#),
+        (
+            "Far::both",
+            "jvm::concat!(self.named_super_who_object(x), self.who_object(x), self.super_who_string(&Some(x.clone())))",
+        ),
+        ("Pairs::pairs_pair", r#"jvm::concat!("Pairs", b)"#),
+        ("Pair::pair", r#"jvm::concat!("Pair", a)"#),
+        (
+            "Checks::ok_string_int",
+            "x.as_ref().unwrap().length() <= most",
+        ),
+    ]);
+    // What JDK 25 prints.
+    let expected = "\
+Base1 Base2Base2\n\
+Base1 Base2Base2\n\
+Base1 Base2Base2\n\
+Base3 Named4Base4Base4\n\
+Named[5] Named[6]Named[6] Base7\n\
+Pair8\n\
+true false\n";
+    assert_eq!(printed, expected);
+
+    // Nothing calls the method of `Checks`, so its list may have a `null`.
+    let made = Made::from(
+        r#"
+import java.util.*;
+public class Main {
+    interface Asks<T> { boolean ok(List<T> all); }
+    static class Checks { public boolean ok(List<String> all) { return all.isEmpty(); } }
+    static class Asked extends Checks implements Asks<String> { }
+    interface Gives<T> { List<T> all(T x); }
+    static class Has { public List<String> all(String x) { return Arrays.asList(x, null); } }
+    static class Given extends Has implements Gives<String> { }
+    public static void main(String[] args) {
+        Asks<String> asks = new Asked();
+        Gives<String> gives = new Given();
+        System.out.println(asks.ok(List.of("a")) + " " + gives.all("b"));
+    }
+}
+"#,
+    );
+    let (sure, open) = ("jvm::List<jvm::JString>", "jvm::List<Option<jvm::JString>>");
+    let expected = [
+        format!("Main.java:4: a method whose parameter all is a {sure} for one whose is a {open}"),
+        format!("Main.java:9: a method that gives a {open} for one that gives a {sure}"),
+    ];
+    assert_eq!(made.stops(), expected);
+}
+
 /// The `compareTo` of a class with others below it, which can get `null`.
 #[test]
 fn a_closed_type_is_compared_where_null_can_be() {

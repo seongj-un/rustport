@@ -598,17 +598,26 @@ impl<'p> Gen<'p> {
     }
 
     /// The method of `group` that an object of the class `id` answers to:
-    /// where it is declared, nearest first, or the one of a superclass that
-    /// answers for an interface's without saying so.
+    /// where it is declared, nearest first. That of a superclass and that of
+    /// an interface it knows nothing of can be one function of `id`, by their
+    /// name: then it has the parameters of the nearest.
     fn reached(&self, id: Id, group: usize) -> Option<(Id, usize)> {
         let mut ids = vec![id];
         ids.extend(self.decls.above(id));
-        ids.into_iter().find_map(|d| {
-            let at = self.decls[d]
-                .methods
-                .iter()
-                .position(|m| m.group == group)?;
-            Some((d, at))
+        let nearest = |is: &dyn Fn(Id, usize) -> bool| {
+            ids.iter().find_map(|d| {
+                let mut all = 0..self.decls[*d].methods.len();
+                Some((*d, all.find(|at| is(*d, *at))?))
+            })
+        };
+        let found = nearest(&|d, at| self.decls[d].methods[at].group == group)?;
+        if self.decls.superclass(id).is_none() {
+            return Some(found);
+        }
+        let name = &self.names.methods[found.0][found.1];
+        nearest(&|d, at| {
+            let m = &self.decls[d].methods[at];
+            !m.is_static && !m.private && self.names.methods[d][at] == *name
         })
     }
 
@@ -713,14 +722,14 @@ impl<'p> Gen<'p> {
             let interface = self.decls.super_interface(id, name)?;
             let there = interface.and_then(|i| self.decls.group_in(i, signature));
             let group = there.unwrap_or(own);
-            let above = interface.map_or_else(|| self.decls.above(id), |i| vec![i]);
-            let code = above.into_iter().find_map(|a| {
-                let found = self.decls.implementation(a, group)?;
-                (found.0 != id).then_some(found)
-            });
+            // The plain `super` is the superclass and never an interface.
+            let above = interface.or_else(|| self.decls.superclass(id));
+            let code = above.and_then(|a| self.decls.implementation(a, group));
             calls.extend(code.map(|code| (interface, code)));
         }
-        let one = calls.values().collect::<BTreeSet<_>>().len() == 1;
+        // One without code here is the `super` of another overload.
+        let all = calls.len() == named.len();
+        let one = all && calls.values().collect::<BTreeSet<_>>().len() == 1;
         for (interface, code) in calls {
             let interface = interface.filter(|_| !one);
             self.super_call(id, at, interface, code)?;
@@ -1054,6 +1063,9 @@ pub(super) fn argument(name: &str, have: &str, want: &str) -> Result<String, Str
             {
                 Ok(name.into())
             }
+            _ if super::types::differ_in_null(have, want) => Err(format!(
+                "a method whose parameter {name} is a {have} for one whose is a {want}"
+            )),
             _ => Ok(format!("&{name}.clone().into()")),
         },
         (None, None) => match optional(want) {

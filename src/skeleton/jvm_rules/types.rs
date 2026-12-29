@@ -317,8 +317,15 @@ impl Types<'_, '_> {
                     false => format!("jvm::v(&{expr})"),
                 }
             }
-            _ if self.owned(from)? == self.owned(to)? => expr.to_string(),
-            _ => format!("{expr}.into()"),
+            _ => match (self.owned(from)?, self.owned(to)?) {
+                (from, to) if from == to => expr.to_string(),
+                (from, to) if differ_in_null(&from, &to) => {
+                    return Err(format!(
+                        "a method that gives a {from} for one that gives a {to}"
+                    ));
+                }
+                _ => format!("{expr}.into()"),
+            },
         })
     }
 
@@ -339,6 +346,34 @@ impl Types<'_, '_> {
             (false, false) => self.convert(call, from.0, to.0)?,
         })
     }
+}
+
+/// Whether two types, as Rust writes them, differ only in what may be `null`
+/// in them: a `List<Option<JString>>` cannot be had from a `List<JString>`.
+pub(super) fn differ_in_null(one: &str, other: &str) -> bool {
+    fn without_options(ty: &str) -> String {
+        let mut plain = String::new();
+        let mut options = Vec::new();
+        for part in ty.split_inclusive(['<', '>']) {
+            let option = part.strip_suffix("Option<");
+            let option = option.filter(|before| !before.ends_with(char::is_alphanumeric));
+            match (option, part.strip_suffix('>')) {
+                (Some(before), _) => {
+                    plain.push_str(before);
+                    options.push(true);
+                }
+                (_, Some(before)) if options.pop() == Some(true) => plain.push_str(before),
+                _ => {
+                    plain.push_str(part);
+                    if part.ends_with('<') {
+                        options.push(false);
+                    }
+                }
+            }
+        }
+        plain
+    }
+    one != other && without_options(one) == without_options(other)
 }
 
 /// `<A: jvm::Object, B: jvm::Object>`, or `<A, B>` without the bounds.

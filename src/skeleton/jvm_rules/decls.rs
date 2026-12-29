@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{self, Function, Item, JvmKind, JvmType, Program, Type};
+use crate::ir::{self, Function, Item, JvmKind, JvmType, Program, Type, TypeBound};
 
 use super::source::{self, Token};
 
@@ -632,16 +632,24 @@ impl<'p> Decls<'p> {
         }
         // `class A { void run() }`, `class B extends A implements Runs`:
         // nothing in `A` says that its method answers for `Runs`.
-        let signature = self.signature(group)?;
+        let above = self.above(id);
+        let asked: Vec<(Id, usize)> = std::iter::once(&id)
+            .chain(&above)
+            .filter_map(|of| {
+                let mut methods = self.all[*of].methods.iter();
+                Some((*of, methods.position(|m| m.group == group)?))
+            })
+            .collect();
         let same = classes[1..].iter().find_map(|c| {
             let methods = &self.all[*c].methods;
-            let at = methods.iter().position(|m| {
-                m.signature == signature && !m.is_abstract && !m.is_static && !m.private
-            })?;
+            let mut code = (0..methods.len()).filter(|at| {
+                let m = &methods[*at];
+                !m.is_abstract && !m.is_static && !m.private
+            });
+            let at = code.find(|at| asked.iter().any(|one| self.same_in(id, (*c, *at), *one)))?;
             Some((*c, at))
         });
         same.or_else(|| {
-            let above = self.above(id);
             // The most specific default: one that no other in reach overrides.
             above.iter().find_map(|a| {
                 let found = own(*a)?;
@@ -651,6 +659,49 @@ impl<'p> Decls<'p> {
                 (!hidden).then_some(found)
             })
         })
+    }
+
+    /// Whether two methods are one in the class `id`, which has them from two
+    /// types above it: by the parameters that they have there. `who(T)` of
+    /// `Named<T>` is `who(String)` in a class that implements
+    /// `Named<String>`.
+    fn same_in(&self, id: Id, a: (Id, usize), b: (Id, usize)) -> bool {
+        let [one, other] = [a, b].map(|(of, at)| &self.all[of].methods[at]);
+        one.java == other.java
+            && (one.signature == other.signature || self.params_in(id, a) == self.params_in(id, b))
+    }
+
+    /// The parameters of a method above `id` as `id` has them, by their
+    /// classes: two methods of a class that differ only in type arguments do
+    /// not compile.
+    fn params_in(&self, id: Id, (of, at): (Id, usize)) -> Vec<Type> {
+        let Some(f) = self.all[of].methods[at].func else {
+            return Vec::new();
+        };
+        let object = || Type::Runtime {
+            name: "java.lang.Object".into(),
+            args: Vec::new(),
+        };
+        let bound = |of: &[TypeBound], name: &str| {
+            let bound = of.iter().find(|b| b.name == name);
+            bound.and_then(|b| b.bounds.first()).cloned()
+        };
+        let here = |name: &str| {
+            let bound = bound(&self.all[id].jvm.type_bounds, name);
+            bound.unwrap_or_else(object)
+        };
+        let args = self.args_above(id, of).unwrap_or_default();
+        let params = self.all[of].type_params();
+        let there = |name: &str| {
+            if f.type_params.iter().any(|p| p == name) {
+                let bounds = f.jvm.as_ref().map(|jvm| &jvm.type_bounds[..]);
+                return bound(bounds.unwrap_or_default(), name).unwrap_or_else(object);
+            }
+            let at = params.iter().position(|p| p == name);
+            let arg = at.and_then(|at| args.get(at)).cloned();
+            arg.map_or_else(|| here(name), |arg| class_of(&arg, &here))
+        };
+        f.params.iter().map(|p| class_of(&p.ty, &there)).collect()
     }
 
     /// The signature a group was first declared with.
@@ -979,6 +1030,28 @@ fn used_types(program: &Program) -> BTreeSet<(String, String)> {
 /// Whether other code can have the object before its constructor is done.
 pub(super) fn leaks_this(f: &Function) -> bool {
     f.jvm.as_ref().is_some_and(|jvm| jvm.leaks_this)
+}
+
+/// The class of `ty`, which is all that the JVM sees of it: `param` is the
+/// type that stands for a type parameter.
+fn class_of(ty: &Type, param: &dyn Fn(&str) -> Type) -> Type {
+    match ty {
+        Type::TypeParam { name } => class_of(&param(name), param),
+        Type::Named { name, file, .. } => Type::Named {
+            name: name.clone(),
+            file: file.clone(),
+            args: Vec::new(),
+        },
+        Type::Runtime { name, .. } => Type::Runtime {
+            name: name.clone(),
+            args: Vec::new(),
+        },
+        Type::JvmArray { element } => Type::JvmArray {
+            element: Box::new(class_of(element, param)),
+        },
+        Type::JvmNullable { target } => class_of(target, param),
+        _ => ty.clone(),
+    }
 }
 
 /// `ty` with `args` for the type parameters `params`; a raw type's are any
