@@ -719,16 +719,19 @@ impl<'p> Decls<'p> {
         }
     }
 
-    /// Every name after `new` and before `::new`.
+    /// Every name after `new` and before `::new`: each of `Outer.Inner`.
     fn made(&self) -> BTreeSet<&'p str> {
         let mut made = BTreeSet::new();
         for d in &self.all {
-            made.extend(
-                d.tokens
-                    .windows(2)
-                    .filter(|w| w[0].is("new"))
-                    .map(|w| w[1].text),
-            );
+            for (at, _) in d.tokens.iter().enumerate().filter(|(_, t)| t.is("new")) {
+                let mut name = d.tokens[at + 1..].iter();
+                while let Some(part) = name.next() {
+                    made.insert(part.text);
+                    if !name.next().is_some_and(|t| t.is(".")) {
+                        break;
+                    }
+                }
+            }
             let of = d
                 .tokens
                 .windows(3)

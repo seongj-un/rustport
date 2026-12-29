@@ -4349,6 +4349,49 @@ first
     );
 }
 
+/// `new Outer.Inner()` makes an object of `Inner`.
+#[test]
+fn a_class_that_is_made_by_its_whole_name_has_objects() {
+    let made = Made::good(
+        r#"
+public class Main {
+    static class Outer {
+        static class Inner {
+            Inner() { System.out.println("made"); }
+        }
+        static class Names {
+            static int three() { return 3; }
+        }
+    }
+    public static void main(String[] args) {
+        new Outer.Inner();
+        System.out.println(Outer.Names.three());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let _ = Inner::new();
+jvm::system::out_println(&Names::three());"#,
+        ),
+        (
+            "Inner::new",
+            r#"jvm::system::out_println("made");
+Inner(Rc::new(InnerFields {}))"#,
+        ),
+        ("Names::three", r#"3"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        r#"made
+3
+"#
+    );
+}
+
 /// A field with the name of one above it is another field, and `super.who()`
 /// is the code of the nearest class above that has some.
 #[test]
@@ -4440,6 +4483,179 @@ base1MB1KBKL
 "#
     );
 }
+
+/// An object that other code has when its constructor ends in an exception stays
+/// as far as it came.
+#[test]
+fn an_object_of_a_constructor_that_failed_is_still_there() {
+    let made = Made::good(
+        r#"
+import java.util.ArrayList;
+import java.util.List;
+public class Main {
+    static final List<Base> ALL = new ArrayList<>();
+    static abstract class Base {
+        String log = "b";
+        Base(int n) {
+            ALL.add(this);
+            if (n < 0) throw new IllegalArgumentException("n " + n);
+            log += n;
+        }
+        abstract String told();
+    }
+    static class Low extends Base {
+        int left = 7;
+        final List<String> words = new ArrayList<>();
+        Low(int n) throws Exception {
+            super(n);
+            words.add("w" + n);
+            if (n == 0) throw new Exception("zero");
+            left = n;
+        }
+        String told() { return log + left + words; }
+    }
+    public static void main(String[] args) {
+        for (int n = 1; n > -2; n--) {
+            try {
+                System.out.println("made " + new Low(n).told());
+            } catch (Exception e) {
+                System.out.println(e.getMessage());
+            }
+        }
+        for (Base b : ALL) System.out.println(b.told());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        ("Main::init_all", "jvm::ArrayList::new()"),
+        (
+            "Main::main",
+            r#"let print = |x: jvm::JString| jvm::system::out_println(&x);
+for n in [1, 0, -1] {
+    match Low::new(n) {
+        Ok(low) => print(jvm::concat!("made ", low.told())),
+        Err(e) => print(jvm::concat!(e.get_message())),
+    }
+}
+for b in &Main::all() {
+    print(b.told());
+}"#,
+        ),
+        (
+            "Base::construct",
+            r#"self.log.set("b".into());
+Main::all().add(self.clone());
+if n < 0 {
+    return Err(jvm::Throwable::new("java.lang.IllegalArgumentException", &jvm::concat!("n ", n)));
+}
+self.log.set(jvm::concat!(self.log.get(), n));
+Ok(())"#,
+        ),
+        (
+            "Low::construct",
+            r#"Base::from(self.clone()).construct(n)?;
+self.left.set(7);
+self.words.set(Some(jvm::ArrayList::new()));
+self.words.get().unwrap().add(jvm::concat!("w", n));
+if n == 0 {
+    return Err(jvm::Throwable::new("java.lang.Exception", "zero"));
+}
+self.left.set(n);
+Ok(())"#,
+        ),
+        (
+            "Low::told",
+            r#"jvm::concat!(self.log.get(), self.left.get(), self.words.get())"#,
+        ),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        r#"made b11[w1]
+zero
+n -1
+b11[w1]
+b07[w0]
+b0null
+"#
+    );
+}
+
+/// The `this(..)` of a class inside a constructor is none of the constructor's
+/// own, which runs the initialisers of the fields.
+#[test]
+fn a_class_in_a_constructor_has_calls_of_its_own() {
+    let made = Made::good(
+        r#"
+public class Main {
+    static String log = "";
+    static class Up {
+        final String up;
+        Up(String up) { this.up = up; log += this; }
+        public String toString() { return "u" + up; }
+    }
+    static class Low extends Up {
+        int n = 4;
+        String word = "w";
+        Low(String s) {
+            super(s);
+            class In extends Up {
+                In(int x) { super("in" + x); }
+                In() { this(3); }
+            }
+            log += new In() + word + n;
+        }
+        public String toString() { return "l" + n + word + super.toString(); }
+    }
+    public static void main(String[] args) {
+        System.out.println(new Low("a") + " " + log);
+    }
+}
+"#,
+    );
+    let slot = made.slot("Low::construct");
+    assert!(slot.ts_source.contains("int n = 4;"), "{}", slot.ts_source);
+    let hints = slot.hints.join("\n");
+    assert!(hints.contains("`super(..)` calls on"), "{hints}");
+    assert!(!hints.contains("`this(..)` calls on"), "{hints}");
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let low = Low::new("a".into());
+jvm::system::out_println(&jvm::concat!(low, " ", Main::log()));"#,
+        ),
+        (
+            "Up::construct",
+            r#"self.up.set(up);
+Main::set_log(jvm::concat!(Main::log(), self));"#,
+        ),
+        ("Up::up_to_string", r#"jvm::concat!("u", self.up.get())"#),
+        (
+            "Low::construct",
+            r#"Up::from(self.clone()).construct(s);
+self.n.set(4);
+self.word.set(Some("w".into()));
+Main::set_log(jvm::concat!(Main::log(), In::new(), self.word.get(), self.n.get()));"#,
+        ),
+        (
+            "Low::to_string",
+            r#"jvm::concat!("l", self.n.get(), self.word.get(), self.super_to_string())"#,
+        ),
+        (
+            "In::construct_int",
+            r#"Up::from(self.clone()).construct(jvm::concat!("in", x));"#,
+        ),
+        ("In::construct", r#"self.construct_int(3);"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        r#"l4wua l0nulluauin3w4
+"#
+    );
+}
+
 /// Outside of a family of classes that Java hands an object or a variable to
 /// without a word: those come before the constructor.
 #[test]

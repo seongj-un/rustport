@@ -1073,10 +1073,19 @@ impl<'p> Gen<'p> {
 }
 
 /// Whether the constructor has a `this(..)` or `super(..)`, which can come
-/// after statements of its own (`outer.super(..)` too).
+/// after statements of its own (`outer.super(..)` too). It is in no block: one
+/// that is belongs to a constructor of a class in this one.
 fn calls(f: &Function, word: &str) -> bool {
+    let mut depth = 0;
     let tokens = source::tokens(&f.snippet.source, 1);
-    tokens.windows(2).any(|w| w[0].is(word) && w[1].is("("))
+    tokens.windows(2).any(|w| {
+        match w[0].text {
+            "{" => depth += 1,
+            "}" => depth -= 1,
+            _ => {}
+        }
+        depth == 1 && w[0].is(word) && w[1].is("(")
+    })
 }
 
 /// `TabFields { .. }`, a line for each field.
