@@ -358,9 +358,6 @@ fn null_is_where_java_has_it() {
         &[
             fills!("Fixed", "note: String?", "note"),
             fills!("Box", "held: T", "held"),
-            // Java takes every method that a constructor calls as one that may
-            // read all fields; Kotlin looks at what `text()` reads.
-            ("Early", "  .before: String? mutated", "  .before: String?"),
         ],
     );
     assert_eq!(unsupported(&kotlin), []);
@@ -371,7 +368,7 @@ fn null_is_where_java_has_it() {
 class NoText : Box<String?>
   NoText() void
 class Early changed
-  .before: String?
+  .before: String? mutated
   .name: String? mutated
   each: before name
   Early() void leaks implicit
@@ -419,6 +416,52 @@ fn leaks(program: &Program) -> (Vec<&str>, Vec<&str>) {
         to.push(each.signature.as_str());
     }
     (out, kept)
+}
+
+/// It calls a method of its own, hands itself on, or the constructor it
+/// calls first does.
+#[test]
+fn a_constructor_gives_the_object_out_where_java_does() {
+    let (java, kotlin) = assert_twins(
+        "leaks",
+        &[
+            // The value that a property is declared with is a step of its own.
+            (
+                "Later",
+                "  .read: IntSupplier? mutated",
+                "  .read: IntSupplier? mutated\n  each: n",
+            ),
+        ],
+    );
+    assert_eq!(unsupported(&java), []);
+    assert_eq!(unsupported(&kotlin), []);
+    let (out, kept) = leaks(&kotlin);
+    assert_eq!(
+        out,
+        [
+            "Two(int)",
+            "Two(java.lang.String)",
+            "Mid(int)",
+            "Below(int)",
+            "Idle(int)",
+            "Upper()",
+            "Later(int)",
+            "Whole()",
+        ]
+    );
+    assert_eq!(
+        kept,
+        [
+            "Quiet(int)",
+            "Two()",
+            "Two(boolean)",
+            "Mid(boolean)",
+            "Below()",
+            "Later(java.lang.String)",
+            "Part()",
+            "Linked(Linked)",
+        ]
+    );
 }
 
 /// To read a property is to call a method when it has code of its own, and

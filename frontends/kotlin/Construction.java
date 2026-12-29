@@ -39,6 +39,8 @@ final class Construction {
         final Set<Project.FieldInfo> touches = new HashSet<>();
         /** Fields set after others may have looked. */
         final Set<Project.FieldInfo> late = new HashSet<>();
+        /** Fields set when other code has run on the object. */
+        final Set<Project.FieldInfo> after = new HashSet<>();
         /** It hands the object on: anything may have seen it from there on. */
         boolean gives;
         /** It calls a method of the object. What that one does with it counts above. */
@@ -69,7 +71,7 @@ final class Construction {
     /** The fields that get a value when code outside the constructors may have read them before. */
     Set<Project.FieldInfo> setLate(Project.TypeInfo type) {
         Set<Project.FieldInfo> all = new HashSet<>();
-        type.methods.stream().filter(Project.MethodInfo::isConstructor).forEach(m -> all.addAll(effect(m).late));
+        type.methods.stream().filter(Project.MethodInfo::isConstructor).forEach(m -> all.addAll(effect(m).after));
         all.removeIf(f -> f.owner != type);
         return all;
     }
@@ -123,6 +125,9 @@ final class Construction {
         private void touches(Project.FieldInfo field) {
             if (effect.gives || effect.reads.contains(field)) {
                 effect.late.add(field);
+            }
+            if (effect.gives || effect.calls || effect.reads.contains(field)) {
+                effect.after.add(field);
             }
             effect.touches.add(field);
         }
