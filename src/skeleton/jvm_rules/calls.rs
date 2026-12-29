@@ -4,9 +4,9 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{self, Import, LibraryUse, Module, Program, Type, Unsupported};
+use crate::ir::{self, Import, Item, LibraryUse, Module, Program, Type, Unsupported};
 
-use super::decls::{Decls, Id};
+use super::decls::{Decls, Form, Id, has};
 use super::library;
 use super::source::{Kind, Token};
 
@@ -47,11 +47,11 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
     let asking = Asking::new(program, decls);
     let fills = |member: &String| member.ends_with(".toArray(Object[])");
     let fills = program.library_calls.iter().any(fills);
-    for (id, code) in decls.ids().zip(asking.code()) {
-        found.extend(asking.asked(id, &code));
+    for (id, code) in decls.ids().zip(&asking.code) {
+        found.extend(asking.asked(id, code));
         let fields = decls[id].fields().into_iter().chain(decls[id].statics());
         let fields: BTreeSet<&str> = fields.map(|f| f.name.as_str()).collect();
-        let filled = filled_arrays(&code, &fields).into_iter();
+        let filled = filled_arrays(code, &fields).into_iter();
         for line in filled.filter(|_| fills) {
             let reason = "toArray with an array that may be longer than the collection: the JVM runtime gives a new one";
             found.push(at(decls, id, line, reason.into()));
@@ -79,14 +79,37 @@ fn in_file(decls: &Decls, file: &str, line: u32, construct: String) -> Unsupport
     }
 }
 
+/// A place in the code of a type.
+#[derive(Clone, Copy)]
+struct Place {
+    id: Id,
+    /// In its [`Asking::code`].
+    at: usize,
+}
+
+/// Where a type is in the code of the one around it: before the token `at`,
+/// after `earlier` other types there. Names in the block that ends at `until`
+/// can mean it, when the type is one of a method.
+#[derive(Clone, Copy)]
+struct Written {
+    at: usize,
+    earlier: usize,
+    until: usize,
+}
+
 /// What the names in the code are.
 struct Asking<'a, 'p> {
     decls: &'a Decls<'p>,
     modules: BTreeMap<&'p str, &'p Module>,
-    /// The types of the program by their names with the package, and those in
-    /// each of them by their own. Methods can have some of one name.
+    /// The words of each type without those of the types in it, which its
+    /// source has too: Java looks for the names in them from there.
+    code: Vec<Vec<Token<'p>>>,
+    written: BTreeMap<Id, Written>,
+    /// The types of the program by their names with the package, those that
+    /// are members of each of them by their own, and those in its methods.
     whole: BTreeMap<String, Id>,
-    inside: BTreeMap<(Id, &'p str), Vec<Id>>,
+    members: BTreeMap<(Id, &'p str), Id>,
+    locals: BTreeMap<(Id, &'p str), Vec<Id>>,
     type_params: BTreeSet<&'p str>,
     /// The `[]` that a variable of each name has at least.
     arrays: BTreeMap<&'p str, usize>,
@@ -103,8 +126,11 @@ impl<'a, 'p> Asking<'a, 'p> {
         let mut asking = Asking {
             decls,
             modules: modules.collect(),
+            code: Vec::new(),
+            written: BTreeMap::new(),
             whole: BTreeMap::new(),
-            inside: BTreeMap::new(),
+            members: BTreeMap::new(),
+            locals: BTreeMap::new(),
             type_params: BTreeSet::new(),
             arrays: declared(decls),
             boxes: BTreeSet::new(),
@@ -115,7 +141,11 @@ impl<'a, 'p> Asking<'a, 'p> {
             let whole = asking.with_package(id, decl.name);
             asking.whole.insert(whole, id);
             if let (Some(outer), Some(name)) = (asking.outer(id), decl.simple()) {
-                asking.inside.entry((outer, name)).or_default().push(id);
+                if decl.name.ends_with(&format!(".{name}")) {
+                    asking.members.insert((outer, name), id);
+                } else {
+                    asking.locals.entry((outer, name)).or_default().push(id);
+                }
             }
             let methods = decl.methods.iter().filter_map(|m| m.func);
             let functions = methods.chain(&decl.jvm.constructors);
@@ -142,37 +172,65 @@ impl<'a, 'p> Asking<'a, 'p> {
                 }
             });
         }
+        asking.read();
         asking
     }
 
-    /// The words of each type without those of the types in it, which its
-    /// source has too: Java looks for the names in them from there.
-    fn code(&self) -> Vec<Vec<Token<'p>>> {
+    /// Finds the code of each type and where the others are in it.
+    fn read(&mut self) {
         let mut inner: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
         for id in self.decls.ids() {
             if let Some(outer) = self.outer(id) {
                 inner.entry(outer).or_default().push(id);
             }
         }
-        let code = self.decls.ids().map(|id| {
+        // The source of `A(o -> ..) { .. }` starts with the arguments, which
+        // are code of the enum and can have classes of their own.
+        let skipped = |id: Id| match self.decls[id].form {
+            Form::Body(_) => body_of(&self.decls[id].tokens),
+            _ => 0,
+        };
+        for id in self.decls.ids() {
             let mut inner = inner.remove(&id).unwrap_or_default();
             inner.sort_by_key(|id| {
                 let span = &self.decls[*id].snippet().span;
                 (span.line, span.column)
             });
-            let mut rest = &self.decls[id].tokens[..];
-            let mut code = Vec::new();
-            for within in inner.into_iter().map(|id| &self.decls[id].tokens) {
-                let mut places = rest.windows(within.len().max(1));
-                if let Some(at) = places.position(|there| there == within) {
-                    code.extend(&rest[..at]);
-                    rest = &rest[at + within.len()..];
-                }
+            let all = &self.decls[id].tokens[skipped(id)..];
+            let mut cuts = Vec::new();
+            let mut from = 0;
+            for id in inner {
+                let within = &self.decls[id].tokens;
+                let mut places = all[from..].windows(within.len().max(1));
+                let Some(at) = places.position(|there| there == within) else {
+                    continue;
+                };
+                let (at, end) = (from + at, from + at + within.len());
+                let body = at + skipped(id);
+                from = if body > at { at + 1 } else { end };
+                cuts.push((body, end, id));
             }
-            code.extend(rest);
-            code
-        });
-        code.collect()
+            cuts.sort_unstable();
+            let mut code: Vec<Token> = Vec::with_capacity(all.len());
+            let mut from = 0;
+            let mut places = Vec::with_capacity(cuts.len());
+            for (body, end, id) in cuts {
+                code.extend(&all[from..body]);
+                places.push((id, code.len()));
+                from = end;
+            }
+            code.extend(&all[from..]);
+            for (earlier, (id, at)) in places.into_iter().enumerate() {
+                let until = at + closing(&code[at..]);
+                let written = Written { at, earlier, until };
+                self.written.insert(id, written);
+            }
+            self.code.push(code);
+        }
+        let written = &self.written;
+        for all in self.locals.values_mut() {
+            all.sort_by_key(|id| written.get(id).map(|w| (w.at, w.earlier)));
+        }
     }
 
     /// `o instanceof ArrayList`, `(LinkedList<String>) o` and `case Runnable
@@ -184,40 +242,12 @@ impl<'a, 'p> Asking<'a, 'p> {
     fn asked(&self, id: Id, tokens: &[Token]) -> Vec<Unsupported> {
         let mut found = Vec::new();
         for (i, t) in tokens.iter().enumerate() {
-            let word = match t.text {
-                "instanceof" => "instanceof",
-                "case" => "a case of",
-                "(" => "a cast to",
+            let (place, after) = (Place { id, at: i }, &tokens[i + 1..]);
+            let (word, reasons) = match t.text {
+                "instanceof" => ("instanceof", self.pattern(place, after, false)),
+                "case" => ("a case of", self.cases(place, after)),
+                "(" => ("a cast to", self.cast(place, after)),
                 _ => continue,
-            };
-            let from = i + 1 + usize::from(tokens.get(i + 1).is_some_and(|t| t.is("final")));
-            let Some((name, end)) = type_name(&tokens[from..]) else {
-                continue;
-            };
-            let after = &tokens[from + end..];
-            let arrays = array_marks(after);
-            let reasons = if word == "a cast to" {
-                let is_type = after.get(2 * arrays).is_some_and(|t| t.is(")"));
-                let value = after.get(2 * arrays + 1..).filter(|_| is_type);
-                let reason = value.and_then(|value| match arrays {
-                    0 => self.wrong_cast(id, &name, value),
-                    _ if self.is_array(value) => None,
-                    // One with other elements stops the program there.
-                    1 if self.is_object(id, &name) => None,
-                    _ => self.untold_array(&name, arrays),
-                });
-                reason.map(|r| (t.line, r)).into_iter().collect()
-            } else if after.first().is_some_and(|t| t.is("(")) {
-                self.parts(id, &name, after)
-            } else {
-                let binds = |n: &Token| n.kind == Kind::Word && !n.is("when");
-                let is_type = arrays > 0 || after.first().is_some_and(binds);
-                let reason = match arrays {
-                    _ if word != "instanceof" && !is_type => None,
-                    0 => self.untold(id, &name),
-                    _ => self.untold_array(&name, arrays),
-                };
-                reason.map(|r| (t.line, r)).into_iter().collect()
             };
             for (line, reason) in reasons {
                 found.push(at(self.decls, id, line, format!("{word} {reason}")));
@@ -226,10 +256,85 @@ impl<'a, 'p> Asking<'a, 'p> {
         found
     }
 
+    /// Why the cast whose parenthesis is before `tokens` cannot be written.
+    fn cast(&self, place: Place, tokens: &[Token]) -> Vec<(u32, String)> {
+        let Some((name, end)) = type_name(tokens) else {
+            return Vec::new();
+        };
+        let after = &tokens[end..];
+        let arrays = array_marks(after);
+        let is_type = after.get(2 * arrays).is_some_and(|t| t.is(")"));
+        let value = after.get(2 * arrays + 1..).filter(|_| is_type);
+        let reason = value.and_then(|value| match arrays {
+            0 => self.wrong_cast(place, &name, value),
+            _ if self.is_array(value) => None,
+            // One with other elements stops the program there.
+            1 if self.is_object(place, &name) => None,
+            _ => self.untold_array(&name, arrays),
+        });
+        reason.map(|r| (tokens[0].line, r)).into_iter().collect()
+    }
+
+    /// The same for all patterns of `case A a, Box(B b) when ..`; `tokens` is
+    /// what follows `case`.
+    fn cases(&self, place: Place, mut tokens: &[Token]) -> Vec<(u32, String)> {
+        let mut found = Vec::new();
+        loop {
+            found.extend(self.pattern(place, tokens, true));
+            let last = usize::from(tokens.first().is_some_and(|t| t.is("final")));
+            // `Map<String, ?> m` has a comma of its own.
+            let from = last + type_name(&tokens[last..]).map_or(0, |(_, end)| end);
+            let mut depth = 0usize;
+            let end = tokens[from..].iter().position(|t| {
+                match t.text {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" if depth > 0 => depth -= 1,
+                    "," | "->" | ":" | "when" | ")" | "]" | "}" => return depth == 0,
+                    _ => {}
+                }
+                false
+            });
+            match end {
+                Some(end) if tokens[from + end].is(",") => tokens = &tokens[from + end + 1..],
+                _ => return found,
+            }
+        }
+    }
+
+    /// The same for the one pattern, or the type, that `tokens` starts with.
+    /// In a `case` it can be a constant.
+    fn pattern(&self, place: Place, tokens: &[Token], in_case: bool) -> Vec<(u32, String)> {
+        let Some(first) = tokens.first() else {
+            return Vec::new();
+        };
+        let from = usize::from(first.is("final"));
+        let Some((name, end)) = type_name(&tokens[from..]) else {
+            // `case 1`, but not `@A Box b`.
+            let is_type = !in_case || from > 0 || first.is("@");
+            return is_type
+                .then(|| (first.line, UNREAD.into()))
+                .into_iter()
+                .collect();
+        };
+        let after = &tokens[from + end..];
+        if after.first().is_some_and(|t| t.is("(")) {
+            return self.parts(place, &name, after);
+        }
+        let arrays = array_marks(after);
+        let binds = |n: &Token| n.kind == Kind::Word && !n.is("when");
+        let is_type = arrays > 0 || after.first().is_some_and(binds);
+        let reason = match arrays {
+            _ if in_case && !is_type => None,
+            0 => self.untold(place, &name),
+            _ => self.untold_array(&name, arrays),
+        };
+        reason.map(|r| (first.line, r)).into_iter().collect()
+    }
+
     /// Why the patterns in `Box(ArrayList<?> a, Box(var b))` cannot be
     /// written, each with its line; `tokens` starts with the parenthesis. One
     /// of the type that the record says is there asks nothing.
-    fn parts(&self, id: Id, record: &str, tokens: &[Token]) -> Vec<(u32, String)> {
+    fn parts(&self, id: Place, record: &str, tokens: &[Token]) -> Vec<(u32, String)> {
         let mut found = Vec::new();
         // The records around, and the place in the last one.
         let mut around = vec![(self.fields(id, record), 0)];
@@ -243,14 +348,19 @@ impl<'a, 'p> Asking<'a, 'p> {
                 "final" => {}
                 _ => {
                     let Some((name, end)) = type_name(&tokens[at..]) else {
+                        found.push((t.line, UNREAD.into()));
                         break;
                     };
                     let after = &tokens[at + end..];
                     let arrays = array_marks(after);
                     at += end + 2 * arrays;
+                    if name == "_" {
+                        // It has no name after it.
+                        continue;
+                    }
                     if tokens.get(at).is_some_and(|t| t.is("(")) {
                         around.push((self.fields(id, &name), 0));
-                    } else if name != "var" && name != "_" {
+                    } else if name != "var" {
                         let there = fields.get(*place).copied();
                         let is_there = there.is_some_and(|ty| self.is_type(id, ty, &name, arrays));
                         let reason = match arrays {
@@ -267,23 +377,18 @@ impl<'a, 'p> Asking<'a, 'p> {
         found
     }
 
-    /// The types of what a record of the program has; none when the name can
-    /// be more than one.
-    fn fields(&self, id: Id, record: &str) -> Vec<&'p Type> {
+    /// The types of what a record of the program has.
+    fn fields(&self, id: Place, record: &str) -> Vec<&'p Type> {
         let Some(record) = self.own(id, record) else {
             return Vec::new();
         };
-        let decl = &self.decls[record];
-        let same = |outer: Id| self.inside.get(&(outer, decl.simple()?)).map(Vec::len);
-        if self.outer(record).and_then(same) > Some(1) {
-            return Vec::new();
-        }
-        decl.fields().into_iter().map(|f| &f.ty).collect()
+        let fields = self.decls[record].fields().into_iter();
+        fields.map(|f| &f.ty).collect()
     }
 
-    /// Whether `ty` is what `name` with `arrays` times `[]` is in the code of
-    /// `id`, but for its type arguments.
-    fn is_type(&self, id: Id, ty: &Type, name: &str, arrays: usize) -> bool {
+    /// Whether `ty` is what `name` with `arrays` times `[]` is at `id`, but
+    /// for its type arguments.
+    fn is_type(&self, id: Place, ty: &Type, name: &str, arrays: usize) -> bool {
         match ty {
             Type::JvmNullable { target } => self.is_type(id, target, name, arrays),
             Type::JvmArray { element } => arrays > 0 && self.is_type(id, element, name, arrays - 1),
@@ -303,6 +408,7 @@ impl<'a, 'p> Asking<'a, 'p> {
 
 const COLLECTIONS: &str = "the JVM runtime tells List, Set and Map only";
 const OTHERS: &str = "the JVM runtime cannot tell whether an object is one";
+const UNREAD: &str = "a pattern that the rules cannot read";
 
 fn is_told(java: &str) -> bool {
     matches!(java, "java.util.List" | "java.util.Set" | "java.util.Map")
@@ -310,7 +416,7 @@ fn is_told(java: &str) -> bool {
 
 impl Asking<'_, '_> {
     /// Why `(name) value` cannot be written.
-    fn wrong_cast(&self, id: Id, name: &str, value: &[Token]) -> Option<String> {
+    fn wrong_cast(&self, id: Place, name: &str, value: &[Token]) -> Option<String> {
         let first = value.first()?;
         if !first.is("(") && !matches!(first.kind, Kind::Word | Kind::Text) {
             return None;
@@ -328,7 +434,7 @@ impl Asking<'_, '_> {
     }
 
     /// Why nothing can say whether an object is a `name`.
-    fn untold(&self, id: Id, name: &str) -> Option<String> {
+    fn untold(&self, id: Place, name: &str) -> Option<String> {
         let Some(java) = library::java_type(name) else {
             let own = self.own(id, name).is_some();
             let error = name.ends_with("Exception") || name.ends_with("Error");
@@ -362,7 +468,7 @@ impl Asking<'_, '_> {
         Some(format!("{name}{}: {reason}", "[]".repeat(marks)))
     }
 
-    fn is_object(&self, id: Id, name: &str) -> bool {
+    fn is_object(&self, id: Place, name: &str) -> bool {
         let java = library::java_type(name);
         java == Some("java.lang.Object") && !self.shadowed(id, name, "java.lang.Object")
     }
@@ -432,26 +538,30 @@ impl Asking<'_, '_> {
         self.arrays.get(name).is_some_and(|marks| *marks > indexes)
     }
 
-    /// Whether `name` in the code of `id` is a type of the program and not the
-    /// JDK's `java`.
-    fn shadowed(&self, id: Id, name: &str, java: &str) -> bool {
+    /// Whether `name` at `id` is a type of the program and not the JDK's
+    /// `java`.
+    fn shadowed(&self, id: Place, name: &str, java: &str) -> bool {
         name != java && self.own(id, name).is_some()
     }
 
-    /// The type of the program that `name` is in the code of `id`, looked for
-    /// where Java does: around it and above those, in the imports of one
-    /// name, in the package, and in the imports of all names.
-    fn own(&self, id: Id, name: &str) -> Option<Id> {
-        let inside = |outer: Id, name: &str| {
-            let mut of = std::iter::once(outer).chain(self.decls.above(outer));
-            of.find_map(|outer| self.inside.get(&(outer, name))?.first().copied())
-        };
+    /// The type of the program that `name` is at a place, looked for where
+    /// Java does: around it and above those, in the imports of one name, in
+    /// the package, and in the imports of all names.
+    fn own(&self, Place { id, at }: Place, name: &str) -> Option<Id> {
         let mut parts = name.split('.');
         let first = parts.next()?;
+        // The place in each type around it: the token, and how many types
+        // are before it.
+        let mut place = Some((at, usize::MAX));
         let mut around = std::iter::successors(Some(id), |id| self.outer(*id));
         let near = around.find_map(|outer| {
             let itself = self.decls[outer].simple() == Some(first);
-            itself.then_some(outer).or_else(|| inside(outer, first))
+            let found = self
+                .local(outer, first, place)
+                .or_else(|| self.member(outer, first))
+                .or_else(|| itself.then_some(outer));
+            place = self.written.get(&outer).map(|w| (w.at, w.earlier));
+            found
         });
         let far = || {
             let module = self.modules.get(self.decls[id].file)?;
@@ -465,10 +575,55 @@ impl Asking<'_, '_> {
             beside.or_else(|| imports.filter(|i| i.names.is_empty()).find_map(of))
         };
         match near.or_else(far) {
-            Some(found) => parts.try_fold(found, inside),
+            Some(found) => parts.try_fold(found, |of, name| self.member(of, name)),
             // `shop.stock.Item`.
             None => self.whole.get(name).copied().filter(|_| name.contains('.')),
         }
+    }
+
+    /// The type of the methods of `outer` that `name` is at a place there:
+    /// one that is written before it in a block around it. Java has no second
+    /// one of the name in that block, so it is the last one before the place.
+    fn local(&self, outer: Id, name: &str, place: Option<(usize, usize)>) -> Option<Id> {
+        let place = place?;
+        let all = self.locals.get(&(outer, name))?;
+        let written = |id: &Id| self.written.get(id);
+        let before = |id: &Id| written(id).is_none_or(|w| (w.at, w.earlier) < place);
+        let last = *all.get(all.partition_point(before).checked_sub(1)?)?;
+        written(&last).filter(|w| place.0 <= w.until).map(|_| last)
+    }
+
+    /// The type `name` that `of` has: its own, or one that those above it
+    /// hand down.
+    fn member(&self, of: Id, name: &str) -> Option<Id> {
+        self.member_past(of, name, &mut BTreeSet::new())
+    }
+
+    fn member_past(&self, of: Id, name: &str, seen: &mut BTreeSet<Id>) -> Option<Id> {
+        if let Some(own) = self.members.get(&(of, name)) {
+            return Some(*own);
+        }
+        self.decls[of].supers.iter().find_map(|(above, _)| {
+            if !seen.insert(*above) {
+                return None;
+            }
+            let found = self.member_past(*above, name, seen)?;
+            self.is_handed(found, of).then_some(found)
+        })
+    }
+
+    /// Whether a class below the one that has the type `id` has it too: not
+    /// what is `private`, and only in its package what is not `public` or
+    /// `protected`.
+    fn is_handed(&self, id: Id, to: Id) -> bool {
+        let modifiers = &self.decls[id].jvm.modifiers;
+        let open = has(modifiers, "public") || has(modifiers, "protected");
+        open || !has(modifiers, "private") && self.package(id) == self.package(to)
+    }
+
+    fn package(&self, id: Id) -> Option<&str> {
+        let module = self.modules.get(self.decls[id].file)?;
+        module.package.as_ref().map(|p| p.path.as_str())
     }
 
     /// The type that one is written in.
@@ -479,12 +634,25 @@ impl Asking<'_, '_> {
 
     /// `name` as a type of the package of `id`.
     fn with_package(&self, id: Id, name: &str) -> String {
-        let module = self.modules.get(self.decls[id].file);
-        match module.and_then(|m| m.package.as_ref()) {
-            Some(package) => format!("{}.{name}", package.path),
+        match self.package(id) {
+            Some(package) => format!("{package}.{name}"),
             None => name.to_string(),
         }
     }
+}
+
+/// Where the `{` of the body is in the source of a constant, `A(1) { .. }`.
+fn body_of(constant: &[Token]) -> usize {
+    let mut depth = 0usize;
+    let open = constant.iter().position(|t| {
+        match t.text {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && t.is("{")
+    });
+    open.unwrap_or(0)
 }
 
 /// How many `[]` `tokens` starts with.
@@ -584,19 +752,39 @@ fn declarations<'p>(tokens: &[Token<'p>]) -> Vec<(&'p str, usize)> {
     found
 }
 
-/// `x -> ..`, `(a, b) -> ..` or `Main::run`, with parentheses around it too.
+/// Whether the value that `tokens` starts with is itself `x -> ..`, `(a, b)
+/// -> ..` or `Main::run`, with parentheses around it or a cast before it too.
+/// A call that gets one is not: `pick(o, () -> 1)`.
 fn is_lambda(tokens: &[Token]) -> bool {
-    let mut depth = 0usize;
-    for t in tokens {
-        match t.text {
-            "(" => depth += 1,
-            ")" if depth == 0 => return false,
-            ")" => depth -= 1,
-            "->" | "::" => return true,
-            _ if depth == 0 && t.kind != Kind::Word && !t.is(".") => return false,
-            ";" | "{" => return false,
-            _ => {}
+    let is = |at: usize, text: &str| tokens.get(at).is_some_and(|t| t.is(text));
+    let is_word = |at: usize| tokens.get(at).is_some_and(|t| t.kind == Kind::Word);
+    let past = |at: usize| at + closing(&tokens[at + 1..]) + 2;
+    let mut at = 1;
+    if is(0, "(") {
+        at = past(0);
+        if is(at, "(") || is_word(at) {
+            return is_lambda(&tokens[at..]);
         }
+        if !["->", "::", ".", "["].iter().any(|next| is(at, next)) {
+            return is_lambda(tokens.get(1..at - 1).unwrap_or_default());
+        }
+    }
+    if is(at, "->") {
+        return true;
+    }
+    // `new Job(1).all[0]::run`: the names and the calls before the mark.
+    while let Some(t) = tokens.get(at) {
+        at = match t.text {
+            "::" => return true,
+            "(" | "[" | "{" => past(at),
+            "<" => match type_arguments(&tokens[at..]) {
+                Some(end) => at + end,
+                None => return false,
+            },
+            "." => at + 1,
+            _ if is_word(at) && [".", ">", "new"].iter().any(|t| is(at - 1, t)) => at + 1,
+            _ => return false,
+        };
     }
     false
 }
@@ -611,9 +799,17 @@ fn type_name(tokens: &[Token]) -> Option<(String, usize)> {
         name = format!("{name}.{}", word(end + 1)?.text);
         end += 2;
     }
+    if tokens.get(end).is_some_and(|t| t.is("<")) {
+        end += type_arguments(&tokens[end..])?;
+    }
+    Some((name, end))
+}
+
+/// How many tokens the `<..>` has that `tokens` starts with; `None` when it is
+/// none of types.
+fn type_arguments(tokens: &[Token]) -> Option<usize> {
     let mut depth = 0;
-    while depth > 0 || tokens.get(end).is_some_and(|t| t.is("<")) {
-        let t = tokens.get(end)?;
+    for (i, t) in tokens.iter().enumerate() {
         match t.text {
             "<" => depth += 1,
             ">" => depth -= 1,
@@ -621,12 +817,11 @@ fn type_name(tokens: &[Token]) -> Option<(String, usize)> {
             _ if t.kind == Kind::Word => {}
             _ => return None,
         }
-        end += 1;
         if depth == 0 {
-            break;
+            return Some(i + 1);
         }
     }
-    Some((name, end))
+    None
 }
 
 const PRIMITIVES: [&str; 8] = [
@@ -827,9 +1022,33 @@ fn is_small<'t, 'p>(
     is(size, &[".", "size", "(", ")"]) && (ends_with(before) || view.is_some_and(ends_with))
 }
 
-/// What the prompt says about methods of the JDK in `source` that have more
-/// than one name in the runtime.
-pub(super) fn facts(program: &Program, source: &str) -> Vec<String> {
+/// Whether a field, a parameter or a result of the program is an `Object`, so
+/// that code can have one without its name. The parameter of `equals` is not
+/// counted: nearly every program has it, and only its own code sees it.
+pub(super) fn has_objects(program: &Program) -> bool {
+    let mut found = 0usize;
+    for item in program.modules.iter().flat_map(|m| &m.items) {
+        ir::each_type(item, &mut |ty| {
+            let is = matches!(ty, Type::Runtime { name, .. } if name == "java.lang.Object");
+            found += usize::from(is);
+        });
+        let methods = match item {
+            Item::Class(c) => &c.methods[..],
+            Item::Interface(i) => &i.methods[..],
+            _ => &[],
+        };
+        let equals = methods.iter().filter(|m| {
+            let jvm = m.function.jvm.as_ref();
+            jvm.is_some_and(|j| j.signature == "equals(java.lang.Object)")
+        });
+        found = found.saturating_sub(equals.count());
+    }
+    found > 0
+}
+
+/// What the prompt says about `source` that has more than one form in the
+/// runtime: methods of the JDK, and null where there can be an `Object`.
+pub(super) fn facts(program: &Program, has_objects: bool, source: &str) -> Vec<String> {
     let tokens = super::source::tokens(source, 1);
     let calls = |words: &[&str]| {
         let mut all = tokens.windows(words.len());
@@ -844,6 +1063,11 @@ pub(super) fn facts(program: &Program, source: &str) -> Vec<String> {
     }
     if calls(&[".", "orElse", "(", "null", ")"]) {
         facts.push("`orElse(null)` is `into_option()`.".into());
+    }
+    if calls(&["null"]) && (has_objects || calls(&["Object"])) {
+        facts.push(
+            "An `Object` (`jvm::V`) can be null as `None` and as `Some(V::Null)`: ask one for null with `jvm::Object::is_null(&x)`, not `is_none()`, and make one of an `Option` with `x.map(|x| jvm::v(&x))`.".into(),
+        );
     }
     facts
 }

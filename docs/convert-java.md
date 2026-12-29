@@ -91,7 +91,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 ### 모델이 채울 자리
 
-본문은 `todo!()`이고, 자리마다 원문과 시그니처가 있습니다. 원문에 보이지 않는 사실만 문장으로 붙입니다: 어떤 예외가 `Err`로 나가는지와 그 까닭, 어떤 예외가 그 자리에서 프로그램을 끝내는지, 제네릭 코드에서 null을 어떻게 묻는지(`jvm::Object::is_null(&x)`), 만들고 있는 객체의 생성자를 어느 이름으로 부르는지, Java에서는 이름이 하나인데 런타임에서는 둘인 것(`list.remove(i)`는 `remove_at(i)`, `list.remove(x)`는 `remove(&x)`, `orElse(null)`은 `into_option()`).
+본문은 `todo!()`이고, 자리마다 원문과 시그니처가 있습니다. 원문에 보이지 않는 사실만 문장으로 붙입니다: 어떤 예외가 `Err`로 나가는지와 그 까닭, 어떤 예외가 그 자리에서 프로그램을 끝내는지, 제네릭 코드와 `Object`에서 null을 어떻게 묻는지(`jvm::Object::is_null(&x)`. `Object`의 null은 `None`과 `Some(V::Null)` 둘입니다), 만들고 있는 객체의 생성자를 어느 이름으로 부르는지, Java에서는 이름이 하나인데 런타임에서는 둘인 것(`list.remove(i)`는 `remove_at(i)`, `list.remove(x)`는 `remove(&x)`, `orElse(null)`은 `into_option()`).
 
 ## 범위 밖
 
@@ -112,8 +112,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 규칙이 쓰지 못하는 것
   - JDK의 클래스를 잇는 클래스(예외와 `Object` 제외), 표에 없는 JDK 인터페이스의 구현, JDK 인터페이스를 넓히는 인터페이스
   - 다른 타입과 비교하는 `Comparable`
-  - `Object`에 담긴 값이 무엇인지 런타임이 답할 수 없는 `instanceof`와 `case`: `List`, `Set`, `Map`이 아닌 컬렉션(`o instanceof ArrayList`), JDK의 인터페이스와 추상 클래스(`Runnable`, `Comparable`, `CharSequence`, `Number`, `Record`), 객체의 배열(`Object[]`, `String[]`). `int[]`는 물을 수 있지만, 프로그램에 `Integer[]`(또는 `T[]`)도 있거나 컬렉션이나 `Stream`의 `toArray()`를 부르면 둘 다 `jvm::Array<i32>`여서 멈춥니다. 레코드 패턴 안의 타입도 같고(`case Box(ArrayList<?> a)`), 레코드에 적힌 타입 그대로면 묻는 것이 아니어서 괜찮습니다. 런타임은 객체의 Rust 타입 하나만 알고, `ArrayList`와 `LinkedList`는 둘 다 `jvm::List`입니다. 상자 타입, `String`, `StringBuilder`, 예외, `int[]` 같은 기본형 배열, 프로그램의 타입은 그대로 물을 수 있습니다.
-  - 그런 컬렉션, 인터페이스와 추상 클래스, 객체의 배열로 바꾸는 형 변환(`(LinkedList<String>) o`, `(Runnable) o`, `(CharSequence) o`, `(String[]) o`). 객체를 보지 않아도 되는 것은 괜찮습니다: 람다에 타입을 적는 `(Comparator<String>) (a, b) -> 0`, 이미 배열인 값을 바꾸는 `(T[]) new Object[n]`과 `(String[]) list.toArray(..)`. `(Object[]) o`는 받습니다. 원소가 같은 Rust 타입이면 그 배열이고, 배열이 아니면 `ClassCastException`이고, 원소의 타입이 다르면(`String[]`) 실행 중에 이유를 말하며 멈춥니다.
+  - `Object`에 담긴 값이 무엇인지 런타임이 답할 수 없는 `instanceof`와 `case`: `List`, `Set`, `Map`이 아닌 컬렉션(`o instanceof ArrayList`), JDK의 인터페이스와 추상 클래스(`Runnable`, `Comparable`, `CharSequence`, `Number`, `Record`), 객체의 배열(`Object[]`, `String[]`). `int[]`는 물을 수 있지만, 프로그램에 `Integer[]`(또는 `T[]`)도 있거나 컬렉션이나 `Stream`의 `toArray()`를 부르면 둘 다 `jvm::Array<i32>`여서 멈춥니다. 레코드 패턴 안의 타입과 한 `case`의 둘째 패턴도 같고(`case Box(ArrayList<?> a)`), 레코드에 적힌 타입 그대로면 묻는 것이 아니어서 괜찮습니다. 규칙이 읽지 못하는 패턴(애너테이션이 붙은 것)도 멈춥니다. 런타임은 객체의 Rust 타입 하나만 알고, `ArrayList`와 `LinkedList`는 둘 다 `jvm::List`입니다. 상자 타입, `String`, `StringBuilder`, 예외, `int[]` 같은 기본형 배열, 프로그램의 타입은 그대로 물을 수 있습니다.
+  - 그런 컬렉션, 인터페이스와 추상 클래스, 객체의 배열로 바꾸는 형 변환(`(LinkedList<String>) o`, `(Runnable) o`, `(CharSequence) o`, `(String[]) o`). 객체를 보지 않아도 되는 것은 괜찮습니다: 람다에 타입을 적는 `(Comparator<String>) (a, b) -> 0`(람다를 받는 호출 `(Runnable) pick(o, () -> { })`는 아닙니다), 이미 배열인 값을 바꾸는 `(T[]) new Object[n]`과 `(String[]) list.toArray(..)`. `(Object[]) o`는 받습니다. 원소가 같은 Rust 타입이면 그 배열이고, 배열이 아니면 `ClassCastException`이고, 원소의 타입이 다르면(`String[]`) 실행 중에 이유를 말하며 멈춥니다.
   - 컬렉션보다 길 수 있는 배열을 넘기는 `toArray(there)`. Java는 그 배열을 채워서 돌려주고 런타임은 새로 만듭니다. `new T[0]`, `new T[] {}`, `list.toArray(new T[list.size()])`, `T[]::new`는 괜찮습니다. `next().toArray(new T[next().size()])`처럼 크기를 묻는 쪽이 호출이면 같은 컬렉션인지 알 수 없어 멈춥니다(`map.keySet()`, `values()`, `entrySet()`은 괜찮습니다).
   - JDK의 인터페이스를 구현하는 클래스인데, 그 인터페이스의 디폴트 메서드를 하위 클래스만 재정의한 것(`Iterator`의 `remove`)
   - `getMessage`, `getCause`, `toString`, `equals`, `hashCode` 등을 재정의한 예외
@@ -131,6 +131,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 스택이 넘치거나 메모리가 모자라면 Java는 `StackOverflowError`와 `OutOfMemoryError`를 던지고, 옮긴 프로그램은 그 자리에서 끝납니다. 이름을 적어 잡는 `catch`는 변환을 멈추지만, `catch (Error e)`와 `catch (Throwable t)`는 다른 오류를 잡는 데도 흔히 쓰므로 멈추지 않습니다. 이런 프로그램은 두 경우에만 다르게 끝납니다.
 
 - Java는 `o instanceof Box<?>`에서 클래스만 보고, Rust는 `Box<String>`과 `Box<Integer>`를 다른 타입으로 봅니다. `Object`에 담긴 제네릭 클래스를 다른 타입 인자로 묻거나 비교하면, 또는 제네릭 클래스가 구현한 인터페이스인지 물으면(`o instanceof Shown`) 거짓이라고 하지 않고 이유를 말하며 멈춥니다. 뼈대가 제네릭 클래스에 적는 `GENERIC`(Java 이름)으로 알아봅니다.
+
+- 표준 입력에서 읽는 `Reader.ready()`는, 입력이 아직 오지 않았으면 Java에서는 곧바로 `false`이고 옮긴 프로그램에서는 다음 글이나 입력의 끝이 올 때까지 기다립니다. Rust의 표준 라이브러리에는 기다리지 않고 묻는 방법이 없습니다. 입력이 파일이거나 이미 끝까지 온 파이프면 둘이 같습니다.
 
 ## 파일 권한
 
