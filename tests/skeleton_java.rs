@@ -6018,6 +6018,237 @@ Ok(())"#,
     );
 }
 
+/// What makes files in the initialiser of a field or in a block is told
+/// where its source is: in each constructor that runs it.
+#[test]
+fn a_constructor_has_the_writes_of_the_fields_and_blocks_it_runs() {
+    let made = Made::good(
+        r#"
+import java.io.*;
+
+public class Main {
+    static class Log {
+        private final PrintWriter out = new PrintWriter("log.txt");
+        Log() throws IOException {}
+        void done() {
+            out.println("log");
+            out.close();
+        }
+    }
+
+    static class Three {
+        final PrintWriter out = new PrintWriter("three.txt");
+        final String name;
+        {
+            new File("three").mkdir();
+        }
+        Three(String name) throws IOException {
+            this.name = name;
+            new FileWriter(name).close();
+        }
+        Three() throws IOException {
+            this("own.txt");
+            new File("late").mkdirs();
+        }
+        void done() {
+            out.print(name);
+            out.close();
+        }
+    }
+
+    static abstract class Seen {
+        static Seen last;
+        Seen() {
+            last = this;
+        }
+        abstract int size();
+    }
+
+    static class Known extends Seen {
+        final int size = 3;
+        final boolean made = new File("known").mkdir();
+        Known() throws IOException {
+            new FileOutputStream("known/a.bin").close();
+        }
+        Known(int more) throws IOException {
+            this();
+        }
+        int size() {
+            return size;
+        }
+    }
+
+    static class Quiet {
+        final boolean made = new File("quiet").mkdir();
+    }
+
+    static class Lost extends RuntimeException {
+        final boolean made = new File("lost").mkdir();
+        Lost(String why) {
+            super(why);
+        }
+    }
+
+    interface Job {
+        boolean run() throws IOException;
+    }
+
+    static class Later {
+        final Job job = () -> new File("later").mkdir();
+    }
+
+    static Job job() {
+        return new Job() {
+            final boolean first = new File("job").mkdir();
+            public boolean run() throws IOException {
+                new FileWriter("job/b.txt").close();
+                return first;
+            }
+        };
+    }
+
+    static String all(String... names) {
+        StringBuilder all = new StringBuilder();
+        for (String name : names) {
+            File file = new File(name);
+            all.append(file.isDirectory() ? "folder" : file.exists() ? "" + file.length() : "none").append(' ');
+        }
+        return all.toString();
+    }
+
+    public static void main(String[] args) throws IOException {
+        new Log().done();
+        new Three().done();
+        System.out.println(new Known(1).made + " " + new Known().made + " " + (Seen.last.size() + 1));
+        System.out.println(new Quiet().made + " " + new Lost("why").made);
+        System.out.println(new Later().job.run() + " " + job().run());
+        System.out.println(all("log.txt", "three.txt", "three", "own.txt", "late", "known", "known/a.bin"));
+        System.out.println(all("quiet", "lost", "later", "job", "job/b.txt", "more"));
+    }
+}
+"#,
+    );
+    let writes = |id: &str| -> Vec<&str> {
+        let slot = made.slot(id);
+        assert_eq!(slot.writes_files, !slot.file_modes.is_empty(), "{id}");
+        slot.file_modes.iter().map(|m| m.call.as_str()).collect()
+    };
+    const PRINT: &str = "java.io.PrintWriter.new(String)";
+    const WRITER: &str = "java.io.FileWriter.new(String)";
+    const STREAM: &str = "java.io.FileOutputStream.new(String)";
+    const MKDIR: &str = "java.io.File.mkdir()";
+    const NONE: [&str; 0] = [];
+    assert_eq!(writes("Log::new"), [PRINT]);
+    assert_eq!(writes("Three::new_string"), [PRINT, MKDIR, WRITER]);
+    // `this(..)` runs them.
+    assert_eq!(writes("Three::new"), ["java.io.File.mkdirs()"]);
+    assert_eq!(writes("Known::construct"), [MKDIR, STREAM]);
+    assert_eq!(writes("Known::construct_int"), NONE);
+    assert_eq!(writes("Quiet::new"), [MKDIR]);
+    assert_eq!(writes("Lost::new"), [MKDIR]);
+    assert_eq!(writes("Later::new"), [MKDIR]);
+    assert!(made.slot("Later::new").file_modes[0].in_function_literal);
+    // A class in a method has its own.
+    assert_eq!(writes("Job1::new"), [MKDIR]);
+    assert_eq!(writes("Job1::run"), [WRITER]);
+    assert_eq!(writes("Main::job"), NONE);
+    assert_eq!(writes("Log::done"), NONE);
+    let built = made.built(&[
+        (
+            "Log::new",
+            r#"Ok(Log(Rc::new(LogFields { out: jvm::PrintWriter::rt_open("log.txt")? })))"#,
+        ),
+        ("Log::done", "self.out.println(\"log\");\nself.out.close();"),
+        (
+            "Three::new_string",
+            r#"let out = jvm::PrintWriter::rt_open("three.txt")?;
+jvm::File::new("three").rt_mkdir();
+jvm::FileWriter::rt_open(&name)?.close()?;
+Ok(Three(Rc::new(ThreeFields { out, name })))"#,
+        ),
+        (
+            "Three::new",
+            r#"let made = Three::new_string("own.txt".into())?;
+jvm::File::new("late").rt_mkdirs();
+Ok(made)"#,
+        ),
+        (
+            "Three::done",
+            "self.out.print(&self.name);\nself.out.close();",
+        ),
+        ("Seen::construct", "Seen::set_last(Some(self.clone()));"),
+        (
+            "Known::construct",
+            r#"Seen::from(self.clone()).construct();
+self.made.set(jvm::File::new("known").rt_mkdir());
+jvm::FileOutputStream::rt_open("known/a.bin")?.close()"#,
+        ),
+        ("Known::construct_int", "let _ = more;\nself.construct()"),
+        ("Known::size", "self.size.get()"),
+        (
+            "Quiet::new",
+            r#"Quiet(Rc::new(QuietFields { made: jvm::File::new("quiet").rt_mkdir() }))"#,
+        ),
+        (
+            "Lost::new",
+            r#"let above = jvm::Throwable::new("java.lang.RuntimeException", why);
+Lost::with_super(above, LostFields { made: jvm::File::new("lost").rt_mkdir() })"#,
+        ),
+        (
+            "Later::new",
+            r#"let job = Job::from_fn(|| Ok(jvm::File::new("later").rt_mkdir()));
+Later(Rc::new(LaterFields { job }))"#,
+        ),
+        ("Main::job", "Job1::new().into()"),
+        (
+            "Job1::new",
+            r#"Job1(Rc::new(Job1Fields { first: jvm::File::new("job").rt_mkdir() }))"#,
+        ),
+        (
+            "Job1::run",
+            r#"jvm::FileWriter::rt_open("job/b.txt")?.close()?;
+Ok(self.first)"#,
+        ),
+        (
+            "Main::all",
+            r#"let mut all = jvm::concat!("");
+for name in names {
+    let file = jvm::File::new(name);
+    all = match (file.is_directory(), file.exists()) {
+        (true, _) => jvm::concat!(all, "folder "),
+        (_, true) => jvm::concat!(all, file.file_length(), " "),
+        _ => jvm::concat!(all, "none "),
+    };
+}
+all"#,
+        ),
+        (
+            "Main::main",
+            r#"Log::new()?.done();
+Three::new()?.done();
+let (first, second) = (Known::new_int(1)?.made.get(), Known::new()?.made.get());
+let size = Seen::last().unwrap().size() + 1;
+jvm::system::out_println(&jvm::concat!(first, " ", second, " ", size));
+let lost = Lost::new("why".into()).fields.made;
+jvm::system::out_println(&jvm::concat!(Quiet::new().made, " ", lost));
+let later = Later::new().job.run()?;
+jvm::system::out_println(&jvm::concat!(later, " ", Main::job().run()?));
+let all = |names: &[&str]| {
+    let names: Vec<jvm::JString> = names.iter().map(|n| (*n).into()).collect();
+    jvm::system::out_println(&Main::all(&jvm::Array::from(names)));
+};
+all(&["log.txt", "three.txt", "three", "own.txt", "late", "known", "known/a.bin"]);
+all(&["quiet", "lost", "later", "job", "job/b.txt", "more"]);
+Ok(())"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints(""),
+        "true false 4\ntrue true\ntrue true\n4 7 folder 0 folder folder 0 \nfolder folder folder folder 0 none \n"
+    );
+}
+
 /// A `Path` is an `Iterable` of its names, each a path of one name.
 #[test]
 fn the_names_of_a_path_go_one_by_one() {

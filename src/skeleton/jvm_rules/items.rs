@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::ir::{ClassField, Function, InitStep, JvmKind, Param, Type};
+use crate::ir::{ClassField, FileMode, Function, InitStep, JvmKind, Param, Type};
 use crate::skeleton::{SlotKind, names};
 
 use super::decls::{Form, Id, leaks_this};
@@ -724,7 +724,7 @@ impl<'p> Gen<'p> {
             signature: sig.text(!guarded, &inner, false),
             source: self.constructor_source(id, f),
             body: body.map(|b| super::block(&b)),
-            file_modes: f.file_modes.clone(),
+            file_modes: self.constructor_writes(id, f),
             hints: super::body::facts(f, self.decls[id].type_params()),
         };
         self.put(id, put);
@@ -817,7 +817,7 @@ impl<'p> Gen<'p> {
             signature: sig.text(true, &name, true),
             source,
             body: self.plain_construct(id, f, &sig).map(|b| super::block(&b)),
-            file_modes: f.file_modes.clone(),
+            file_modes: self.constructor_writes(id, f),
             hints,
         };
         self.put(id, put);
@@ -965,23 +965,34 @@ impl<'p> Gen<'p> {
             && tokens.iter().enumerate().all(known)
     }
 
-    /// The Java code a constructor runs: the initialisers of the fields,
-    /// then its own.
-    fn constructor_source(&self, id: Id, f: &Function) -> String {
-        let calls_other = calls(f, "this");
+    /// The initialisers and blocks that a constructor runs before its own
+    /// code: none when it calls `this(..)`, whose constructor runs them.
+    fn steps(&self, id: Id, f: &Function) -> Vec<&'p InitStep> {
+        if calls(f, "this") {
+            return Vec::new();
+        }
         let fields = self.decls[id].fields().into_iter();
         let held: BTreeSet<&str> = fields
             .filter(|f| matches!(self.held(id, f), Ok(Some(_))))
             .map(|f| f.name.as_str())
             .collect();
         let held = |s: &InitStep| s.field.as_deref().is_some_and(|f| held.contains(f));
-        let steps: Vec<&str> = self.decls[id]
-            .jvm
-            .instance_init
-            .iter()
-            .filter(|s| !calls_other && !held(s))
-            .map(|s: &InitStep| s.snippet.source.as_str())
-            .collect();
+        let steps = self.decls[id].jvm.instance_init.iter();
+        steps.filter(|s| !held(s)).collect()
+    }
+
+    /// What makes files or folders in the code of [`Gen::constructor_source`].
+    fn constructor_writes(&self, id: Id, f: &Function) -> Vec<FileMode> {
+        let steps = self.steps(id, f).into_iter();
+        let before = steps.flat_map(|s| &s.file_modes);
+        before.chain(&f.file_modes).cloned().collect()
+    }
+
+    /// The Java code a constructor runs: the initialisers of the fields,
+    /// then its own.
+    fn constructor_source(&self, id: Id, f: &Function) -> String {
+        let steps = self.steps(id, f).into_iter();
+        let steps: Vec<&str> = steps.map(|s| s.snippet.source.as_str()).collect();
         let own = f.snippet.source.as_str();
         match (steps.is_empty(), own.is_empty()) {
             (true, _) => own.to_string(),
