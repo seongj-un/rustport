@@ -674,10 +674,20 @@ impl<'p> Decls<'p> {
         found
     }
 
-    /// Whether a type below `id` has code of its own for `group`.
+    /// Whether an object below `id`, which declares a method of `group`, has
+    /// other code for it: that of a type below `id`, or that of a class which
+    /// knows nothing of the interface `id`. In `class B extends A implements
+    /// I` the method of `A` comes before the default one of `I`.
     pub fn overridden(&self, id: Id, group: usize) -> bool {
         let of = |d: &Decl| d.methods.iter().any(|m| m.group == group && !m.is_abstract);
-        self.below(id).into_iter().any(|b| of(&self.all[b]))
+        let below = self.below(id);
+        let other = |b: &Id| {
+            let above = self.superclass(*b).filter(|s| !below.contains(s));
+            let code = above.and_then(|_| self.implementation(*b, group));
+            code.is_some_and(|(at, _)| at != id)
+        };
+        below.iter().any(|b| of(&self.all[*b]))
+            || self.all[id].jvm.kind == JvmKind::Interface && below.iter().any(other)
     }
 
     /// The one method a lambda for the interface would be, when it is a

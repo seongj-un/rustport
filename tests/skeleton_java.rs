@@ -4563,6 +4563,92 @@ up9
     );
 }
 
+/// The method of a superclass comes before the default one of an interface
+/// that this class knows nothing of, also where the interface calls it.
+#[test]
+fn a_method_of_a_superclass_wins_over_a_default_one() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+import java.util.function.*;
+public class Main {
+    interface Named {
+        default String who() { return "Named"; }
+        default String both() { return who() + "/" + other(1); }
+        default String other(int n) { return "n" + n; }
+    }
+    interface Deeper extends Named { }
+    static class Base {
+        public String who() { return "Base"; }
+        public String other(long n) { return "long" + n; }
+    }
+    static class Mid extends Base { }
+    static class Won extends Mid implements Named { }
+    static class Under extends Won { }
+    static class Far extends Base implements Deeper {
+        String named() { return Deeper.super.who() + who() + super.who(); }
+    }
+    static class Plain implements Named { }
+
+    interface Task {
+        int run(int n);
+        default String label() { return "task" + run(1); }
+    }
+    static class Labels {
+        public String label() { return "label"; }
+    }
+    static class Job extends Labels implements Task {
+        public int run(int n) { return n + 1; }
+    }
+
+    public static void main(String[] args) {
+        Named[] all = { new Won(), new Under(), new Far(), new Plain() };
+        for (Named one : all) System.out.println(one.who() + " " + one.both());
+        Base base = new Won();
+        System.out.println(base.who() + " " + new Far().named());
+        List<Task> tasks = List.of(new Job(), n -> n * 5);
+        for (Task t : tasks) System.out.println(t.label() + " " + t.run(2));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let all: [Named; 4] = [Won::new().into(), Under::new().into(), Far::new().into(), Plain::new().into()];
+for one in &all {
+    jvm::system::out_println(&jvm::concat!(one.who(), " ", one.both()));
+}
+let base: Base = Won::new().into();
+jvm::system::out_println(&jvm::concat!(base.who(), " ", Far::new().named()));
+let tasks: jvm::List<Task> = jvm::List::of([Job::new().into(), Task::from_fn(|n| n * 5)]);
+for t in &tasks { jvm::system::out_println(&jvm::concat!(t.label(), " ", t.run(2))); }"#,
+        ),
+        ("Named::named_who", r#""Named".into()"#),
+        ("Named::both", r#"jvm::concat!(self.who(), "/", self.other_int(1))"#),
+        ("Named::other_int", r#"jvm::concat!("n", n)"#),
+        ("Base::who", r#""Base".into()"#),
+        ("Base::other_long", r#"jvm::concat!("long", n)"#),
+        (
+            "Far::named",
+            "jvm::concat!(self.deeper_super_who(), self.who(), self.super_who())",
+        ),
+        ("Task::task_label", r#"jvm::concat!("task", self.run(1))"#),
+        ("Labels::label", r#""label".into()"#),
+        ("Job::run", "n + 1"),
+    ]);
+    // What JDK 25 prints.
+    let expected = "\
+Base Base/n1\n\
+Base Base/n1\n\
+Base Base/n1\n\
+Named Named/n1\n\
+Base NamedBaseBase\n\
+label 3\n\
+task5 10\n";
+    assert_eq!(printed, expected);
+}
+
 /// An object that other code has when its constructor ends in an exception stays
 /// as far as it came.
 #[test]
