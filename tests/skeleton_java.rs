@@ -705,6 +705,98 @@ public class Main {
     );
 }
 
+/// What makes an `EnumSet`: with nothing in it, with an element twice and
+/// from one constant to itself, and what fails.
+#[test]
+fn the_sets_of_an_enum_are_those_of_java() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    enum Color { RED, GREEN, BLUE, BLACK }
+    static String range(Color from, Color to) {
+        try {
+            return EnumSet.range(from, to).toString();
+        } catch (IllegalArgumentException e) {
+            return e.getMessage();
+        }
+    }
+    static String copy(Collection<Color> from) {
+        try {
+            return EnumSet.copyOf(from).toString();
+        } catch (IllegalArgumentException e) {
+            return e.getMessage();
+        }
+    }
+    public static void main(String[] args) {
+        EnumSet<Color> some = EnumSet.of(Color.BLACK, Color.RED);
+        Set<Color> none = EnumSet.noneOf(Color.class);
+        System.out.println(some + " " + none + none.size() + " " + EnumSet.allOf(Color.class) + EnumSet.of(Color.BLUE));
+        System.out.println(range(Color.GREEN, Color.BLACK) + range(Color.RED, Color.RED) + range(Color.BLUE, Color.RED));
+        System.out.println(copy(List.of(Color.BLUE, Color.RED, Color.BLUE)) + copy(new ArrayList<>()) + copy(none));
+        EnumSet<Color> more = EnumSet.copyOf(some);
+        System.out.println(more.add(Color.GREEN) + " " + more + some + EnumSet.copyOf(EnumSet.noneOf(Color.class)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::range",
+            r#"match jvm::EnumSet::range(from, to) {
+    Ok(set) => Some(set.to_jstring()),
+    Err(e) => e.get_message(),
+}"#,
+        ),
+        (
+            "Main::copy",
+            r#"match jvm::EnumSet::copy_of(from) {
+    Ok(set) => Some(set.to_jstring()),
+    Err(e) => e.get_message(),
+}"#,
+        ),
+        (
+            "Main::main",
+            r#"let some = jvm::EnumSet::of([Color::Black, Color::Red]);
+let none: jvm::Set<Color> = jvm::EnumSet::none_of();
+jvm::system::out_println(&jvm::concat!(some, " ", none, none.size(), " ", jvm::EnumSet::all_of::<Color>(), jvm::EnumSet::of([Color::Blue])));
+jvm::system::out_println(&jvm::concat!(Main::range(Color::Green, Color::Black), Main::range(Color::Red, Color::Red), Main::range(Color::Blue, Color::Red)));
+let twice = jvm::List::of([Color::Blue, Color::Red, Color::Blue]);
+jvm::system::out_println(&jvm::concat!(Main::copy(&twice.into()), Main::copy(&jvm::ArrayList::new().into()), Main::copy(&none.into())));
+let more = jvm::EnumSet::copy_of(&some).or_throw();
+let empty = jvm::EnumSet::copy_of(&jvm::EnumSet::none_of::<Color>()).or_throw();
+jvm::system::out_println(&jvm::concat!(more.add(Color::Green), " ", more, some, empty));"#,
+        ),
+    ]);
+    assert_eq!(
+        printed,
+        "[RED, BLACK] []0 [RED, GREEN, BLUE, BLACK][BLUE]\n[GREEN, BLUE, BLACK][RED]BLUE > RED\n[RED, BLUE]Collection is empty[]\ntrue [RED, GREEN, BLACK][RED, BLACK][]\n"
+    );
+}
+
+/// The one static method of `EnumSet` that the runtime does not have.
+#[test]
+fn the_other_constants_of_an_enum_stop() {
+    let made = Made::early(
+        r#"
+import java.util.EnumSet;
+public class Main {
+    enum Color { RED, GREEN }
+    public static void main(String[] args) {
+        EnumSet<Color> some = EnumSet.of(Color.RED);
+        System.out.println(EnumSet.complementOf(some));
+    }
+}
+"#,
+    );
+    assert_eq!(
+        made.stops(),
+        [
+            "Main.java:7: standard library function outside the v1 runtime (java.util.EnumSet.complementOf(EnumSet))"
+        ]
+    );
+}
+
 #[test]
 fn an_exception_is_a_throwable_with_the_fields_of_its_classes() {
     let made = Made::good(
