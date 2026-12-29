@@ -20,11 +20,11 @@
 pub mod names;
 pub mod types;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::ir::{self, Item, Program, Type};
-use crate::text::escape_controls;
+use crate::text::{cut, escape_controls};
 
 mod c_rules;
 mod go_rules;
@@ -33,7 +33,7 @@ mod jvm_rules;
 mod mode_caps;
 pub use json_reads::JsonReads;
 use json_reads::on_a_line;
-use types::{RTy, Types};
+use types::{ClassField, FirstValue, FunctionForm, RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
 pub const RUNTIME_JS: &str = include_str!("runtime_js.rs");
@@ -657,10 +657,66 @@ pub struct Skeleton {
     /// (Rust module, struct name). Partial conversion reads its records'
     /// fields there. Empty for C and Go.
     pub classes: BTreeMap<(String, String), (String, String)>,
+    /// The project classes above the error classes, for the prompts.
+    pub above: ClassesAbove,
     /// The line of the crate's root that lets rustc follow types that hold
     /// each other in a long chain or a large circle ([`recursion_limit`]).
     /// Empty for every other program, and for C and Go.
     pub recursion_limit: String,
+}
+
+/// The project classes above the error classes whose constructor the model
+/// writes, each once with its source (issue #388): what a class inherits is
+/// said there, maybe in a file the prompt does not show.
+#[derive(Debug, Clone, Default)]
+pub struct ClassesAbove {
+    classes: Vec<ClassAbove>,
+    /// The place in `classes` of the nearest one, by the constructor's slot.
+    nearest: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClassAbove {
+    /// The file of the class.
+    pub file: String,
+    pub source: String,
+    /// The place of the class above this one.
+    above: Option<usize>,
+}
+
+impl ClassesAbove {
+    /// How many bytes of these classes one prompt shows.
+    pub const SHOWN_BYTES: usize = 256 << 10;
+
+    /// The classes above those that `slots` construct, each once, without
+    /// the ones the prompt has `already`; and how many more there are that
+    /// [`ClassesAbove::SHOWN_BYTES`] leaves no place for.
+    pub fn of(
+        &self,
+        slots: &[&Slot],
+        already: impl Fn(&ClassAbove) -> bool,
+    ) -> (Vec<&ClassAbove>, usize) {
+        let (mut shown, mut more, mut bytes) = (Vec::new(), 0, 0);
+        let mut met = BTreeSet::new();
+        for slot in slots {
+            let mut at = self.nearest.get(&slot.id).copied();
+            // What is above a class that was met was met with it.
+            while let Some(place) = at.filter(|place| met.insert(*place)) {
+                let class = &self.classes[place];
+                at = class.above;
+                if already(class) {
+                    continue;
+                }
+                if bytes + class.source.len() > Self::SHOWN_BYTES {
+                    more += 1;
+                    continue;
+                }
+                bytes += class.source.len();
+                shown.push(class);
+            }
+        }
+        (shown, more)
+    }
 }
 
 /// How a C crate starts (see [`Skeleton::main_rs`]).
@@ -945,6 +1001,9 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         states: BTreeMap::new(),
         pattern_names: vec![String::new(); program.regex_patterns.len()],
         class_states: BTreeMap::new(),
+        above: ClassesAbove::default(),
+        above_places: BTreeMap::new(),
+        alike: BTreeMap::new(),
         python,
     };
     builder.name_values();
@@ -1002,6 +1061,7 @@ fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
         mode_caps_widened: Vec::new(),
         model_types: Vec::new(),
         classes,
+        above: builder.above,
         recursion_limit: recursion_limit(builder.types.depth),
     }
 }
@@ -1199,6 +1259,12 @@ struct Gen<'p> {
     /// Python: the thread-local of each class attribute the program
     /// changes, by (file, class, attribute).
     class_states: BTreeMap<(String, String, String), String>,
+    /// What [`Gen::show_above`] found, with the place of each class by
+    /// (file, name).
+    above: ClassesAbove,
+    above_places: BTreeMap<(String, String), usize>,
+    /// [`alike_below`] of the error classes, by (file, name).
+    alike: BTreeMap<(String, String), bool>,
     python: bool,
 }
 
@@ -2549,9 +2615,13 @@ impl Gen<'_> {
                 .methods
                 .iter()
                 .any(|m| m.function.name == "__post_init__");
+        let above = self.types.above(class);
+        let unknown = types::constructor_unknown(class, &above);
+        self.note_left_out(module, rust_mod, &owner, class, above.len());
         match &class.constructor {
             Some(ctor)
                 if dataclass
+                    && unknown.is_none()
                     && self.dataclass_constructor(module, rust_mod, &owner, class, ctor) => {}
             Some(ctor) => {
                 let mut slot = self.function_slot(
@@ -2568,6 +2638,12 @@ impl Gen<'_> {
                     // class's, whose methods are slots of their own.
                     slot.regex_helper = self.class_body_regex_helper(&module.file, class);
                 }
+                if let Some(reason) = unknown {
+                    self.notes.push(constructor_note(module, class, &reason));
+                    (slot.signature, slot.unmapped) = (None, Some(reason));
+                }
+                slot.hints
+                    .extend(self.show_above(&slot.id, rust_mod, &owner, class));
                 self.slots.push(slot);
             }
             None => self.default_constructor(module, rust_mod, &owner, class),
@@ -2619,12 +2695,14 @@ impl Gen<'_> {
             .get(&(rust_mod.to_string(), owner.to_string()))
             .cloned()
             .unwrap_or_default();
-        if fields.len() != ctor.params.len() {
+        if fields.len() != ctor.params.len()
+            || (fields.iter().zip(&ctor.params)).any(|(f, p)| f.ts_name != p.name)
+        {
             return false;
         }
         let mut params = Vec::new();
         let mut inits = Vec::new();
-        for (p, (rust_name, ty, _, _)) in ctor.params.iter().zip(&fields) {
+        for (p, ClassField { rust_name, ty, .. }) in ctor.params.iter().zip(&fields) {
             match p.default.as_deref().map(str::trim) {
                 None => {
                     params.push(format!("{rust_name}: {}", ty.owned()));
@@ -2684,8 +2762,141 @@ impl Gen<'_> {
         Some(format!("{field}: std::marker::PhantomData"))
     }
 
+    /// The constructor the error class `class` inherits from the nearest
+    /// class above it with one (issue #388): what it takes and whether it
+    /// throws, or the reason the rules cannot say so.
+    fn inherited_form(
+        &mut self,
+        rust_mod: &str,
+        class: &ir::Class,
+    ) -> Option<Result<FunctionForm, String>> {
+        let above = self.types.above(class);
+        if let Some(reason) = types::constructor_unknown(class, &above) {
+            return Some(Err(reason));
+        }
+        let (file, ctor) =
+            (above.iter()).find_map(|(file, c)| Some((*file, c.constructor.as_ref()?)))?;
+        let form = (self.types).function_form(ctor, file, rust_mod, false);
+        Some(form.map_err(|reason| cut(&reason, types::CAUSE)))
+    }
+
+    /// The class above `class` as the code of `rust_mod` names it, and its
+    /// fields, when the rules can make a `class` out of what its constructor
+    /// gives: the values are the same for every class below, and every one
+    /// of `form` and `fields` is of a type two modules write alike. The
+    /// `message` of Python is `str(exc)`, which a `__str__` may make of what
+    /// the class below has.
+    fn made_above(
+        &mut self,
+        rust_mod: &str,
+        class: &ir::Class,
+        form: &FunctionForm,
+        fields: &[ClassField],
+    ) -> Option<(String, Vec<ClassField>)> {
+        let above = self.types.above(class);
+        let worded = |c: &ir::Class| c.methods.iter().any(|m| m.function.name == "__str__");
+        let passed = (form.params.iter()).all(|p| is_plain_value(&p.ty))
+            && (fields.iter())
+                .filter(|f| matches!(f.first, FirstValue::Above))
+                .all(|f| is_plain_value(&f.ty))
+            && (above.iter()).all(|(file, c)| {
+                let key = (file.to_string(), c.name.clone());
+                let known = self.alike.entry(key);
+                *known.or_insert_with(|| alike_below(c, self.python))
+            })
+            && !(self.python && (above.iter().map(|(_, c)| *c)).chain([class]).any(worded));
+        let (file, parent) = above.first().filter(|_| passed)?;
+        let declared = (self.types.declared).get(&(file.to_string(), parent.name.clone()))?;
+        if !matches!(declared.result, Some(Ok(_))) {
+            return None;
+        }
+        let home = (declared.module.clone(), declared.name.clone());
+        let theirs = self.types.class_fields.get(&home)?.clone();
+        let path = match home.0 == rust_mod {
+            true => home.1,
+            false => format!("crate::{}::{}", home.0, home.1),
+        };
+        Some((path, theirs))
+    }
+
+    /// For the model, which writes the constructor `slot` of the error class
+    /// `class`: where its values come from. The prompt shows the classes
+    /// above it once, however many constructors need them
+    /// ([`ClassesAbove`]).
+    fn show_above(
+        &mut self,
+        slot: &str,
+        rust_mod: &str,
+        owner: &str,
+        class: &ir::Class,
+    ) -> Option<String> {
+        let above = self.types.above(class);
+        let mut nearest = None;
+        for (file, class) in above.iter().rev() {
+            let classes = &mut self.above.classes;
+            let key = (file.to_string(), class.name.clone());
+            let place = self.above_places.entry(key).or_insert_with(|| {
+                classes.push(ClassAbove {
+                    file: file.to_string(),
+                    source: class.snippet.source.clone(),
+                    above: nearest,
+                });
+                classes.len() - 1
+            });
+            nearest = Some(*place);
+        }
+        self.above.nearest.insert(slot.to_string(), nearest?);
+        let key = (rust_mod.to_string(), owner.to_string());
+        let left_out = self.types.left_out.get(&key).into_iter();
+        let names: Vec<String> = (left_out.flat_map(|fields| &fields.first))
+            .map(|(field, _)| format!("`{}`", escape_controls(field)))
+            .collect();
+        let left_out = match names.is_empty() {
+            true => String::new(),
+            false => format!(" The struct has no place for {}.", names.join(", ")),
+        };
+        Some(format!(
+            "`{owner}` has the fields of the classes it extends, shown above, with the values they get there, and their constructor when it has none of its own.{left_out}"
+        ))
+    }
+
+    /// Says which fields of the classes above it the struct of the error
+    /// class `class` is without. `found`: how many of those the program has.
+    fn note_left_out(
+        &mut self,
+        module: &ir::Module,
+        rust_mod: &str,
+        owner: &str,
+        class: &ir::Class,
+        found: usize,
+    ) {
+        let (file, name) = (&module.file, cut(&class.name, types::CAUSE));
+        if let Some(missing) = types::missing_above(class, found) {
+            self.notes.push(format!(
+                "{file}: {name}: 상위 클래스 {}을(를) 찾지 못해 그 필드를 struct에 넣지 못했습니다",
+                cut(missing, types::CAUSE)
+            ));
+        }
+        let key = (rust_mod.to_string(), owner.to_string());
+        let Some(fields) = self.types.left_out.get(&key) else {
+            return;
+        };
+        let shown: Vec<String> = (fields.first.iter().take(5))
+            .map(|(field, reason)| format!("{field}({reason})"))
+            .collect();
+        let more = match fields.count - shown.len() {
+            0 => String::new(),
+            more => format!(" 외 {more}개"),
+        };
+        self.notes.push(format!(
+            "{file}: {name}: 상위 클래스의 필드를 struct에 넣지 못했습니다: {}{more}",
+            shown.join(", ")
+        ));
+    }
+
     /// `new()` for a class without a constructor: the field initializers,
-    /// written by rules when each one is a plain literal.
+    /// written by rules when each one is a plain literal, after the
+    /// constructor an error class inherits.
     fn default_constructor(
         &mut self,
         module: &ir::Module,
@@ -2705,23 +2916,52 @@ impl Gen<'_> {
             .runtime_bases
             .get(&(rust_mod.to_string(), owner.to_string()))
             .cloned();
+        let (form, unmapped) = match self.inherited_form(rust_mod, class) {
+            Some(Ok(form)) => (Some(form), None),
+            Some(Err(reason)) => {
+                self.notes.push(constructor_note(module, class, &reason));
+                (None, Some(reason))
+            }
+            None => (None, None),
+        };
+        let above = form
+            .as_ref()
+            .and_then(|form| self.made_above(rust_mod, class, form, &fields));
+        let theirs: HashMap<&str, &str> = (above.iter())
+            .flat_map(|(_, theirs)| theirs)
+            .map(|f| (f.ts_name.as_str(), f.rust_name.as_str()))
+            .collect();
         let mut inits = Vec::new();
-        let mut all_rules = true;
-        for (i, (rust_name, ty, init, builtin)) in fields.iter().enumerate() {
-            let value = if base.is_some() && i == 0 {
+        let mut all_rules = unmapped.is_none() && form.is_some() == above.is_some();
+        for (i, field) in fields.iter().enumerate() {
+            let ClassField { rust_name, ty, .. } = field;
+            let value = match &field.first {
                 // The runtime object it extends, made by the caller.
-                Some(rust_name.clone())
-            } else if error && *builtin && (self.python || init.is_none()) {
-                // `name = "NotFound"` of a class it extends is its name too.
-                match (rust_name.as_str(), inherited_name(self.program, class)) {
-                    ("name", Some(init)) => rule_initializer(ty, Some(&init)),
-                    ("name", None) => Some("\"Error\".to_string()".to_string()),
-                    _ => Some("message.to_string()".to_string()),
+                _ if base.is_some() && i == 0 => Some(rust_name.clone()),
+                FirstValue::Unclear => None,
+                FirstValue::Above => match inherited_name(self.program, class) {
+                    // `this.constructor.name` is the class that is made.
+                    Some(name)
+                        if field.ts_name == "name" && name == format!("\"{}\"", class.name) =>
+                    {
+                        rule_initializer(ty, Some(&name))
+                    }
+                    _ => (theirs.get(field.ts_name.as_str())).map(|name| format!("base.{name}")),
+                },
+                FirstValue::Written(init)
+                    if error && field.builtin && (self.python || init.is_none()) =>
+                {
+                    // `name = "NotFound"` of a class it extends is its name too.
+                    match (rust_name.as_str(), inherited_name(self.program, class)) {
+                        ("name", Some(init)) => rule_initializer(ty, Some(&init)),
+                        ("name", None) => Some("\"Error\".to_string()".to_string()),
+                        _ => Some("message.to_string()".to_string()),
+                    }
                 }
-            } else if self.python {
-                rule_initializer_py(ty, init.as_deref())
-            } else {
-                rule_initializer(ty, init.as_deref())
+                FirstValue::Written(init) if self.python => {
+                    rule_initializer_py(ty, init.as_deref())
+                }
+                FirstValue::Written(init) => rule_initializer(ty, init.as_deref()),
             };
             match value {
                 Some(v) if v == *rust_name => inits.push(v),
@@ -2730,42 +2970,60 @@ impl Gen<'_> {
             }
         }
         inits.extend(self.phantom_init(rust_mod, owner));
-        let signature = match (&base, fields.first()) {
-            (Some(base), Some((field, ..))) => {
-                format!("pub fn new({field}: {}) -> Self", base.owned())
+        let signature = match (&base, fields.first(), &form) {
+            (Some(base), Some(field), _) => {
+                format!("pub fn new({}: {}) -> Self", field.rust_name, base.owned())
             }
+            (_, _, Some(form)) => form.constructor(),
             _ if error => "pub fn new(message: &str) -> Self".to_string(),
             _ => "pub fn new() -> Self".to_string(),
         };
         let rule_body = all_rules.then(|| {
-            if inits.is_empty() {
-                format!("{{\n    {owner} {{}}\n}}")
+            let made = if inits.is_empty() {
+                format!("{owner} {{}}")
             } else {
-                format!(
-                    "{{\n    {owner} {{\n        {},\n    }}\n}}",
-                    inits.join(",\n        ")
-                )
-            }
+                format!("{owner} {{\n        {},\n    }}", inits.join(",\n        "))
+            };
+            let Some((form, (path, _))) = form.as_ref().zip(above.as_ref()) else {
+                return format!("{{\n    {made}\n}}");
+            };
+            let args: Vec<&str> = form.params.iter().map(|p| p.name.as_str()).collect();
+            let (failed, made) = match form.throws {
+                true => ("?", format!("Ok({made})")),
+                false => ("", made),
+            };
+            format!(
+                "{{\n    let base = {path}::new({}){failed};\n    {made}\n}}",
+                args.join(", ")
+            )
         });
+        let mut hints = self.enum_values(&module.file, |line| {
+            (class.snippet.span.line..=class.snippet.span.end_line).contains(line)
+        });
+        let id = format!("{rust_mod}::{owner}::new");
+        if rule_body.is_none() {
+            hints.extend(self.show_above(&id, rust_mod, owner, class));
+        }
         self.slots.push(Slot {
             state: None,
-            id: format!("{rust_mod}::{owner}::new"),
+            id,
             module: rust_mod.to_string(),
             ts_file: module.file.clone(),
             owner: Some(owner.to_string()),
             name: "new".into(),
-            ts_name: format!("{} (field initializers)", class.name),
+            ts_name: match form.is_some() || unmapped.is_some() {
+                true => format!("{} (the constructor it inherits)", class.name),
+                false => format!("{} (field initializers)", class.name),
+            },
             kind: SlotKind::Constructor,
-            signature: Some(signature),
-            unmapped: None,
+            signature: unmapped.is_none().then_some(signature),
+            unmapped,
             ts_source: class.snippet.source.clone(),
             writes_files: false,
             file_modes: Vec::new(),
             rule_body,
             regex_helper: self.class_body_regex_helper(&module.file, class),
-            hints: self.enum_values(&module.file, |line| {
-                (class.snippet.span.line..=class.snippet.span.end_line).contains(line)
-            }),
+            hints,
         });
     }
 
@@ -2904,15 +3162,10 @@ impl Gen<'_> {
         constructs: Option<&RTy>,
     ) -> Result<String, String> {
         let form = (self.types).function_form(f, &module.file, rust_mod, constructs.is_none())?;
-        let params: Vec<String> = (form.params.iter())
-            .map(|p| format!("{}: {}", p.name, p.code()))
-            .collect();
-        let ret = match (constructs, form.throws) {
-            (None, _) => form.arrow(),
-            (Some(_), true) => " -> Result<Self, Exception>".to_string(),
-            (Some(_), false) => " -> Self".to_string(),
-        };
-        Ok(format!("pub fn {name}({}){ret}", params.join(", ")))
+        if constructs.is_some() {
+            return Ok(form.constructor());
+        }
+        Ok(format!("pub fn {name}({}){}", form.listed(), form.arrow()))
     }
 
     /// `src/thrown.rs`: the `Exception` enum.
@@ -3090,6 +3343,81 @@ impl Gen<'_> {
         code.push_str("/// `str(exc)`.\nimpl std::fmt::Display for Exception {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        f.write_str(&self.message())\n    }\n}\n");
         code
     }
+}
+
+/// Whether a number, a text, a boolean, an array of those or one of them
+/// with `null`: every module writes such a type the same way.
+fn is_plain_value(ty: &RTy) -> bool {
+    match ty {
+        RTy::F64 | RTy::I64 | RTy::Num | RTy::Bool | RTy::Str => true,
+        RTy::Vec(inner) | RTy::Option(inner, _) => is_plain_value(inner),
+        _ => false,
+    }
+}
+
+/// Why the model writes the constructor of `class` whole.
+fn constructor_note(module: &ir::Module, class: &ir::Class, reason: &str) -> String {
+    format!(
+        "{}: {}의 생성자의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: {reason}",
+        module.file,
+        cut(&class.name, types::CAUSE)
+    )
+}
+
+/// Whether making a class that extends `class` gives the fields of `class`
+/// the values that making a `class` gives them. Read from the source: its
+/// constructor only assigns to fields of `this` (`self`). What it reads
+/// there, or gives to other code, may be another class's
+/// (`this.constructor`, a method or an attribute the class below has too).
+/// `this.name = this.constructor.name` is known ([`inherited_name`]).
+fn alike_below(class: &ir::Class, python: bool) -> bool {
+    let init = class.constructor.as_ref();
+    let source = init.map_or("", |c| c.snippet.source.as_str());
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let (this, source) = if python {
+        // The rules leave what `@dataclass` takes to the model.
+        let after = source.split_once("__init__(").map_or("", |(_, rest)| rest);
+        let body = after.trim_start().strip_prefix("self");
+        if types::made_by_dataclass(class) || init.is_some() && body.is_none() {
+            return false;
+        }
+        let body = body.unwrap_or_default();
+        ("self", body.replace("super().__init__(", ""))
+    } else if class.sets_name.as_deref() == Some("constructor.name") {
+        let source = source.replace("this.name = this.constructor.name", "");
+        ("this", source.replace("this.name = new.target.name", ""))
+    } else {
+        ("this", source.to_string())
+    };
+    let assigned = |after: &str| {
+        let Some(rest) = after.strip_prefix('.') else {
+            return false;
+        };
+        let rest = rest.trim_start_matches(word).trim_start_matches(' ');
+        // What follows a hint is on its line.
+        let rest = match python && rest.starts_with(':') {
+            true => rest
+                .split('\n')
+                .next()
+                .and_then(|line| line.split_once('=')),
+            false => rest.strip_prefix('=').map(|value| ("", value)),
+        };
+        rest.is_some_and(|(_, value)| !value.starts_with(['=', '>']))
+    };
+    let alone = |text: &str| {
+        text.match_indices(this).all(|(at, _)| {
+            let after = &text[at + this.len()..];
+            text[..at].ends_with(word) || after.starts_with(word) || assigned(after)
+        })
+    };
+    let others: &[&str] = match python {
+        true => &["super", "__class__"],
+        false => &["super.", "new.target"],
+    };
+    let mut values = class.fields.iter().filter_map(|f| f.initializer.as_deref());
+    alone(&source)
+        && !others.iter().any(|other| source.contains(other))
+        && (python || values.all(|init| !init.contains("this") && !init.contains("new.target")))
 }
 
 /// The source of the value `name` has in `class` from the nearest class it

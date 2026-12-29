@@ -1132,6 +1132,17 @@ fn push_module_source(
     }
 }
 
+/// What stands before the classes a prompt shows because classes of its
+/// functions extend them ([`crate::skeleton::ClassesAbove`]). `more`: how
+/// many it has no place for.
+pub fn above_title(more: usize) -> String {
+    let left = match more {
+        0 => String::new(),
+        more => format!(" ({more} more are too long to show)"),
+    };
+    format!("The classes that classes of these functions extend{left}:\n\n")
+}
+
 /// C: c2rust's machine translation of the asked functions, marked as a
 /// reference that must not be copied (stage 3 decision 2). Nothing for
 /// TypeScript and Python, or when c2rust did not run.
@@ -1186,16 +1197,25 @@ pub fn fill(
     problems: &[Problem],
 ) -> String {
     let mut out = String::new();
-    // The functions to write.
-    let shown: String = slots.iter().map(|s| s.ts_source.as_str()).collect();
-    push_context(&mut out, skeleton, filled, &shown, sources);
+    // The functions to write, and what they inherit.
+    let mut shown: String = slots.iter().map(|s| s.ts_source.as_str()).collect();
     let ts_file = skeleton
         .modules
         .iter()
         .find(|m| m.name == module)
         .map(|m| m.ts_file.as_str())
         .unwrap_or_default();
+    let whole = sources.contains_key(ts_file);
+    let (above, more) = (skeleton.above).of(slots, |class| whole && class.file == ts_file);
+    shown.extend(above.iter().map(|class| class.source.as_str()));
+    push_context(&mut out, skeleton, filled, &shown, sources);
     push_module_source(&mut out, skeleton, sources, module, ts_file);
+    if !above.is_empty() || more > 0 {
+        out.push_str(&above_title(more));
+        for class in above {
+            push_source(&mut out, words(skeleton), &class.file, &class.source);
+        }
+    }
     push_references(&mut out, skeleton, slots);
     push_problems(&mut out, problems);
     // A C header with no functions (`types.h`): only its types are asked.

@@ -70,7 +70,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | interface, 객체 type alias, 익명 객체 타입, `Pick`, 교차 타입 | `struct` (익명이면 쓰이는 자리 이름으로 짓습니다: `Summary.period`는 `SummaryPeriod`) |
 | 클래스의 객체를 담는, 메서드가 있는 interface `interface Sink { write(line: string): void }` | `trait`과 클래스마다 `impl`. 값은 `Rc<dyn Sink>`, 쓰면서 객체가 바뀌면 `Rc<RefCell<dyn Sink>>` |
 | class | `struct` + `impl` (`#name` 필드만 JSON에서 빠짐. TypeScript의 `private`는 컴파일 때만 있는 표시라 `JSON.stringify`가 출력하므로 그대로 둠) |
-| `Error`를 상속한 class | `name`, `message` 필드를 가진 `struct`, `Exception`의 변형 하나 |
+| `Error`를 상속한 class | `name`, `message` 필드와 위 오류 클래스의 필드를 가진 `struct`, `Exception`의 변형 하나 (아래 "오류 클래스의 상속") |
 | 함수 타입 `(a: A) => R` | `Rc<dyn Fn(&A) -> R>`. 부르기만 하는 매개변수는 `&dyn Fn(&A) -> R`(아래 "함수를 값으로 쓰는 곳") |
 | 자기 자신을 값으로 담는 타입 `interface Tree { left: Tree \| null }` | 순환을 닫는 필드에 `Box`: `left: Option<Box<Tree>>` |
 | 자기 자신을 가리키는 별칭 `type Nest = Nest[]` | 그 타입을 감싼 `struct Nest(pub Vec<Nest>)` (`#[serde(transparent)]`, `Deref`) |
@@ -178,7 +178,11 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - 클래스의 메서드가 아니라 필드에 담은 함수, 매개변수나 반환 타입이 interface와 다른 메서드, 객체 자신이나 그 일부를 돌려주는 메서드(`move(): this`), 다른 클래스를 상속한 클래스.
     - 여러 이름이 가리킬 수 있는 객체를, 다른 코드도 돌리는 함수에 빌려줄 수밖에 없는 자리(같은 함수에 다른 곳에서는 계속 쓸 클래스의 객체를 줌).
   - 남은 한계: 두 객체가 서로를 담고 메서드 안에서 상대를 거쳐 자신을 다시 부르면, 변환한 프로그램이 `RefCell`의 오류(`already borrowed`)로 멈출 수 있습니다. 규칙이 미리 찾지 못합니다. 객체를 넣는 type alias, 메서드가 없는 interface, `extends`와 `abstract`는 trait으로 옮기지 않습니다.
-- 생성자가 없는 오류 클래스의 `name`은 필드로 적은 값입니다(`name = "NotFound"`). 상속한 프로젝트 클래스가 필드로 적거나 생성자에서 정했으면(`this.name = "AppError"`, `Object.defineProperty(this, "name", { value: "AppError" })`) 그 값이고, 생성자가 `this.constructor.name`이나 `new.target.name`으로 정했으면 만들어지는 클래스의 이름입니다. 생성자가 다른 값으로 정하면(매개변수, 조건) 모델이 씁니다. 아무도 정하지 않았으면 `"Error"`입니다.
+- 생성자가 없는 오류 클래스의 `name`은 필드로 적은 값입니다(`name = "NotFound"`). 상속한 프로젝트 클래스가 필드로 적거나 생성자에서 정했으면(`this.name = "AppError"`, `Object.defineProperty(this, "name", { value: "AppError" })`) 그 값이고, 생성자가 `this.constructor.name`이나 `new.target.name`으로 정했으면 만들어지는 클래스의 이름입니다. 생성자가 다른 값으로 정하면(매개변수, 조건) 위 클래스의 `new`가 정한 값입니다. 아무도 정하지 않았으면 `"Error"`입니다.
+- **오류 클래스의 상속**(issue #388): 프로젝트의 오류 클래스를 상속한 클래스의 `struct`에는 위 클래스들의 필드가 먼저 오고 자기 필드가 뒤에 옵니다. 자식이 다시 적은 필드는 하나이며, 위의 자리에 자식의 값입니다. 전에는 위의 필드가 알림 없이 빠졌습니다.
+  - 생성자가 없으면 가장 가까운 위 클래스의 생성자가 `new`의 시그니처입니다(`class NotFound extends HttpError {}`는 `new(message, status)`, 던지는 생성자면 `Result<Self, Exception>`). 규칙이 본문을 쓸 때는 바로 위 클래스의 `new`를 부르고 필드를 옮긴 뒤 자기 초기값을 씁니다.
+  - 규칙이 본문을 쓰는 것은 매개변수와 물려받은 필드가 모두 숫자, 문자열, 불리언, 그 배열, 그것과 `null`이고, 위 생성자가 `this`를 필드에 대입할 때만 쓰는 경우입니다(`this.name = this.constructor.name`은 됨). `this.kind = this.constructor.name`이나 `this.describe()`는 만들어지는 클래스에 따라 값이 다르므로, 규칙은 필드와 시그니처만 주고 본문은 모델이 씁니다. 자식이 값 없이 다시 적은 필드(`declare code: number`, `code: number`, 생성자를 물려받을 때의 `declare message: string`)도 같습니다. 이때와 자식이 자기 생성자를 가졌을 때, 요청에는 위 클래스들의 원본이 함께 들어갑니다. 메서드만 다시 적은 중간 클래스도 들어가고, 한 요청에서 한 클래스는 한 번만 보입니다(이미 통째로 보이는 파일의 클래스는 빼고, 합쳐서 256KiB까지).
+  - 물려받은 필드를 `struct`에 넣을 수 없으면 그 필드만 빼고 클래스는 그대로 둡니다. 참고에 `a.ts: NotFound: 상위 클래스의 필드를 struct에 넣지 못했습니다: cache(이유)`가 남고, 모델이 생성자를 쓰는 요청에도 뺀 필드의 이름이 들어갑니다. 타입을 모르는 필드, 위와 아래에 이름이 같고 한쪽이 `#`인 필드(위의 것을 뺌), 프로그램 전체에서 물려받은 필드가 Rust로 4MiB를 넘은 뒤의 필드가 그렇습니다. 위 클래스가 프로그램에 없으면(부분 변환이 그 파일을 뺀 경우) 그렇게 알리고 생성자는 모델이 시그니처까지 씁니다.
 
 ### 불리언과 숫자 판별 필드
 
@@ -598,6 +602,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `refused-holder`, `refused-holder-py`: 거절된 `Team`을 필드로 담은 `Player`. 함께 거절되고, 거절된 `Bad`가 쓰던 이름 없는 struct는 남지 않습니다.
   - `unused-params`, `unused-params-py`: 필드가 쓰지 않는 타입 매개변수를 가진 클래스, interface, 유니언, 별칭.
   - `generic-errors`: 타입 매개변수가 있는 오류 클래스와 그것을 상속한 클래스, 자기 타입 매개변수를 가진 함수 타입(issue #226). 셋 다 이유와 함께 거절되고 나머지는 그대로입니다.
+  - `error-subclasses`, `error-subclasses-py`: 프로젝트의 오류 클래스를 상속한 클래스. 물려받은 필드와 생성자, 다시 적은 필드, 규칙이 본문을 쓰지 않는 것(issue #388).
   - `literal-tags`: 불리언과 숫자 판별 필드를 가진 유니언, `Map`의 키와 `Set`의 원소로 쓰는 타입 매개변수(issue #162).
   - `generic-unnamed`: 제네릭 선언의 매개변수를 쓰는 이름 없는 타입(필드, 유니언, 사전의 값, 함수 타입, 메서드의 매개변수, 자기 자신을 담는 타입).
   - `generic-tuples-py`: 제네릭 `NamedTuple`. `json.dumps`는 매개변수가 없을 때와 같이 목록을 씁니다.
