@@ -6595,6 +6595,28 @@ fn what_cannot_be_written_stops_with_its_place() {
             &format!("Main.java:24: {longer}"),
         ],
     );
+    // Nor that of an entry of a map, unless a `getValue` of the program can
+    // give another one.
+    for (own, there) in [
+        ("", None),
+        ("java.util.List<String> getValue() { return all; }", None),
+        (
+            "java.util.List<String> getValue() { return new java.util.ArrayList<>(all); }",
+            Some(format!("Main.java:5: {longer}")),
+        ),
+    ] {
+        let there: Vec<&str> = there.iter().map(String::as_str).collect();
+        stops(
+            &r#"    static class Own { java.util.List<String> all; OWN }
+    static void of(java.util.Map<String, java.util.List<String>> by) {
+        for (java.util.Map.Entry<String, java.util.List<String>> e : by.entrySet()) {
+            String[] a = e.getValue().toArray(new String[e.getValue().size()]);
+        }
+    }"#
+            .replace("OWN", own),
+            &there,
+        );
+    }
     // A `get` of the program can give another one each time.
     stops(
         r#"    static java.util.List<String> get(int i) { return new java.util.ArrayList<>(); }

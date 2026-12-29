@@ -854,7 +854,8 @@ fn numbers_of(calls: &[String]) -> BTreeSet<&'static str> {
 /// The calls that give the same object each time.
 struct Steady<'p> {
     /// The methods without parameters that only give a field, all of that
-    /// name: `getItems` of `getItems() { return items; }`.
+    /// name: `getItems` of `getItems() { return items; }`, and `getValue` of a
+    /// `Map.Entry`.
     getters: BTreeSet<&'p str>,
     /// `rows.get(key)` is that of a map or of a list.
     get: bool,
@@ -882,8 +883,13 @@ impl<'p> Steady<'p> {
             *all &= gives_a_field;
         }
         let get = !only.contains_key("get");
-        // `Queue.poll()` where the program has a `poll()` too.
+        // `Queue.poll()` where the program has a `poll()` too. An entry gives
+        // what it holds, as a method does that only gives a field.
         for member in &program.library_calls {
+            if member == "java.util.Map.Entry.getValue()" {
+                only.entry("getValue").or_insert(true);
+                continue;
+            }
             let name = member.strip_suffix("()").and_then(|m| m.rsplit_once('.'));
             name.map(|(_, name)| only.remove(name));
         }
