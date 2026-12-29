@@ -122,6 +122,12 @@ impl Made {
     /// model, by slot.
     #[track_caller]
     fn runs(&self, bodies: &[(&str, &str)]) -> String {
+        self.built(bodies).prints("")
+    }
+
+    /// The program with `bodies`, to run more than once.
+    #[track_caller]
+    fn built(&self, bodies: &[(&str, &str)]) -> Built {
         let mut filled = Filled::default();
         for (id, body) in bodies {
             let slot = self.slot(id);
@@ -141,7 +147,24 @@ impl Made {
             &self.skeleton.render(&filled),
             &["-C", "debuginfo=0"],
         );
-        let out = Run::new(dir.path().join("out")).output().unwrap();
+        Built(dir)
+    }
+}
+
+/// A program that is ready to run, `out` in its folder.
+struct Built(tempfile::TempDir);
+
+impl Built {
+    /// What it prints for `input`, in a new and empty folder.
+    #[track_caller]
+    fn prints(&self, input: &str) -> String {
+        self.prints_in(tempfile::tempdir().unwrap().path(), input)
+    }
+
+    #[track_caller]
+    fn prints_in(&self, folder: &Path, input: &str) -> String {
+        let mut run = Run::new(self.0.path().join("out"));
+        let out = run.current_dir(folder).input(input).output().unwrap();
         let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
         text(out.stdout) + &text(out.stderr)
     }
@@ -5650,6 +5673,134 @@ Ok(last)"#,
         ),
     ]);
     assert_eq!(printed, "321longer\nnone\nwok\n");
+}
+
+/// The two readers of the standard input, with nothing, a last line without
+/// an end, and what is not a number. A second `Scanner` finds what the first
+/// has left: nothing, for that one reads ahead.
+#[test]
+fn a_scanner_reads_what_java_reads() {
+    let made = Made::good(
+        r#"
+import java.util.InputMismatchException;
+import java.util.NoSuchElementException;
+import java.util.Scanner;
+public class Main {
+    static String line(Scanner in) {
+        try {
+            return "[" + in.nextLine() + "]";
+        } catch (NoSuchElementException e) {
+            return e.getMessage();
+        }
+    }
+    static String number(Scanner in) {
+        try {
+            return "" + in.nextInt();
+        } catch (InputMismatchException e) {
+            return "no " + e.getMessage() + ", but " + in.next();
+        } catch (NoSuchElementException e) {
+            return "nothing: " + e.getMessage();
+        }
+    }
+    public static void main(String[] args) {
+        Scanner in = new Scanner(System.in);
+        System.out.println(number(in) + line(in) + line(new Scanner(System.in)) + line(in));
+        while (in.hasNext()) System.out.println(number(in));
+        System.out.println(number(in) + " " + in.hasNextLine());
+    }
+}
+"#,
+    );
+    let built = made.built(&[
+        (
+            "Main::line",
+            r#"match jvm::attempt(|| Ok(jvm::concat!("[", r#in.next_line()?, "]"))) {
+    Ok(text) => Some(text),
+    Err(e) if e.is_instance("java.util.NoSuchElementException") => e.get_message(),
+    Err(e) => Err(e).or_throw(),
+}"#,
+        ),
+        (
+            "Main::number",
+            r#"match r#in.next_int() {
+    Ok(n) => jvm::concat!("", n),
+    Err(e) if e.is_instance("java.util.InputMismatchException") => {
+        jvm::concat!("no ", e.get_message(), ", but ", r#in.next().or_throw())
+    }
+    Err(e) if e.is_instance("java.util.NoSuchElementException") => {
+        jvm::concat!("nothing: ", e.get_message())
+    }
+    Err(e) => Err(e).or_throw(),
+}"#,
+        ),
+        (
+            "Main::main",
+            r#"let first = jvm::Scanner::new(jvm::system::input());
+let second = || jvm::Scanner::new(jvm::system::input());
+jvm::system::out_println(&jvm::concat!(Main::number(&first), Main::line(&first), Main::line(&second()), Main::line(&first)));
+while first.has_next() {
+    jvm::system::out_println(&Main::number(&first));
+}
+jvm::system::out_println(&jvm::concat!(Main::number(&first), " ", first.has_next_line()));"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints("2 x\nAda\n3 four 5"),
+        "2[ x]No line found[Ada]\n3\nno null, but four\n5\nnothing: null false\n"
+    );
+    assert_eq!(
+        built.prints(""),
+        "nothing: nullNo line foundNo line foundNo line found\nnothing: null false\n"
+    );
+}
+
+#[test]
+fn a_reader_reads_the_lines_that_java_reads() {
+    let made = Made::good(
+        r#"
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+public class Main {
+    public static void main(String[] args) throws IOException {
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+            String line;
+            int count = 0;
+            while ((line = in.readLine()) != null) System.out.printf("%d:%s (%d)%n", ++count, line, line.length());
+            System.out.println(count + " " + in.readLine() + " " + in.read());
+        }
+    }
+}
+"#,
+    );
+    let built = made.built(&[(
+        "Main::main",
+        r#"let lines = jvm::BufferedReader::new(jvm::InputStreamReader::new(jvm::system::input()));
+let done = jvm::attempt(|| {
+    let mut count = 0;
+    while let Some(line) = lines.read_line()? {
+        count += 1;
+        jvm::printf!("%d:%s (%d)%n", count, line, line.length())?;
+    }
+    jvm::system::out_println(&jvm::concat!(count, " ", lines.read_line()?, " ", lines.read()?));
+    Ok(())
+});
+let closed = lines.close();
+done.and(closed)"#,
+    )]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints("2 x\nAda\n3 four 5"),
+        "1:2 x (3)\n2:Ada (3)\n3:3 four 5 (8)\n3 null -1\n"
+    );
+    assert_eq!(built.prints(""), "0 null -1\n");
+    assert_eq!(built.prints("7"), "1:7 (1)\n1 null -1\n");
+    assert_eq!(
+        built.prints("1\n\n x\r\n"),
+        "1:1 (1)\n2: (0)\n3: x (2)\n3 null -1\n"
+    );
 }
 
 /// The sample goes through the rules as a whole, and compiles. The runtime
