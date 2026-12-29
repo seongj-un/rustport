@@ -20,7 +20,7 @@ use jvm::{
 include!("expected_files.rs");
 
 /// A folder for one test, which is `~` in the table.
-struct Folder {
+pub(super) struct Folder {
     all: NewFolder,
     /// Whether there is a link to itself.
     with_loop: Cell<bool>,
@@ -35,7 +35,7 @@ impl std::ops::Deref for Folder {
 }
 
 impl Folder {
-    fn new(name: &str) -> Folder {
+    pub(super) fn new(name: &str) -> Folder {
         jvm::seal_mode_caps(None, None);
         Folder {
             all: NewFolder::new(name),
@@ -43,11 +43,11 @@ impl Folder {
         }
     }
 
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         self.to_str().unwrap()
     }
 
-    fn path(&self, name: &str) -> Path {
+    pub(super) fn path(&self, name: &str) -> Path {
         Path::of(self.name(), &[name.into()]).unwrap()
     }
 

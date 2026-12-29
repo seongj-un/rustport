@@ -162,12 +162,17 @@ pub(super) trait Stage<T> {
         Ok(None)
     }
 
+    /// Forgets the source, if it is one.
     fn close(&self) {}
+
+    /// What the source does when a stream over it is closed.
+    fn on_close(&self) {}
 }
 
 struct Head<'a, T> {
     source: RefCell<Option<Box<dyn Source<T> + 'a>>>,
     facts: Facts,
+    on_close: Option<Box<dyn Fn() + 'a>>,
 }
 
 impl<'a, T> Head<'a, T> {
@@ -214,6 +219,12 @@ impl<T> Stage<T> for Head<'_, T> {
 
     fn close(&self) {
         self.source.take();
+    }
+
+    fn on_close(&self) {
+        if let Some(on_close) = &self.on_close {
+            on_close();
+        }
     }
 }
 
@@ -308,6 +319,10 @@ impl<A, B, L: Link<A, B>> Stage<B> for Operation<'_, A, L> {
         };
         self.before.start(sink, how)
     }
+
+    fn on_close(&self) {
+        self.before.on_close();
+    }
 }
 
 /// A stream of any type of element: what `Stream`, `IntStream` and the
@@ -342,6 +357,16 @@ impl<'a, T: 'static> Pipe<'a, T> {
         Pipe::over(Head {
             source: RefCell::new(Some(source)),
             facts,
+            on_close: None,
+        })
+    }
+
+    /// One that calls `on_close` when it is closed, also while it runs.
+    pub(super) fn closing(source: impl Source<T> + 'a, on_close: impl Fn() + 'a) -> Pipe<'a, T> {
+        Pipe::over(Head {
+            source: RefCell::new(Some(Box::new(source))),
+            facts: Facts::default(),
+            on_close: Some(Box::new(on_close)),
         })
     }
 
@@ -387,6 +412,7 @@ impl<'a, T: 'static> Pipe<'a, T> {
     pub(super) fn close(&self) {
         self.used.set(true);
         self.stage.close();
+        self.stage.on_close();
     }
 
     // --------------------------------------------- the last operation
@@ -465,7 +491,8 @@ impl<'a, T: 'static> Pipe<'a, T> {
             b,
             too_many,
         };
-        Pipe::of(source, Facts::default())
+        let both = [self.clone(), other.clone()];
+        Pipe::closing(source, move || both.iter().for_each(Pipe::close))
     }
 }
 
