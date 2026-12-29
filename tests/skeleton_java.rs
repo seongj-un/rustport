@@ -6129,6 +6129,125 @@ public class Main {
     );
 }
 
+/// `import up.*` leaves out what the file may not name there, so the name is
+/// that of the JDK; `import static up.Shapes.Pair` is `Pair` and not `Shapes`.
+#[test]
+fn a_type_that_an_import_does_not_give_is_not_the_one_of_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("up/Stack.java", "package up;\nclass Stack { }\n"),
+        ("up/Number.java", "package up;\nclass Number { }\n"),
+        (
+            "up/Has.java",
+            "package up;\npublic class Has {\n    static class Vector { }\n    protected static class LinkedList { }\n    private static class ArrayDeque { }\n    public static class Item { }\n}\n",
+        ),
+        (
+            "up/Shapes.java",
+            "package up;\nimport java.util.ArrayList;\npublic record Shapes(ArrayList<String> all) {\n    public record Pair(Object a) { }\n}\n",
+        ),
+        (
+            "up/Names.java",
+            "package up;\npublic class Names {\n    public static int Near() { return 1; }\n}\n",
+        ),
+        (
+            "up/Beside.java",
+            "package up;\nimport static up.Has.*;\npublic class Beside {\n    static boolean is(Object o) { return o instanceof Stack || o instanceof Vector || o instanceof LinkedList; }\n}\n",
+        ),
+        ("low/Near.java", "package low;\nclass Near { }\n"),
+        (
+            "low/Main.java",
+            r#"package low;
+import java.util.*;
+import up.*;
+import static up.Has.*;
+import static up.Names.Near;
+import static up.Shapes.Pair;
+public class Main {
+    static boolean a(Object o) { return o instanceof Stack; }
+    static boolean b(Object o) { return o instanceof Number; }
+    static boolean c(Object o) { return o instanceof Vector; }
+    static boolean d(Object o) { return o instanceof LinkedList; }
+    static boolean e(Object o) { return o instanceof ArrayDeque; }
+    static boolean f(Object o) { return o instanceof Pair(ArrayList<?> all); }
+    static boolean g(Object o) { return o instanceof Shapes(ArrayList<?> all); }
+    static boolean h(Object o) { return o instanceof Item || o instanceof Near || o instanceof Pair(String s); }
+    public static void main(String[] args) { System.out.println(Near()); }
+}
+"#,
+        ),
+    ] {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let only = "the JVM runtime tells List, Set and Map only";
+    assert_eq!(
+        Made::of(dir.path()).stops(),
+        [
+            format!("low/Main.java:8: instanceof java.util.Stack: {only}"),
+            "low/Main.java:9: instanceof java.lang.Number: the JVM runtime cannot tell whether an object is one".into(),
+            format!("low/Main.java:10: instanceof java.util.Vector: {only}"),
+            format!("low/Main.java:11: instanceof java.util.LinkedList: {only}"),
+            format!("low/Main.java:12: instanceof java.util.ArrayDeque: {only}"),
+            format!("low/Main.java:13: instanceof java.util.ArrayList: {only}"),
+        ]
+    );
+}
+
+/// A class that is written after a `case 1:` is there up to the next label of
+/// the same `switch`.
+#[test]
+fn a_class_of_a_case_ends_with_it() {
+    let made = Made::from(
+        r#"
+import java.util.*;
+public class Main {
+    static boolean of(int n, Object o) {
+        switch (n) {
+            case 0:
+            case 1:
+                class ArrayList { }
+                switch (n) { case 0: return o instanceof ArrayList; default: }
+                return o instanceof ArrayList;
+            case 2: return o instanceof ArrayList;
+            case 3:
+                record Stack(Object a) { }
+                return o instanceof Stack(Vector<?> v);
+            default: return o instanceof Stack;
+        }
+    }
+    static boolean next(Object o) {
+        switch (o) {
+            case Integer i:
+                class LinkedList { }
+                return o instanceof LinkedList;
+            case LinkedList<?> l: return true;
+            default: return false;
+        }
+    }
+    static boolean arrow(int n, Object o) {
+        return switch (n) {
+            case 1 -> { class ArrayList { } yield o instanceof ArrayList; }
+            default -> o instanceof ArrayList;
+        };
+    }
+    public static void main(String[] args) { }
+}
+"#,
+    );
+    let only = "the JVM runtime tells List, Set and Map only";
+    assert_eq!(
+        made.stops(),
+        [
+            format!("Main.java:11: instanceof java.util.ArrayList: {only}"),
+            format!("Main.java:14: instanceof java.util.Vector: {only}"),
+            format!("Main.java:15: instanceof java.util.Stack: {only}"),
+            format!("Main.java:23: a case of java.util.LinkedList: {only}"),
+            format!("Main.java:30: instanceof java.util.ArrayList: {only}"),
+        ]
+    );
+}
+
 /// Every pattern of a `case` is asked, and `_` has no name after it.
 #[test]
 fn every_pattern_of_a_case_is_asked() {

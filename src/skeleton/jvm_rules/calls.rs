@@ -221,7 +221,7 @@ impl<'a, 'p> Asking<'a, 'p> {
             }
             code.extend(&all[from..]);
             for (earlier, (id, at)) in places.into_iter().enumerate() {
-                let until = at + closing(&code[at..]);
+                let until = at + rest_of_block(&code[at..]);
                 let written = Written { at, earlier, until };
                 self.written.insert(id, written);
             }
@@ -242,7 +242,8 @@ impl<'a, 'p> Asking<'a, 'p> {
     fn asked(&self, id: Id, tokens: &[Token]) -> Vec<Unsupported> {
         let mut found = Vec::new();
         for (i, t) in tokens.iter().enumerate() {
-            let (place, after) = (Place { id, at: i }, &tokens[i + 1..]);
+            // The name is after it: a `case` ends the block of the one before.
+            let (place, after) = (Place { id, at: i + 1 }, &tokens[i + 1..]);
             let (word, reasons) = match t.text {
                 "instanceof" => ("instanceof", self.pattern(place, after, false)),
                 "case" => ("a case of", self.cases(place, after)),
@@ -565,14 +566,29 @@ impl Asking<'_, '_> {
         });
         let far = || {
             let module = self.modules.get(self.decls[id].file)?;
-            let imports = module.imports.iter();
-            let is_one = |i: &&Import| i.names.iter().any(|n| n.alias == first);
-            let of = |i: &Import| self.whole.get(&format!("{}.{first}", i.from)).copied();
-            if let Some(import) = imports.clone().find(is_one) {
-                return self.whole.get(&import.from).copied().or_else(|| of(import));
+            for import in &module.imports {
+                let Some(name) = import.names.iter().find(|n| n.alias == first) else {
+                    continue;
+                };
+                let from = self.whole.get(&import.from).copied();
+                let Some(of) = from.filter(|_| !name.type_only) else {
+                    return from;
+                };
+                // `import static up.Shapes.Pair`, which can be a method or a
+                // field too.
+                if let Some(found) = self.member(of, first) {
+                    return Some(found);
+                }
             }
             let beside = self.whole.get(&self.with_package(id, first)).copied();
-            beside.or_else(|| imports.filter(|i| i.names.is_empty()).find_map(of))
+            // `import static up.Low.*` has what `Low` has from above it too,
+            // and `import up.Low.*` has not: this is not told from that one.
+            let of = |i: &Import| {
+                let found = *self.whole.get(&format!("{}.{first}", i.from))?;
+                self.is_imported(found, id).then_some(found)
+            };
+            let mut all = module.imports.iter().filter(|i| i.names.is_empty());
+            beside.or_else(|| all.find_map(of))
         };
         match near.or_else(far) {
             Some(found) => parts.try_fold(found, |of, name| self.member(of, name)),
@@ -619,6 +635,14 @@ impl Asking<'_, '_> {
         let modifiers = &self.decls[id].jvm.modifiers;
         let open = has(modifiers, "public") || has(modifiers, "protected");
         open || !has(modifiers, "private") && self.package(id) == self.package(to)
+    }
+
+    /// Whether `import up.*` in the file of `to` has the type `id`: Java
+    /// leaves out what is not `public` in another package.
+    fn is_imported(&self, id: Id, to: Id) -> bool {
+        let modifiers = &self.decls[id].jvm.modifiers;
+        let beside = !has(modifiers, "private") && self.package(id) == self.package(to);
+        beside || has(modifiers, "public")
     }
 
     fn package(&self, id: Id) -> Option<&str> {
@@ -940,6 +964,22 @@ fn hidden_fields<'p>(tokens: &[Token<'p>], fields: &BTreeSet<&str>) -> BTreeSet<
         hidden.extend(of_it.map(|(_, t)| t.text));
     }
     hidden
+}
+
+/// How many of `tokens` are in the block that the first one is in: up to its
+/// `}`, or in a `switch` to the next `case 1:` or `default:`.
+fn rest_of_block(tokens: &[Token]) -> usize {
+    let mut depth = 0usize;
+    let end = tokens.iter().position(|t| {
+        match t.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" | "case" | "default" if depth == 0 => return true,
+            ")" | "]" | "}" => depth -= 1,
+            _ => {}
+        }
+        false
+    });
+    end.unwrap_or(tokens.len())
 }
 
 /// How many of `tokens` are before the `)` that ends them.
