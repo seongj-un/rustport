@@ -41,11 +41,10 @@ impl<'p> Gen<'p> {
         let name = self.names.methods[id][at].clone();
         let seen = self.seen(id, (id, at))?;
         let Some(f) = m.func else {
-            let field = m.field.unwrap_or_default();
+            let fields = self.field_names(id, &mut names::Given::default());
+            let (member, field) = &fields[m.field.unwrap_or_default()];
             let java = format!("{}.{}", decl.name, m.java);
-            let ty = &decl.fields()[field].ty;
-            let copied = self.at(id).is_copy(ty);
-            let member = naming::value(&decl.fields()[field].name);
+            let copied = self.at(id).is_copy(&field.ty);
             let body = if copied {
                 format!("self.{member}")
             } else {

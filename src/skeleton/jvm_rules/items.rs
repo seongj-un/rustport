@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::ir::{ClassField, Function, InitStep, JvmKind, Param, Type};
+use crate::ir::{ClassField, FileMode, Function, InitStep, JvmKind, Param, Type};
 use crate::skeleton::{SlotKind, names};
 
 use super::decls::{Form, Id, leaks_this};
@@ -128,6 +128,18 @@ impl<'p> Gen<'p> {
         Ok((bounds, plain))
     }
 
+    /// The fields that a class has in Java, each with its name in Rust.
+    pub(super) fn field_names(
+        &self,
+        id: Id,
+        given: &mut names::Given,
+    ) -> Vec<(String, &'p ClassField)> {
+        let fields = self.decls[id].fields().into_iter();
+        fields
+            .map(|f| (given.give(naming::value(&f.name), |_| vec![]), f))
+            .collect()
+    }
+
     /// The fields of the Rust struct for the objects of a class.
     pub(super) fn members(&self, id: Id) -> Result<Vec<Member<'p>>, String> {
         let decl = &self.decls[id];
@@ -135,11 +147,7 @@ impl<'p> Gen<'p> {
         let mut members = Vec::new();
         let mut given = names::Given::default();
         // The Java fields keep their names; the others make way.
-        let own: Vec<(String, &'p ClassField)> = decl
-            .fields()
-            .into_iter()
-            .map(|f| (given.give(naming::value(&f.name), |_| vec![]), f))
-            .collect();
+        let own = self.field_names(id, &mut given);
         let mut add = |given: &mut names::Given, name: &str, ty: String, what| {
             let name = given.give(naming::value(name), |_| vec![]);
             members.push(Member {
@@ -372,9 +380,9 @@ impl<'p> Gen<'p> {
         })
     }
 
-    /// `other`, a reference to a `from`, as the one parameter of the method
-    /// at `at` wants it.
-    fn other(&self, id: Id, at: (Id, usize)) -> String {
+    /// `other`, a reference to an object of `id`, as the one parameter of the
+    /// method at `at` wants it. `suffix` is that of its Rust type.
+    pub(super) fn other(&self, id: Id, suffix: &str, at: (Id, usize)) -> String {
         let param = self.decls[at.0].methods[at.1]
             .func
             .and_then(|f| f.params.first());
@@ -383,10 +391,15 @@ impl<'p> Gen<'p> {
             other => (false, other),
         };
         let value = match ty.and_then(|ty| self.decls.named(ty)) {
-            Some((named, _)) if named == id && !nullable => return "other".into(),
-            Some((named, _)) if named == id => "other.clone()",
-            Some(_) => "other.clone().into()",
-            None => "jvm::v(other)",
+            Some((named, _)) if named == id && suffix.is_empty() => match nullable {
+                true => "other.clone()".into(),
+                false => return "other".into(),
+            },
+            Some((named, _)) if named == id => {
+                format!("{}::from(other.clone())", self.names.types[id])
+            }
+            Some(_) => "other.clone().into()".into(),
+            None => "jvm::v(other)".to_string(),
         };
         match nullable {
             true => format!("&Some({value})"),
@@ -487,15 +500,20 @@ impl<'p> Gen<'p> {
             .collect();
         let handle = decl.form != Form::Value;
         let equals = match self.special(id, "equals(java.lang.Object)") {
-            Some(at) => self.special_call(id, suffix, at, &self.other(id, at)),
+            Some(at) => self.special_call(id, suffix, at, &self.other(id, suffix, at)),
             None if record && own.is_empty() => "true".into(),
             None if record => {
                 let one =
                     |(_, n): &(&str, &str)| format!("jvm::objects::equals(&self.{n}, &other.{n})");
-                own.iter()
-                    .map(one)
-                    .collect::<Vec<_>>()
-                    .join("\n            && ")
+                // JDK 25 looks at the last field first, and at no field of a
+                // record that is the same object.
+                let fields: Vec<String> = own.iter().rev().map(one).collect();
+                let same = if handle {
+                    "Rc::ptr_eq(&self.0, &other.0)\n            || "
+                } else {
+                    ""
+                };
+                format!("{same}{}", fields.join("\n            && "))
             }
             None => "Rc::ptr_eq(&self.0, &other.0)".into(),
         };
@@ -551,15 +569,7 @@ impl<'p> Gen<'p> {
             text.push_str("\n    fn same(&self, other: &Self) -> bool {\n        Rc::ptr_eq(&self.0, &other.0)\n    }\n");
         }
         if let Some(at) = self.comparison(id) {
-            let other = match suffix {
-                "" => self.other(id, at),
-                _ => match self.other(id, at) {
-                    same if same == "other" => {
-                        format!("&{}::from(other.clone())", self.names.types[id])
-                    }
-                    other => other,
-                },
-            };
+            let other = self.other(id, suffix, at);
             let call = self.special_call(id, suffix, at, &other);
             let _ = write!(
                 text,
@@ -728,7 +738,7 @@ impl<'p> Gen<'p> {
             signature: sig.text(!guarded, &inner, false),
             source: self.constructor_source(id, f),
             body: body.map(|b| super::block(&b)),
-            file_modes: f.file_modes.clone(),
+            file_modes: self.constructor_writes(id, f),
             hints,
         };
         self.put(id, put);
@@ -821,7 +831,7 @@ impl<'p> Gen<'p> {
             signature: sig.text(true, &name, true),
             source,
             body: self.plain_construct(id, f, &sig).map(|b| super::block(&b)),
-            file_modes: f.file_modes.clone(),
+            file_modes: self.constructor_writes(id, f),
             hints,
         };
         self.put(id, put);
@@ -841,7 +851,11 @@ impl<'p> Gen<'p> {
             _ => format!("{ty}({object})"),
         };
         let returns = format!("{ty}{plain}");
+        let skipped = before.len();
         let whole = self.at(id).signature(f, true, Some(&returns), before)?;
+        // `construct` knows nothing of those before them, which can have
+        // the name of one.
+        let args = whole.params[skipped..].iter().map(|(n, _)| n.as_str());
         let made = whole.free("made");
         let init = self.init_first(id);
         let (end, result) = match sig.raises {
@@ -850,7 +864,7 @@ impl<'p> Gen<'p> {
         };
         let body = format!(
             "{init}let {made} = {object};\n{made}.{name}({}){end};\n{result}",
-            sig.arguments()
+            args.collect::<Vec<_>>().join(", ")
         );
         let new = self.names.constructors[id][at].clone();
         self.put(
@@ -969,23 +983,34 @@ impl<'p> Gen<'p> {
             && tokens.iter().enumerate().all(known)
     }
 
-    /// The Java code a constructor runs: the initialisers of the fields,
-    /// then its own.
-    fn constructor_source(&self, id: Id, f: &Function) -> String {
-        let calls_other = calls(f, "this");
+    /// The initialisers and blocks that a constructor runs before its own
+    /// code: none when it calls `this(..)`, whose constructor runs them.
+    fn steps(&self, id: Id, f: &Function) -> Vec<&'p InitStep> {
+        if calls(f, "this") {
+            return Vec::new();
+        }
         let fields = self.decls[id].fields().into_iter();
         let held: BTreeSet<&str> = fields
             .filter(|f| matches!(self.held(id, f), Ok(Some(_))))
             .map(|f| f.name.as_str())
             .collect();
         let held = |s: &InitStep| s.field.as_deref().is_some_and(|f| held.contains(f));
-        let steps: Vec<&str> = self.decls[id]
-            .jvm
-            .instance_init
-            .iter()
-            .filter(|s| !calls_other && !held(s))
-            .map(|s: &InitStep| s.snippet.source.as_str())
-            .collect();
+        let steps = self.decls[id].jvm.instance_init.iter();
+        steps.filter(|s| !held(s)).collect()
+    }
+
+    /// What makes files or folders in the code of [`Gen::constructor_source`].
+    fn constructor_writes(&self, id: Id, f: &Function) -> Vec<FileMode> {
+        let steps = self.steps(id, f).into_iter();
+        let before = steps.flat_map(|s| &s.file_modes);
+        before.chain(&f.file_modes).cloned().collect()
+    }
+
+    /// The Java code a constructor runs: the initialisers of the fields,
+    /// then its own.
+    fn constructor_source(&self, id: Id, f: &Function) -> String {
+        let steps = self.steps(id, f).into_iter();
+        let steps: Vec<&str> = steps.map(|s| s.snippet.source.as_str()).collect();
         let own = f.snippet.source.as_str();
         match (steps.is_empty(), own.is_empty()) {
             (true, _) => own.to_string(),
@@ -1002,7 +1027,7 @@ impl<'p> Gen<'p> {
     fn plain_constructor(&self, id: Id, f: &Function, sig: &Sig) -> Result<Option<String>, String> {
         let decl = &self.decls[id];
         if decl.form == Form::Exception {
-            return Ok(self.plain_exception(id, f));
+            return Ok(self.plain_exception(id, f, sig));
         }
         let jvm = f.jvm.as_ref();
         if !jvm.is_some_and(|j| j.implicit) {

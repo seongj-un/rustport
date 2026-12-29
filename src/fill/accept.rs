@@ -980,7 +980,7 @@ impl Reader<'_> {
                 self.lang(),
                 in_closures.into_iter().collect::<Vec<_>>().join(", "),
                 if tries {
-                    "(try의 본문은 그 자리에 쓴 jvm::attempt(|| ..)의 클로저이면 됩니다)"
+                    "(try의 본문은 그 자리에 쓴 jvm::attempt(|| ..)의 클로저이면 됩니다. 단, 본문에 jvm::로 쓰지 않은 jvm이 있으면(use crate::jvm; 포함) 알아보지 못하니 빼세요. jvm은 모듈에 이미 들어와 있습니다)"
                 } else {
                     ""
                 }
@@ -1039,6 +1039,12 @@ impl Reader<'_> {
                     .filter(|c| c.family() == family)
                     .map(|c| c.runtime)
                     .collect();
+                // `new` alone would also count the `new File(..)` beside it.
+                let family = if skeleton.is_java() && family == "new" {
+                    "new FileOutputStream·FileWriter·PrintWriter"
+                } else {
+                    &family
+                };
                 problems.push(format!(
                     "원본 {lang} 함수의 {family} 호출은 {calls}번인데 응답은 한 실행 경로에서 {}를 {most}번 부릅니다. 원본의 호출마다 한 번씩만 부르세요",
                     runtimes.join(", ")

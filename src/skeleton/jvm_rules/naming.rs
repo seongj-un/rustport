@@ -9,24 +9,36 @@ use super::super::{RESERVED_MODULES, types::RESERVED_TYPE_NAMES};
 use super::decls::{Decls, Form, Id};
 use super::source::Kind;
 
-/// Method names the rules or Rust itself give every type.
+/// Method names the rules or Rust itself give every type, and those that say
+/// something of an `Option` where the check for `null` is forgotten.
 const OWN_METHODS: &[&str] = &[
     "as_ref",
+    "asks",
     "borrow",
     "borrow_mut",
     "class_init",
     "class_name",
     "clone",
     "clone_from",
+    "compare_v",
+    "compared_to_null",
+    "deep_equals",
+    "deep_text",
     "deref",
     "eq",
+    "equals_v",
+    "erased",
     "from",
     "from_fn",
     "from_v",
     "into",
+    "is_none",
     "is_null",
+    "is_some",
+    "narrowed",
     "ne",
     "new",
+    "null",
     "same",
     "to_jstring",
     "to_owned",
@@ -218,7 +230,9 @@ impl Names {
                 rust.insert(*group, name.clone());
                 continue;
             }
-            let overloaded = signatures[&(*family, *java)].len() > 1;
+            // `equals(Q)` alone is not the `equals` that every object has.
+            let other_equals = *java == "equals" && *signature != "equals(java.lang.Object)";
+            let overloaded = signatures[&(*family, *java)].len() > 1 || other_equals;
             let name = method(java, overloaded.then_some(signature));
             let free = |n: &str| {
                 taken
@@ -340,7 +354,7 @@ pub(super) fn value(java: &str) -> String {
 /// Not a name of the runtime's functions that change files, which start with
 /// `rt_` and which a function that changes none may not have: `rtWrite` for a
 /// `String` is `n_rt_write_string`.
-fn apart(name: String) -> String {
+pub(super) fn apart(name: String) -> String {
     match name.starts_with("rt_") {
         true => format!("n_{}", name.trim_end_matches('_')),
         false => name,
@@ -421,6 +435,9 @@ mod tests {
             ("clone", "clone_"),
             ("into", "into_"),
             ("same", "same_"),
+            ("asks", "asks_"),
+            ("isSome", "is_some_"),
+            ("isNone", "is_none_"),
             ("classInit", "class_init_"),
             ("match", "r#match"),
             ("type", "r#type"),
@@ -458,5 +475,25 @@ mod tests {
         }
         assert_eq!(value("rtLevel"), "n_rt_level");
         assert_eq!(value("art_"), "art");
+    }
+
+    /// An `Option` has the methods of the trait `Object` too: with a name of
+    /// one, a method of the program is not missed where the check for `null`
+    /// is forgotten.
+    #[test]
+    fn a_method_leaves_the_names_of_the_trait_of_all_objects() {
+        let source = include_str!("../runtime_jvm/object.rs");
+        let from = source.split_once("pub trait Object").unwrap().1;
+        let of_trait = from.split_once("\n}\n").unwrap().0;
+        let names: Vec<&str> = of_trait
+            .lines()
+            .filter_map(|line| line.strip_prefix("    fn ")?.split(['(', '<']).next())
+            .collect();
+        assert!(names.contains(&"asks"), "{names:?}");
+        // The methods of the same name in Java.
+        let same = ["equals", "hash_code", "compare_to"];
+        let free = names.iter().filter(|name| !same.contains(name));
+        let free: Vec<_> = free.filter(|name| !OWN_METHODS.contains(name)).collect();
+        assert!(free.is_empty(), "{free:?}");
     }
 }

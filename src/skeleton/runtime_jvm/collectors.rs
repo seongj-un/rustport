@@ -18,7 +18,8 @@ use super::stages::better;
 use super::{
     ArrayList, Collection, Collector, Comparator, DoubleSummaryStatistics, HashMap, HashSet,
     IntSummaryStatistics, Iterator, JString, List, LongSummaryStatistics, Map, Object, Optional,
-    Set, Stream, StringBuilder, Throwable, ToCollection, ToMap, fixed_list, fixed_set, unsupported,
+    Set, Stream, StringBuilder, Throwable, ToCollection, ToMap, fixed_list, fixed_map, fixed_set,
+    unsupported,
 };
 
 /// The elements that come in an order that changes from run to run. They
@@ -101,7 +102,8 @@ pub fn to_unmodifiable_list<'a, T: Object>() -> Collector<'a, T, List<T>> {
 /// `Collectors.toUnmodifiableSet()`: `NullPointerException` for a `null`.
 pub fn to_unmodifiable_set<'a, T: Object>() -> Collector<'a, T, Set<T>> {
     collecting_and_then(&to_set(), |set: Set<T>| {
-        Ok(fixed_set::set_of(set.0.in_any_order()))
+        let varies = set.0.varies();
+        Ok(fixed_set::set_of_all(set.0.in_any_order(), varies))
     })
 }
 
@@ -191,9 +193,8 @@ pub fn to_unmodifiable_map<'a, T: Object, K: Object, V: Object>(
     value: impl Fn(T) -> Result<V, Throwable> + 'a,
 ) -> Collector<'a, T, Map<K, V>> {
     collecting_and_then(&to_map(key, value), |map: Map<K, V>| {
-        Ok(Map::of(
-            map.any_order().map(|pair| (pair.key(), pair.value())),
-        ))
+        let pairs = map.any_order().map(|pair| (pair.key(), pair.value()));
+        Ok(fixed_map::map_of_all(pairs.collect(), map.0.varies()))
     })
 }
 

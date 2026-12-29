@@ -15,6 +15,8 @@ use super::{Comparator, JString, Object, Throwable, hash, throw, unsupported};
 pub struct Entry<K, V> {
     data: Rc<Pair<K, V>>,
     set: SetValue,
+    /// The object that this one is, where that is not the one of the map.
+    itself: Option<Rc<()>>,
 }
 
 /// What `setValue` does: it changes the entry, or it throws an
@@ -23,7 +25,13 @@ pub struct Entry<K, V> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SetValue {
     Works,
+    /// The same in an entry of a `HashMap` or an `EnumMap`. Their `equals`
+    /// alone does not ask a key or a value about itself.
+    WorksInTable,
     Throws,
+    /// The same in an entry of a view that cannot change the map: each walk
+    /// makes other ones, and an `equals` does not ask one about itself.
+    ThrowsInView,
     ThrowsNotSupported,
 }
 
@@ -98,7 +106,8 @@ impl SimpleEntry {
 
 impl<K: Object, V: Object> Entry<K, V> {
     pub(super) fn over(data: Rc<Pair<K, V>>, set: SetValue) -> Entry<K, V> {
-        Entry { data, set }
+        let itself = (set == SetValue::ThrowsInView).then(|| Rc::new(()));
+        Entry { data, set, itself }
     }
 
     /// `new AbstractMap.SimpleImmutableEntry<>(entry)`: a copy that cannot
@@ -133,14 +142,14 @@ impl<K: Object, V: Object> Entry<K, V> {
     /// `e.setValue(value)`: the value that was there.
     pub fn set_value(&self, value: V) -> V {
         match self.set {
-            SetValue::Works => {
+            SetValue::Works | SetValue::WorksInTable => {
                 self.check();
                 if self.data.state() == State::Gone {
                     unsupported("setValue on an EnumMap entry whose key the map removed");
                 }
                 self.data.set_value(value)
             }
-            SetValue::Throws => unsupported_operation(),
+            SetValue::Throws | SetValue::ThrowsInView => unsupported_operation(),
             SetValue::ThrowsNotSupported => throw(Throwable::new(
                 "java.lang.UnsupportedOperationException",
                 "not supported",
@@ -148,9 +157,18 @@ impl<K: Object, V: Object> Entry<K, V> {
         }
     }
 
+    /// What `equals` asks of its key and its value.
+    pub(super) fn asks_for<T: Object>(&self) -> fn(&T, &T) -> bool {
+        match self.set {
+            SetValue::WorksInTable => super::objects::equals,
+            _ => T::equals,
+        }
+    }
+
     /// `e == other`: the same entry.
     pub fn same(&self, other: &Entry<K, V>) -> bool {
-        Rc::ptr_eq(&self.data, &other.data)
+        let itself = |entry: &Entry<K, V>| entry.itself.as_ref().map(Rc::as_ptr);
+        Rc::ptr_eq(&self.data, &other.data) && itself(self) == itself(other)
     }
 
     /// `Map.Entry.comparingByKey()`.
@@ -181,9 +199,12 @@ impl<K: Object, V: Object> Object for Entry<K, V> {
     }
 
     fn equals(&self, other: &Entry<K, V>) -> bool {
-        self.same(other)
-            || self.get_key().equals(&other.get_key())
-                && self.get_value().equals(&other.get_value())
+        let knows_itself = matches!(self.set, SetValue::WorksInTable | SetValue::ThrowsInView);
+        if knows_itself && self.same(other) {
+            return true;
+        }
+        let (key, value) = (self.asks_for(), self.asks_for());
+        key(&self.get_key(), &other.get_key()) && value(&self.get_value(), &other.get_value())
     }
 
     fn hash_code(&self) -> i32 {

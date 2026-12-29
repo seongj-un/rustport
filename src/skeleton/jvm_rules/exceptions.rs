@@ -8,6 +8,7 @@ use crate::ir::{Function, Type};
 
 use super::decls::{Form, Id};
 use super::source::{self, Kind};
+use super::types::Sig;
 use super::{Gen, Put};
 
 impl<'p> Gen<'p> {
@@ -132,7 +133,7 @@ impl<'p> Gen<'p> {
 
     /// The body of a constructor that only calls `super(..)` with what it
     /// gets, for an exception without fields.
-    pub(super) fn plain_exception(&self, id: Id, f: &Function) -> Option<String> {
+    pub(super) fn plain_exception(&self, id: Id, f: &Function, sig: &Sig) -> Option<String> {
         let decl = &self.decls[id];
         if !decl.fields().is_empty()
             || !decl.jvm.instance_init.is_empty()
@@ -168,8 +169,8 @@ impl<'p> Gen<'p> {
                 given.push((Type::String, format!("{:?}", source::text_of(one.text)?)));
                 continue;
             }
-            let param = f.params.iter().find(|p| one.is(&p.name))?;
-            given.push((param.ty.clone(), super::naming::value(&param.name)));
+            let at = f.params.iter().position(|p| one.is(&p.name))?;
+            given.push((f.params[at].ty.clone(), sig.params.get(at)?.0.clone()));
         }
         let bare = |ty: &Type| match ty {
             Type::JvmNullable { target } => (**target).clone(),
