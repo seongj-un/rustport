@@ -32,6 +32,23 @@ pub trait Object: Clone + 'static {
     /// `x.equals(other)`.
     fn equals(&self, other: &Self) -> bool;
 
+    /// The same for any object: a class that has an `equals` of the program
+    /// asks it about an object of another class too.
+    #[doc(hidden)]
+    fn equals_v(&self, other: &V) -> bool {
+        match other.seen_as() {
+            Some(other) => self.equals(other),
+            None => both_erased(self, other).is_some_and(|(a, b)| a.equals(&b)),
+        }
+    }
+
+    /// Whether `equals` is code of the program. It need not say that an
+    /// object equals itself, and it can tell how often it is asked.
+    #[doc(hidden)]
+    fn asks(&self) -> bool {
+        false
+    }
+
     /// `x.hashCode()`. One that changes from run to run comes from
     /// [`hash::identity`], so that the runtime knows it.
     fn hash_code(&self) -> i32;
@@ -43,6 +60,13 @@ pub trait Object: Clone + 'static {
     /// others.
     fn compare_to(&self, _other: &Self) -> Option<i32> {
         None
+    }
+
+    /// The same for any object, `None` for one that cannot be compared with
+    /// this: a class below the one that has the method takes the others there.
+    #[doc(hidden)]
+    fn compare_v(&self, other: &V) -> Option<i32> {
+        self.compare_to(other.seen_as()?)
     }
 
     /// `x == other` on two references: the same object. A class whose
@@ -221,8 +245,21 @@ impl<T: Object> Object for Option<T> {
     fn equals(&self, other: &Self) -> bool {
         match (self, other) {
             (Some(a), Some(b)) => a.equals(b),
+            // The object is asked, and says what it likes.
+            (Some(a), None) if a.asks() => a.to_v().equals(&V::Null),
             _ => self.is_null() && other.is_null(),
         }
+    }
+
+    fn equals_v(&self, other: &V) -> bool {
+        match self {
+            Some(a) => a.equals_v(other),
+            None => other.is_null(),
+        }
+    }
+
+    fn asks(&self) -> bool {
+        self.as_ref().is_some_and(Object::asks)
     }
 
     fn hash_code(&self) -> i32 {
@@ -296,6 +333,7 @@ pub enum V {
 pub trait AnyObject {
     fn class_of(&self) -> &str;
     fn equals_any(&self, other: &V) -> bool;
+    fn asks_any(&self) -> bool;
     fn same_any(&self, other: &V) -> bool;
     fn hash_of(&self) -> i32;
     fn text_of(&self) -> JString;
@@ -311,10 +349,11 @@ impl<T: Object> AnyObject for T {
     }
 
     fn equals_any(&self, other: &V) -> bool {
-        match other.seen_as() {
-            Some(other) => self.equals(other),
-            None => both_erased(self, other).is_some_and(|(a, b)| a.equals(&b)),
-        }
+        self.equals_v(other)
+    }
+
+    fn asks_any(&self) -> bool {
+        self.asks()
     }
 
     fn same_any(&self, other: &V) -> bool {
@@ -333,7 +372,7 @@ impl<T: Object> AnyObject for T {
     }
 
     fn compare_any(&self, other: &V) -> Option<i32> {
-        self.compare_to(other.seen_as()?)
+        self.compare_v(other)
     }
 
     fn compared_to_none(&self) -> &'static str {
@@ -370,7 +409,11 @@ impl V {
     fn seen_as<T: Object>(&self) -> Option<&T> {
         let found = self.as_any()?.downcast_ref();
         if found.is_none() && !T::GENERIC.is_empty() && self.class_name() == T::GENERIC {
-            super::unsupported(&format!("{} with other type arguments", T::GENERIC));
+            let arguments = match T::GENERIC {
+                "an array" => "elements",
+                _ => "type arguments",
+            };
+            super::unsupported(&format!("{} with other {arguments}", T::GENERIC));
         }
         found
     }
@@ -420,6 +463,14 @@ impl Object for V {
             Some(object) => object.equals_any(other),
             None => other.is_null(),
         }
+    }
+
+    fn equals_v(&self, other: &V) -> bool {
+        self.equals(other)
+    }
+
+    fn asks(&self) -> bool {
+        self.object().is_some_and(AnyObject::asks_any)
     }
 
     fn hash_code(&self) -> i32 {

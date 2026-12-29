@@ -338,12 +338,21 @@ impl<'p> Decls<'p> {
     /// The type arguments `above` has where `id` stands for it: for `class
     /// Eval implements Visitor<Double>` those of `Visitor` are `[Double]`.
     pub fn args_above(&self, id: Id, above: Id) -> Option<Vec<Type>> {
+        self.args_past(id, above, &mut BTreeSet::new())
+    }
+
+    /// The same, but not by way of the types in `seen`, which do not lead
+    /// there: interfaces meet again further up, twice as often at each step.
+    fn args_past(&self, id: Id, above: Id, seen: &mut BTreeSet<Id>) -> Option<Vec<Type>> {
         if id == above {
             let own = |name: &String| Type::TypeParam { name: name.clone() };
             return Some(self.all[id].type_params().iter().map(own).collect());
         }
+        if !seen.insert(id) {
+            return None;
+        }
         self.all[id].supers.iter().find_map(|(next, args)| {
-            let found = self.args_above(*next, above)?;
+            let found = self.args_past(*next, above, seen)?;
             let params = self.all[*next].type_params();
             let with = |ty: &Type| substitute(ty, params, args);
             Some(found.iter().map(with).collect())
@@ -711,16 +720,19 @@ impl<'p> Decls<'p> {
         }
     }
 
-    /// Every name after `new` and before `::new`.
+    /// Every name after `new` and before `::new`: each of `Outer.Inner`.
     fn made(&self) -> BTreeSet<&'p str> {
         let mut made = BTreeSet::new();
         for d in &self.all {
-            made.extend(
-                d.tokens
-                    .windows(2)
-                    .filter(|w| w[0].is("new"))
-                    .map(|w| w[1].text),
-            );
+            for (at, _) in d.tokens.iter().enumerate().filter(|(_, t)| t.is("new")) {
+                let mut name = d.tokens[at + 1..].iter();
+                while let Some(part) = name.next() {
+                    made.insert(part.text);
+                    if !name.next().is_some_and(|t| t.is(".")) {
+                        break;
+                    }
+                }
+            }
             let of = d
                 .tokens
                 .windows(3)
@@ -802,25 +814,79 @@ impl<'p> Decls<'p> {
     }
 
     /// A record whose copies would not be as good as the original, or that
-    /// holds itself, is a handle.
+    /// holds itself, is a handle. So is one with an `equals` of its own: the
+    /// JDK does not ask an object about itself.
     fn values(&mut self) {
-        let records: Vec<Id> = self
-            .ids()
-            .filter(|id| self.all[*id].form == Form::Value)
-            .collect();
-        let handles: Vec<Id> = records
-            .into_iter()
-            .filter(|id| self.all[*id].jvm.identity || self.holds(*id, *id, &mut BTreeSet::new()))
-            .collect();
+        let records = self.ids().filter(|id| self.all[*id].form == Form::Value);
+        let mut handles = self.in_themselves();
+        handles.extend(records.filter(|id| {
+            let decl = &self.all[*id];
+            let own = |m: &Meth| m.signature == "equals(java.lang.Object)";
+            decl.jvm.identity || decl.methods.iter().any(own)
+        }));
         for id in handles {
             self.all[id].form = Form::Handle;
         }
     }
 
-    /// Whether a value of `id` has one of `wanted` in it, not behind a
-    /// handle.
-    fn holds(&self, id: Id, wanted: Id, seen: &mut BTreeSet<Id>) -> bool {
-        let next: Vec<Id> = match self.all[id].form {
+    /// The records that have an object of their own type in them, not behind
+    /// a handle: those of each circle of [`holds`](Self::holds), which one
+    /// walk over all of them finds (Tarjan).
+    fn in_themselves(&self) -> Vec<Id> {
+        const NEW: usize = usize::MAX;
+        let holds: Vec<Vec<Id>> = self.ids().map(|id| self.holds(id)).collect();
+        // The number of each type in the order of the walk, and the lowest
+        // one that it leads back to.
+        let mut number = vec![NEW; holds.len()];
+        let mut lowest = vec![NEW; holds.len()];
+        let mut is_open = vec![false; holds.len()];
+        let mut open: Vec<Id> = Vec::new();
+        let mut walked = 0;
+        let mut found = Vec::new();
+        for start in self.ids().filter(|id| !holds[*id].is_empty()) {
+            // A type and the next of those in it to go to: no calls, since a
+            // line of records can be long.
+            let mut way = match number[start] {
+                NEW => vec![(start, 0)],
+                _ => continue,
+            };
+            while let Some((id, at)) = way.last_mut() {
+                let id = *id;
+                if *at == 0 && number[id] == NEW {
+                    (number[id], lowest[id], is_open[id]) = (walked, walked, true);
+                    walked += 1;
+                    open.push(id);
+                }
+                if let Some(next) = holds[id].get(*at).copied() {
+                    *at += 1;
+                    if number[next] == NEW {
+                        way.push((next, 0));
+                    } else if is_open[next] {
+                        lowest[id] = lowest[id].min(number[next]);
+                    }
+                    continue;
+                }
+                way.pop();
+                if let Some((from, _)) = way.last() {
+                    lowest[*from] = lowest[*from].min(lowest[id]);
+                }
+                if lowest[id] == number[id] {
+                    let first = open.iter().rposition(|o| *o == id).expect("it is open");
+                    let circle = open.split_off(first);
+                    circle.iter().for_each(|o| is_open[*o] = false);
+                    if circle.len() > 1 || holds[id].contains(&id) {
+                        found.extend(circle);
+                    }
+                }
+            }
+        }
+        found.retain(|id| self.all[*id].form == Form::Value);
+        found
+    }
+
+    /// The types of what a value of `id` has in it, not behind a handle.
+    fn holds(&self, id: Id) -> Vec<Id> {
+        match self.all[id].form {
             Form::Value => {
                 let fields = self.all[id].fields();
                 let inside = |ty: &Type| {
@@ -838,10 +904,8 @@ impl<'p> Decls<'p> {
                 .map(|l| l.id)
                 .filter(|l| *l != id)
                 .collect(),
-            _ => return false,
-        };
-        next.into_iter()
-            .any(|n| n == wanted || seen.insert(n) && self.holds(n, wanted, seen))
+            _ => Vec::new(),
+        }
     }
 }
 

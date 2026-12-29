@@ -44,8 +44,14 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
         }
     }
     let asking = Asking::new(program, decls);
+    let fills = |member: &String| member.ends_with(".toArray(Object[])");
+    let fills = program.library_calls.iter().any(fills);
     for (id, code) in decls.ids().zip(asking.code()) {
         found.extend(asking.asked(id, &code));
+        for line in filled_arrays(&code).into_iter().filter(|_| fills) {
+            let reason = "toArray with an array that may be longer than the collection: the JVM runtime gives a new one";
+            found.push(at(decls, id, line, reason.into()));
+        }
     }
     found
 }
@@ -80,6 +86,8 @@ struct Asking<'a, 'p> {
     type_params: BTreeSet<&'p str>,
     /// The `[]` that a variable of each name has at least.
     arrays: BTreeMap<&'p str, usize>,
+    /// The types like `Integer` that the program has arrays of.
+    boxes: BTreeSet<&'static str>,
 }
 
 impl<'a, 'p> Asking<'a, 'p> {
@@ -92,6 +100,7 @@ impl<'a, 'p> Asking<'a, 'p> {
             inside: BTreeMap::new(),
             type_params: BTreeSet::new(),
             arrays: declared(decls),
+            boxes: BTreeSet::new(),
         };
         for id in decls.ids() {
             let decl = &decls[id];
@@ -105,6 +114,18 @@ impl<'a, 'p> Asking<'a, 'p> {
             let params = functions.flat_map(|f| &f.type_params);
             let params = params.chain(decl.type_params());
             asking.type_params.extend(params.map(String::as_str));
+        }
+        for tokens in decls.ids().map(|id| &decls[id].tokens) {
+            for w in tokens.windows(3) {
+                // `Integer[]` and `Integer...`.
+                if !w[1].is("[") && !(w[1].is(".") && w[2].is(".")) {
+                    continue;
+                }
+                // `T[]` can be one of any of them.
+                let any = asking.type_params.contains(w[0].text);
+                let named = |of: &&&str| any || **of == w[0].text;
+                asking.boxes.extend(BOXES.iter().filter(named));
+            }
         }
         asking
     }
@@ -166,7 +187,9 @@ impl<'a, 'p> Asking<'a, 'p> {
                 let reason = value.and_then(|value| match arrays {
                     0 => self.wrong_cast(id, &name, value),
                     _ if self.is_array(value) => None,
-                    _ => untold_array(&name, arrays),
+                    // One with other elements stops the program there.
+                    1 if self.is_object(id, &name) => None,
+                    _ => self.untold_array(&name, arrays),
                 });
                 reason.map(|r| (t.line, r)).into_iter().collect()
             } else if after.first().is_some_and(|t| t.is("(")) {
@@ -177,7 +200,7 @@ impl<'a, 'p> Asking<'a, 'p> {
                 let reason = match arrays {
                     _ if word != "instanceof" && !is_type => None,
                     0 => self.untold(id, &name),
-                    _ => untold_array(&name, arrays),
+                    _ => self.untold_array(&name, arrays),
                 };
                 reason.map(|r| (t.line, r)).into_iter().collect()
             };
@@ -218,7 +241,7 @@ impl<'a, 'p> Asking<'a, 'p> {
                         let reason = match arrays {
                             _ if is_there => None,
                             0 => self.untold(id, &name),
-                            _ => untold_array(&name, arrays),
+                            _ => self.untold_array(&name, arrays),
                         };
                         found.extend(reason.map(|r| (t.line, r)));
                     }
@@ -311,6 +334,25 @@ impl Asking<'_, '_> {
         let collection = library::has_parameters(java) && !library::is_function(java);
         let reason = if collection { COLLECTIONS } else { OTHERS };
         Some(format!("{java}: {reason}"))
+    }
+
+    /// The same for an array. `Object[]` is every array of objects. `int[]` is
+    /// no other array, but the runtime has the same type for `Integer[]`.
+    fn untold_array(&self, name: &str, marks: usize) -> Option<String> {
+        let boxed = box_of(name).filter(|_| marks == 1);
+        let reason = match boxed {
+            None => OTHERS.to_string(),
+            Some(boxed) if self.boxes.contains(boxed) => {
+                format!("the JVM runtime cannot tell one from a {boxed}[], which the program has")
+            }
+            Some(_) => return None,
+        };
+        Some(format!("{name}{}: {reason}", "[]".repeat(marks)))
+    }
+
+    fn is_object(&self, id: Id, name: &str) -> bool {
+        let java = library::java_type(name);
+        java == Some("java.lang.Object") && !self.shadowed(id, name, "java.lang.Object")
     }
 
     /// Whether the value that `tokens` starts with has the type of an array in
@@ -433,13 +475,6 @@ impl Asking<'_, '_> {
     }
 }
 
-/// The same for an array. `int[]` is no other array, and `Object[]` is every
-/// array of objects.
-fn untold_array(name: &str, marks: usize) -> Option<String> {
-    let exact = is_primitive(name) && marks == 1;
-    (!exact).then(|| format!("{name}{}: {OTHERS}", "[]".repeat(marks)))
-}
-
 /// How many `[]` `tokens` starts with.
 fn array_marks(tokens: &[Token]) -> usize {
     let (pairs, _) = tokens.as_chunks::<2>();
@@ -539,9 +574,108 @@ fn type_name(tokens: &[Token]) -> Option<(String, usize)> {
     Some((name, end))
 }
 
+const PRIMITIVES: [&str; 8] = [
+    "boolean", "byte", "short", "char", "int", "long", "float", "double",
+];
+
+/// The class of an object with a value of each of these.
+const BOXES: [&str; 8] = [
+    "Boolean",
+    "Byte",
+    "Short",
+    "Character",
+    "Integer",
+    "Long",
+    "Float",
+    "Double",
+];
+
 fn is_primitive(name: &str) -> bool {
-    let names = "boolean byte short char int long float double";
-    names.split(' ').any(|n| n == name)
+    PRIMITIVES.contains(&name)
+}
+
+fn box_of(primitive: &str) -> Option<&'static str> {
+    let at = PRIMITIVES.iter().position(|p| *p == primitive)?;
+    Some(BOXES[at])
+}
+
+/// The lines where `list.toArray(there)` fills an array that is there: Java
+/// gives that one back when it is long enough, and the runtime a new one. The
+/// array is new and no longer than the collection in `new T[0]`, `new T[] {}`
+/// and `list.toArray(new T[list.size()])`.
+fn filled_arrays(tokens: &[Token]) -> Vec<u32> {
+    let mut found = Vec::new();
+    for (at, call) in tokens.windows(3).enumerate() {
+        if !(call[0].is(".") && call[1].is("toArray") && call[2].is("(")) {
+            continue;
+        }
+        let args = &tokens[at + 3..];
+        let end = closing(args);
+        let args = &args[..end];
+        let makes = args.iter().any(|t| t.is("::") || t.is("->"));
+        if args.is_empty() || makes || is_small(args, &tokens[..at]) {
+            continue;
+        }
+        found.push(call[1].line);
+    }
+    found
+}
+
+/// How many of `tokens` are before the `)` that ends them.
+fn closing(tokens: &[Token]) -> usize {
+    let mut depth = 0;
+    let end = tokens.iter().position(|t| {
+        match t.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            _ => {}
+        }
+        depth < 0
+    });
+    end.unwrap_or(tokens.len())
+}
+
+/// Whether `array` is `new T[..]` with no more places than what `before` ends
+/// with, a collection, has elements.
+fn is_small(array: &[Token], before: &[Token]) -> bool {
+    let is = |tokens: &[Token], texts: &[&str]| {
+        tokens.len() == texts.len() && tokens.iter().zip(texts).all(|(t, text)| t.is(text))
+    };
+    let made = array.split_first().filter(|(new, _)| new.is("new"));
+    let places = made.and_then(|(_, of)| Some(&of[type_name(of)?.1..]));
+    let places = places.and_then(<[Token]>::split_first);
+    let Some((_, inside)) = places.filter(|(open, _)| open.is("[")) else {
+        return false;
+    };
+    let (length, rest) = inside.split_at(closing(inside));
+    let rest = rest.get(1..).unwrap_or_default();
+    let after = &rest[2 * array_marks(rest)..];
+    if length.is_empty() {
+        return is(after, &["{", "}"]);
+    }
+    if !after.is_empty() {
+        return false;
+    }
+    if is(length, &["0"]) {
+        return true;
+    }
+    let Some(of) = length.len().checked_sub(4) else {
+        return false;
+    };
+    let (of, size) = length.split_at(of);
+    // `map.keySet().toArray(new T[map.size()])` too.
+    let view = ["keySet", "values", "entrySet"].into_iter().find_map(|v| {
+        let at = before.len().checked_sub(4)?;
+        is(&before[at..], &[".", v, "(", ")"]).then(|| &before[..at])
+    });
+    let ends_with = |tokens: &[Token]| {
+        let Some(at) = tokens.len().checked_sub(of.len()) else {
+            return false;
+        };
+        let texts: Vec<&str> = of.iter().map(|t| t.text).collect();
+        is(&tokens[at..], &texts) && !(at > 0 && tokens[at - 1].is("."))
+    };
+    is(size, &[".", "size", "(", ")"]) && (ends_with(before) || view.is_some_and(ends_with))
 }
 
 /// What the prompt says about methods of the JDK in `source` that have more

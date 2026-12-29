@@ -2154,6 +2154,83 @@ fn what_a_class_holds_by_its_declaration_goes_along_in_what_holds_it() {
     assert_only_what_differs_is_listed(&ways);
 }
 
+/// A `Box<?>[]` is an `Object[]` too: what goes in there comes out of it.
+#[test]
+fn an_array_gives_what_was_put_in_it_by_a_wider_type() {
+    let low = "static class Low extends Box<$X> { Low() { super($V); } }";
+    let two =
+        "static class Two<A, B> extends Box<B> { A a; Two(A a, B b) { super(b); this.a = a; } }";
+    let ways = [
+        (
+            "Wider",
+            low.to_string(),
+            "Box<?>[] own = new Box<?>[1]; Object[] all = own; all[0] = new Low(); System.out.println(own[0].v);",
+        ),
+        (
+            "Above",
+            two.into(),
+            "Two<?, ?>[] own = new Two<?, ?>[1]; Box<?>[] all = own; all[0] = new Two<>($V, \"x\"); System.out.println(own[0].a);",
+        ),
+        (
+            "Nested",
+            low.into(),
+            "Box<?>[][] own = new Box<?>[1][1]; Object[] all = own; all[0] = new Low[] {new Low()}; System.out.println(own[0][0].v);",
+        ),
+        (
+            "Passed",
+            format!("{low} static void put(Object[] all) {{ all[0] = new Low(); }}"),
+            "Box<?>[] own = new Box<?>[1]; put(own); System.out.println(own[0].v);",
+        ),
+        (
+            "Narrowed",
+            low.into(),
+            "Object[] all = new Box<?>[1]; Box<?>[] own = (Box<?>[]) all; all[0] = new Low(); System.out.println(own[0].v);",
+        ),
+    ];
+    let ways: Vec<_> = ways.iter().map(|(n, c, s)| (*n, c.as_str(), *s)).collect();
+    assert_only_what_differs_is_listed(&ways);
+}
+
+/// Through a wider type anything can go in an array: what that type does not
+/// name may be null, also where nothing is put in. One of the same type adds
+/// nothing.
+#[test]
+fn an_array_may_hold_a_null_where_a_wider_type_does_not_name_it() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    static class Box<T> { T v; Box(T v) { this.v = v; } }
+    static class Two<A, B> extends Box<B> { A a; Two(A a, B b) { super(b); this.a = a; } }
+
+    static String same(Box<String>[] own) { Box<String>[] all = own; return all[0].v; }
+    static String above(Two<Integer, String>[] own) { Box<String>[] all = own; return all[0].v; }
+    static String put(Two<Integer, String>[] own) {
+        Object[] all = own;
+        all[0] = new Two<>(1, "a");
+        return own[0].v;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void main(String[] args) {
+        System.out.println(same(new Box[] {new Box<>("a")}));
+        System.out.println(above(new Two[] {new Two<>(1, "a")}));
+        System.out.println(put(new Two[] {new Two<>(1, "a")}));
+    }
+}
+"#,
+    )]);
+    let of = |signature: &str| header(&function(&program, "Main", signature));
+    assert_eq!(of("same(Main.Box[])"), "(Main.Box<String>[]) -> String");
+    assert_eq!(
+        of("above(Main.Two[])"),
+        "(Main.Two<Box(i32)?, String>[]) -> String"
+    );
+    assert_eq!(
+        of("put(Main.Two[])"),
+        "(Main.Two<Box(i32)?, String?>[]) -> String?"
+    );
+}
+
 /// Its own text is not made of what it holds, and nothing comes out of a
 /// `Comparable<Person>`: a printer of any value is no stop for them.
 #[test]
@@ -2359,6 +2436,74 @@ public class Main {
     let main = function(&program, "Main", "main(java.lang.String[])");
     let options: Vec<_> = main.file_modes.into_iter().map(|m| m.options).collect();
     assert_eq!(options, [Some("FileWriter::new".to_string())]);
+}
+
+/// The value before a `::` is made where the reference is, and a null fails
+/// there: `make()::size` runs `make`, and no `static_plain` may hide it.
+#[test]
+fn a_method_reference_makes_the_value_before_it() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.IntFunction;
+import java.util.function.IntSupplier;
+import java.util.function.Supplier;
+
+public class Main {
+    static List<String> make() { System.out.println("made"); return List.of("a"); }
+    static class Item { int n() { return 1; } }
+
+    static class Runs { static final IntSupplier SIZE = make()::size; }
+    static class Within { static final IntSupplier SIZE = List.of(make())::size; }
+    static class Other { static final IntSupplier SIZE = Runs.SIZE::getAsInt; }
+    static class Null { static final String S = null; static final IntSupplier SIZE = S::length; }
+    static class Unset { static final IntSupplier SIZE = System.getenv("UNSET")::length; }
+    static class Early {
+        static final Consumer<String> ADD = Early.ALL::add;
+        static final List<String> ALL = new ArrayList<>();
+    }
+    static class Given {
+        static final Given ONE = new Given(null);
+        final IntSupplier size;
+        Given(String s) { size = s::length; }
+    }
+
+    static class Out { static final Consumer<String> OUT = System.out::println; }
+    static class Typed {
+        static final Function<String, Integer> SIZE = String::length;
+        static final Supplier<List<String>> NEW = ArrayList::new;
+        static final IntFunction<int[]> NUMBERS = int[]::new;
+        static final Function<List<String>, Integer> ALL = List<String>::size;
+    }
+    static class Text {
+        static final String S = "ab";
+        static final IntSupplier ONE = "abc"::length;
+        static final IntSupplier TWO = S::length;
+    }
+    static class Own {
+        static final List<String> ALL = new ArrayList<>();
+        static final Consumer<String> ADD = ALL::add;
+    }
+    static class Made { static final IntSupplier N = (new Item())::n; }
+    static class Listed { static final IntSupplier SIZE = List.of(1, 2)::size; }
+    static class Self {
+        static final Self ONE = new Self();
+        final IntSupplier n = this::n;
+        int n() { return 1; }
+    }
+
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    let plain = |name: &&&str| jvm(&program, &format!("Main.{name}")).static_plain;
+    let not = ["Runs", "Within", "Other", "Null", "Unset", "Early", "Given"];
+    assert_eq!(not.iter().filter(plain).collect::<Vec<_>>(), [&""; 0]);
+    let all = ["Out", "Typed", "Text", "Own", "Made", "Listed", "Self"];
+    assert_eq!(all.iter().filter(plain).count(), all.len());
 }
 
 #[test]
@@ -3377,6 +3522,36 @@ fn a_regular_expression_has_an_end_to_its_length() {
     assert_eq!(given(&longer), [0; 0]);
 }
 
+/// All of them have an end too, each counted once: 100 of 1000 characters
+/// are read however often they are used, and one more is not.
+#[test]
+fn all_regular_expressions_have_an_end_to_their_length() {
+    let read = |count: usize| {
+        let line =
+            |i: usize| format!("        System.out.println(args[0].matches(LONG + \"{i:03}\"));\n");
+        let lines = [0, 1, 2].iter().copied().chain(0..count).map(line);
+        read_files(&[(
+            "Main.java",
+            &format!(
+                "public class Main {{\n    static final String LONG = \"{}\";\n    public static void main(String[] args) {{\n{}    }}\n}}\n",
+                "a".repeat(997),
+                lines.collect::<String>()
+            ),
+        )])
+    };
+    let given = |program: &Program| -> usize {
+        let all = program.library_uses.iter().filter_map(|u| u.regex.clone());
+        all.collect::<std::collections::BTreeSet<_>>().len()
+    };
+    let most = read(100);
+    assert_eq!(unsupported(&most), []);
+    assert_eq!(given(&most), 100);
+    let more = read(101);
+    let why = "regular expression outside the v1 range: more than 100000 characters in all of them";
+    assert_eq!(unsupported(&more), [(107, why)]);
+    assert_eq!(given(&more), 100);
+}
+
 /// What stands before the `::` is a value unless it names a type: it is what
 /// the method is called on, and not the first argument.
 #[test]
@@ -3467,6 +3642,34 @@ fn a_constructor_of_an_inner_class_is_called_on_the_object_around_it() {
     let state = "java.lang.IllegalStateException";
     assert_eq!(raises("Far(Main.Outer)"), [state]);
     assert_eq!(raises("Far(Main.Outer,int)"), [""; 0]);
+
+    // What the constructor gets goes to the fields of this object, and to
+    // those of the object around it.
+    let kept = read_files(&[(
+        "Main.java",
+        r#"public class Main {
+    interface Val { }
+    static class Odd implements Val { }
+    static class Sure implements Val { @Override public String toString() { return "sure"; } }
+    static class Out { class In<T> { T held; In(T t) { held = t; } } }
+    static class Far extends Out.In<Val> { Far(Out o) { o.super(new Odd()); } }
+    static class Plain { class In<T> { T held; In(T t) { held = t; } } }
+    static class Near extends Plain.In<Val> { Near(Plain o) { o.super(new Sure()); } }
+    static class Around<T> { T first; class In { T held; In(T t) { first = t; held = t; } } }
+    static class Low extends Around<Val>.In { Low(Around<Val> o) { o.super(new Odd()); } }
+
+    public static void main(String[] args) {
+        System.out.println(new Far(new Out()).held);
+        System.out.println(new Near(new Plain()).held);
+        Around<Val> around = new Around<>();
+        System.out.println(new Low(around).held);
+        System.out.println(around.first);
+    }
+}
+"#,
+    )]);
+    let text = "text that differs from run to run (toString of Main.Odd)";
+    assert_eq!(unsupported(&kept), [(13, text), (16, text), (17, text)]);
 
     if jdk(&program) >= 25 {
         let late = read_files(&[(
@@ -3928,6 +4131,132 @@ fn assert_in_proportion(n: usize, text: impl Fn(usize) -> String) -> Program {
         }
     }
     panic!("n={n} {:.2}s, n={} {:.2}s", took[0], 4 * n, took[1]);
+}
+
+/// However its parameters are written, a method overrides the one it stands
+/// for, and no other overload.
+#[test]
+fn an_override_is_found_by_what_its_parameters_are() {
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.List;
+
+public class Main {
+    static class Item { }
+    static class Outer<V> { class In { } }
+    static abstract class Up<T> {
+        void f(T t) { }
+        void f(T[] t) { }
+        void f(T t, int n) { }
+        void f(T t, Integer n) { }
+        void f(List<T> t) { }
+        void f(int[][] t) { }
+        void f(int[] t) { }
+        void f(Outer<T>.In t) { }
+        <U extends Item> void f(U u, U v) { }
+        <U> void g(U u) { }
+        void h(String... all) { }
+    }
+    static class Low extends Up<Item> {
+        @Override void f(Item t) { }
+        @Override void f(Item[] t) { }
+        @Override void f(Item t, int n) { }
+        @Override void f(Item t, Integer n) { }
+        @Override void f(List<Item> t) { }
+        @Override void f(int[][] t) { }
+        @Override void f(int[] t) { }
+        @Override void f(Outer<Item>.In t) { }
+        @Override <W extends Item> void f(W u, W v) { }
+        @Override void g(Object u) { }
+        @Override void h(String[] all) { }
+        void f(String t) { }
+        void f(Item[][] t) { }
+        void f(long[] t) { }
+        void h(String all) { }
+    }
+
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    let over: Vec<(String, Vec<String>)> = methods(&program, "Main.Low")
+        .iter()
+        .map(|m| (facts(m).signature.clone(), facts(m).overrides.clone()))
+        .collect();
+    let expected = [
+        ("f(Main.Item)", "f(java.lang.Object)"),
+        ("f(Main.Item[])", "f(java.lang.Object[])"),
+        ("f(Main.Item,int)", "f(java.lang.Object,int)"),
+        (
+            "f(Main.Item,java.lang.Integer)",
+            "f(java.lang.Object,java.lang.Integer)",
+        ),
+        ("f(java.util.List)", "f(java.util.List)"),
+        ("f(int[][])", "f(int[][])"),
+        ("f(int[])", "f(int[])"),
+        ("f(Main.Outer.In)", "f(Main.Outer.In)"),
+        ("f(Main.Item,Main.Item)", "f(Main.Item,Main.Item)"),
+        ("g(java.lang.Object)", "g(java.lang.Object)"),
+        ("h(java.lang.String[])", "h(java.lang.String[])"),
+        ("f(java.lang.String)", ""),
+        ("f(Main.Item[][])", ""),
+        ("f(long[])", ""),
+        ("h(java.lang.String)", ""),
+    ]
+    .map(|(low, up)| {
+        let up = if up.is_empty() {
+            vec![]
+        } else {
+            vec![format!("Main.Up.{up}")]
+        };
+        (low.to_string(), up)
+    });
+    assert_eq!(over, expected);
+}
+
+/// The compiler goes through every overload to say whether one method
+/// overrides another: it is asked only where the parameters may be the same.
+#[test]
+fn overloads_with_their_overrides_are_read_in_proportion() {
+    let program = assert_in_proportion(256, |n| {
+        let all = |line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+        format!(
+            "public class Main {{\n{}    static class Up {{\n{}    }}\n    static class Low extends Up {{\n{}    }}\n    public static void main(String[] args) {{ }}\n}}\n",
+            all(&|i| format!("    static class T{i} {{ }}\n")),
+            all(&|i| format!("        int f(T{i} t) {{ return 0; }}\n")),
+            all(&|i| format!("        @Override int f(T{i} t) {{ return 1; }}\n")),
+        )
+    });
+    for method in methods(&program, "Main.Low") {
+        let signature = &facts(&method).signature;
+        assert_eq!(facts(&method).overrides, [format!("Main.Up.{signature}")]);
+    }
+}
+
+/// Two ways lead up to each interface of the layer above, and to all of them
+/// twice as many as to the last: a cast asks each once.
+#[test]
+fn a_cast_asks_each_type_above_once() {
+    assert_in_proportion(3, |layers| {
+        let mut text = String::from(
+            "public class Main {\n    interface Base<T> { }\n    interface A0<T> extends Base<T> { }\n    interface B0<T> extends Base<T> { }\n",
+        );
+        for i in 1..=layers {
+            for name in ["A", "B"] {
+                let up = i - 1;
+                text.push_str(&format!(
+                    "    interface {name}{i}<T> extends A{up}<T>, B{up}<T> {{ }}\n"
+                ));
+            }
+        }
+        for i in 0..1600 {
+            text.push_str(&format!(
+                "    static Object m{i}(Base<String> b) {{ return (A{layers}<String>) b; }}\n"
+            ));
+        }
+        text.push_str("    public static void main(String[] args) { }\n}\n");
+        text
+    });
 }
 
 /// The collection that a chain goes over is looked up once, not again from

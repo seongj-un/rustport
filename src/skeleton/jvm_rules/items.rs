@@ -413,6 +413,62 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// The `equals(Object)` of the program that an object of the class has,
+    /// for the runtime to ask about any object.
+    fn asked_equals(&self, id: Id, suffix: &str) -> String {
+        let Some(at) = self.special(id, "equals(java.lang.Object)") else {
+            return String::new();
+        };
+        let param = self.decls[at.0].methods[at.1]
+            .func
+            .and_then(|f| f.params.first());
+        let (other, args) = match param.map(|p| &p.ty) {
+            Some(Type::JvmNullable { .. }) => (
+                "        let other = (!other.is_null()).then(|| other.clone());\n",
+                "&other",
+            ),
+            _ => ("", "other"),
+        };
+        let call = self.special_call(id, suffix, at, args);
+        format!(
+            "\n    fn equals_v(&self, other: &jvm::V) -> bool {{\n{other}        {call}\n    }}\n\n    fn asks(&self) -> bool {{\n        true\n    }}\n"
+        )
+    }
+
+    /// The method at `at` that answers for `Comparable`, for the runtime to
+    /// ask about any object: a class has it from the one above it with that
+    /// one's objects.
+    fn compared(&self, id: Id, suffix: &str, at: (Id, usize)) -> String {
+        let param = self.decls[at.0].methods[at.1]
+            .func
+            .and_then(|f| f.params.first());
+        let (nullable, ty) = match param.map(|p| &p.ty) {
+            Some(Type::JvmNullable { target }) => (true, Some(&**target)),
+            other => (false, other),
+        };
+        let named = ty.and_then(|ty| self.decls.named(ty)).map(|(up, _)| up);
+        let up = match named {
+            Some(up) if up == id && suffix.is_empty() => return String::new(),
+            Some(up) if self.decls[up].type_params().is_empty() => {
+                let path = self.names.path(&self.decls, &self.module(id), up, "");
+                format!("{}?", self.downcast(id, up, &path))
+            }
+            // The type arguments of the other are not known here.
+            Some(up) => {
+                let what = format!("a comparison with another {}", self.decls[up].name);
+                return format!(
+                    "\n    fn compare_v(&self, v: &jvm::V) -> Option<i32> {{\n        match v.downcast::<Self>() {{\n            Some(other) => jvm::Object::compare_to(self, &other),\n            None => jvm::unsupported({what:?}),\n        }}\n    }}\n"
+                );
+            }
+            None => return String::new(),
+        };
+        let args = if nullable { "&Some(other)" } else { "&other" };
+        let call = self.special_call(id, suffix, at, args);
+        format!(
+            "\n    fn compare_v(&self, v: &jvm::V) -> Option<i32> {{\n        let other = {up};\n        Some({call})\n    }}\n"
+        )
+    }
+
     /// What Java gives every object, as the runtime asks for it.
     fn object(&mut self, id: Id, suffix: &str) -> Result<(), String> {
         let decl = &self.decls[id];
@@ -435,7 +491,7 @@ impl<'p> Gen<'p> {
             None if record && own.is_empty() => "true".into(),
             None if record => {
                 let one =
-                    |(_, n): &(&str, &str)| format!("jvm::Object::equals(&self.{n}, &other.{n})");
+                    |(_, n): &(&str, &str)| format!("jvm::objects::equals(&self.{n}, &other.{n})");
                 own.iter()
                     .map(one)
                     .collect::<Vec<_>>()
@@ -509,7 +565,9 @@ impl<'p> Gen<'p> {
                 text,
                 "\n    fn compare_to(&self, other: &Self) -> Option<i32> {{\n        Some({call})\n    }}\n"
             );
+            text.push_str(&self.compared(id, suffix, at));
         }
+        text.push_str(&self.asked_equals(id, suffix));
         text.push_str("}\n");
         self.header(id).push_str(&text);
         Ok(())
@@ -654,7 +712,7 @@ impl<'p> Gen<'p> {
         let body = self.plain_constructor(id, f, &sig)?;
         let guarded = !parts && self.guards(id);
         let inner = if guarded {
-            format!("{}_body", names::bare(&name))
+            self.body_name(id, &name)
         } else {
             name.clone()
         };
@@ -1016,10 +1074,19 @@ impl<'p> Gen<'p> {
 }
 
 /// Whether the constructor has a `this(..)` or `super(..)`, which can come
-/// after statements of its own (`outer.super(..)` too).
+/// after statements of its own (`outer.super(..)` too). It is in no block: one
+/// that is belongs to a constructor of a class in this one.
 fn calls(f: &Function, word: &str) -> bool {
+    let mut depth = 0;
     let tokens = source::tokens(&f.snippet.source, 1);
-    tokens.windows(2).any(|w| w[0].is(word) && w[1].is("("))
+    tokens.windows(2).any(|w| {
+        match w[0].text {
+            "{" => depth += 1,
+            "}" => depth -= 1,
+            _ => {}
+        }
+        depth == 1 && w[0].is(word) && w[1].is("(")
+    })
 }
 
 /// `TabFields { .. }`, a line for each field.
