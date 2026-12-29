@@ -5148,6 +5148,62 @@ jvm::system::out_println(&jvm::concat!(first.compare_to(&None), " ", first.compa
     assert_eq!(printed, "1 2 3 1 -2\n");
 }
 
+/// `List<String> first = all, items = first;` declares both of them: `items`
+/// is not the field there, and `this.items` is.
+#[test]
+fn a_variable_after_a_comma_is_one_too() {
+    let made = Made::from(
+        r#"
+import java.util.*;
+public class Main {
+    static class Local {
+        List<String> items = new ArrayList<>(List.of("x"));
+        String[] take(List<String> all) {
+            List<String> first = all, items = first;
+            return this.items.toArray(new String[items.size()]);
+        }
+    }
+    static class Param {
+        List<String> old = new ArrayList<>(), items = new ArrayList<>(List.of("x"));
+        String[] take(List<String> items) {
+            return this.items.toArray(new String[items.size()]);
+        }
+        String[] own() { return this.items.toArray(new String[items.size()]); }
+    }
+    static class Other {
+        List<String> old = new ArrayList<>(), items = new ArrayList<>(List.of("x"));
+        String[] own(int size) {
+            int one = Math.max(size, 1), more = one;
+            return this.items.toArray(new String[items.size()]);
+        }
+    }
+    public static void main(String[] args) {}
+}
+"#,
+    );
+    let longer = "toArray with an array that may be longer than the collection: the JVM runtime gives a new one";
+    assert_eq!(
+        made.stops(),
+        [8, 14, 16].map(|line| format!("Main.java:{line}: {longer}"))
+    );
+    // The `{ }` in a value are not the end of a statement.
+    for value in [
+        "new int[] { 1, 2 }[0]",
+        "switch (x) { case 1 -> 2; default -> 3; }",
+    ] {
+        let made = Made::from(&format!(
+            "public class Main {{\n    static boolean of(Object o) {{ return o instanceof int[]; }}\n    static void f(int x) {{ Integer a = {value}, b[] = {{ a }}; of(b); }}\n    public static void main(String[] args) {{}}\n}}\n"
+        ));
+        let boxed = "Main.java:2: instanceof int[]: the JVM runtime cannot tell one from a Integer[], which the program has";
+        assert_eq!(made.stops(), [boxed], "{value}");
+    }
+    // `b` is no array of objects here, so the cast asks what it is.
+    let made = Made::from(
+        "public class Main {\n    static String[] of(Object x) { Object a = x, b = a; return (String[]) b; }\n    static int of(String[] b) { return b.length; }\n    public static void main(String[] args) {}\n}\n",
+    );
+    assert_eq!(made.stops().len(), 1, "{:?}", made.stops());
+}
+
 /// An object that other code has when its constructor ends in an exception stays
 /// as far as it came.
 #[test]

@@ -503,12 +503,13 @@ fn has_arrays(after: &[Token]) -> bool {
         [a, b, ..] if a.kind == Kind::Word && !b.is("(") => {}
         _ => return false,
     }
-    let mut depth = 0;
+    let (mut depth, mut has_value) = (0, false);
     for (i, t) in after.iter().enumerate() {
         let before = i.checked_sub(1).map(|i| &after[i]);
         match t.text {
-            // The body of a method.
-            "{" if depth == 0 && !before.is_some_and(|b| b.is("=")) => return false,
+            "=" => has_value = true,
+            // `case Integer i -> { .. }`: no part of a value.
+            "{" if depth == 0 && !has_value => return false,
             "(" | "[" | "{" => depth += 1,
             ")" | "]" | "}" if depth == 0 => return false,
             ")" | "]" | "}" => depth -= 1,
@@ -532,17 +533,34 @@ fn has_arrays(after: &[Token]) -> bool {
 fn declared<'p>(decls: &Decls<'p>) -> BTreeMap<&'p str, usize> {
     let mut found = BTreeMap::new();
     for id in decls.ids() {
-        for (name, marks) in declarations(&decls[id].tokens) {
-            let fewest = found.entry(name).or_insert(marks);
-            *fewest = marks.min(*fewest);
+        for variable in declarations(&decls[id].tokens) {
+            let fewest = found.entry(variable.name).or_insert(variable.marks);
+            *fewest = variable.marks.min(*fewest);
         }
     }
     found
 }
 
-/// The variables with a type that `tokens` declares, each with how many `[]`
-/// it has.
-fn declarations<'p>(tokens: &[Token<'p>]) -> Vec<(&'p str, usize)> {
+/// A variable at a place that declares it.
+struct Variable<'p> {
+    name: &'p str,
+    /// How many `[]` it has.
+    marks: usize,
+    /// How many brackets the place is in: one for a field, that of its type.
+    depth: usize,
+}
+
+/// A statement, or what is in a pair of brackets.
+#[derive(Clone, Copy, Default)]
+struct Statement {
+    /// The `[]` of the type that its variables have.
+    marks: Option<usize>,
+    /// It is in the value of a variable, where a pattern can have a type too.
+    in_a_value: bool,
+}
+
+/// The variables with a type that `tokens` declares.
+fn declarations<'p>(tokens: &[Token<'p>]) -> Vec<Variable<'p>> {
     const BEFORE_A_VALUE: &[&str] = &[
         "return",
         "new",
@@ -555,9 +573,40 @@ fn declarations<'p>(tokens: &[Token<'p>]) -> Vec<(&'p str, usize)> {
         "do",
     ];
     let mut found = Vec::new();
-    for i in 1..tokens.len() {
+    let mut statements = vec![Statement::default()];
+    for (i, t) in tokens.iter().enumerate() {
+        let depth = statements.len() - 1;
+        let there = &mut statements[depth];
+        match t.text {
+            "=" => there.in_a_value = true,
+            "," => there.in_a_value = false,
+            ";" => *there = Statement::default(),
+            "(" | "[" | "{" => statements.push(Statement::default()),
+            ")" | "]" | "}" if depth > 0 => _ = statements.pop(),
+            _ => {}
+        }
         let (mut before, after) = (&tokens[..i], &tokens[i + 1..]);
-        if tokens[i].kind != Kind::Word || after.first().is_some_and(|t| t.is("(")) {
+        if t.kind != Kind::Word || after.first().is_some_and(|t| t.is("(")) {
+            continue;
+        }
+        let there = &mut statements[depth];
+        let own = array_marks(after);
+        let mut declares = |marks: usize| {
+            found.push(Variable {
+                name: t.text,
+                marks: marks + own,
+                depth,
+            });
+        };
+        // `List<String> first = all, second = first`.
+        if let Some(marks) = there.marks
+            && before.last().is_some_and(|t| t.is(","))
+        {
+            match &after[2 * own..] {
+                [a, b, ..] if a.is("=") && b.is("=") => {}
+                [a, ..] if ["=", ",", ";"].iter().any(|end| a.is(end)) => declares(marks),
+                _ => {}
+            }
             continue;
         }
         let mut marks = 0;
@@ -578,7 +627,10 @@ fn declarations<'p>(tokens: &[Token<'p>]) -> Vec<(&'p str, usize)> {
             t.is(">") || t.kind == Kind::Word && !BEFORE_A_VALUE.contains(&t.text)
         });
         if is_type {
-            found.push((tokens[i].text, marks + array_marks(after)));
+            declares(marks);
+            if !there.in_a_value {
+                there.marks = Some(marks);
+            }
         }
     }
     found
@@ -690,7 +742,7 @@ fn gives_objects(member: &str) -> bool {
 /// and `list.toArray(new T[list.size()])`, also where one of the two has a
 /// `this.` before it. `fields` are those of the type that `tokens` are of.
 /// Nothing says which array `list::toArray` gets.
-fn filled_arrays(tokens: &[Token], fields: &BTreeSet<&str>) -> Vec<u32> {
+fn filled_arrays<'p>(tokens: &[Token<'p>], fields: &BTreeSet<&'p str>) -> Vec<u32> {
     let mut found = Vec::new();
     let hidden = OnceCell::new();
     let is_field = |name: &str| {
@@ -737,11 +789,16 @@ fn before_type_args(before: &[Token]) -> Option<usize> {
 }
 
 /// The names that are not always the field of that name: a variable of a
-/// method or a parameter has them too.
-fn hidden_fields<'p>(tokens: &[Token<'p>], fields: &BTreeSet<&str>) -> BTreeSet<&'p str> {
-    let mut left = fields.clone();
-    let declared = declarations(tokens).into_iter().map(|(name, _)| name);
-    let mut hidden: BTreeSet<&str> = declared.filter(|name| !left.remove(name)).collect();
+/// method or a parameter has them too. So are `fields` without a place that
+/// declares them.
+fn hidden_fields<'p>(tokens: &[Token<'p>], fields: &BTreeSet<&'p str>) -> BTreeSet<&'p str> {
+    let declared = declarations(tokens);
+    let names = |of_type: bool| {
+        let there = declared.iter().filter(move |v| (v.depth == 1) == of_type);
+        there.map(|v| v.name).collect::<BTreeSet<_>>()
+    };
+    let mut hidden = names(false);
+    hidden.extend(fields.difference(&names(true)));
     // `x -> ..` and `(x, y) -> ..`.
     for (i, _) in tokens.iter().enumerate().filter(|(_, t)| t.is("->")) {
         let before = tokens[..i].iter().rev().enumerate();
