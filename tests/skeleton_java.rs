@@ -6020,6 +6020,299 @@ public class Main {
     );
 }
 
+/// What a class does not hand to those below it, and a class of a method
+/// outside its block, is not what the name is: Java goes on to the import.
+#[test]
+fn a_type_that_a_place_does_not_have_is_not_the_one_of_the_name() {
+    let made = Made::from(
+        r#"
+import java.util.*;
+public class Main {
+    static class Base {
+        static class Item { }
+        private static class Stack { }
+        private static class Vector { }
+    }
+    static class Low extends Base {
+        static boolean is(Object o) { return o instanceof Stack; }
+        static class Deep {
+            static boolean is(Object o) { return o instanceof Vector; }
+            static boolean item(Object o) { return o instanceof Item || o instanceof Main.Low.Item; }
+        }
+    }
+    static class Own {
+        private static class Stack { }
+        static class In { static boolean is(Object o) { return o instanceof Stack; } }
+        static boolean is(Object o) { return o instanceof Stack; }
+    }
+    static boolean one(Object o) { class ArrayDeque { } return o instanceof ArrayDeque; }
+    static boolean two(Object o) { return o instanceof ArrayDeque; }
+    static boolean three(Object o) {
+        { class LinkedList { } if (o instanceof LinkedList) return true; }
+        return o instanceof LinkedList;
+    }
+    static boolean four(Object o) {
+        boolean list = o instanceof ArrayList;
+        class ArrayList { boolean is(Object o) { return o instanceof ArrayList; } }
+        return list && !new ArrayList().is(o) && !(o instanceof ArrayList);
+    }
+    public static void main(String[] args) { }
+}
+"#,
+    );
+    let only = "the JVM runtime tells List, Set and Map only";
+    assert_eq!(
+        made.stops(),
+        [
+            format!("Main.java:10: instanceof java.util.Stack: {only}"),
+            format!("Main.java:12: instanceof java.util.Vector: {only}"),
+            format!("Main.java:22: instanceof java.util.ArrayDeque: {only}"),
+            format!("Main.java:25: instanceof java.util.LinkedList: {only}"),
+            format!("Main.java:28: instanceof java.util.ArrayList: {only}"),
+        ]
+    );
+    // Without a modifier it is for the classes of its package.
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        (
+            "up/Base.java",
+            "package up;\npublic class Base {\n    static class Stack { }\n    protected static class Vector { }\n}\n",
+        ),
+        (
+            "up/Beside.java",
+            "package up;\nimport java.util.*;\npublic class Beside extends Base {\n    static boolean is(Object o) { return o instanceof Stack; }\n}\n",
+        ),
+        (
+            "low/Main.java",
+            "package low;\nimport java.util.*;\npublic class Main extends up.Base {\n    static boolean is(Object o) { return o instanceof Stack; }\n    static boolean has(Object o) { return o instanceof Vector; }\n    public static void main(String[] args) { }\n}\n",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    assert_eq!(
+        Made::of(dir.path()).stops(),
+        [format!(
+            "low/Main.java:4: instanceof java.util.Stack: {only}"
+        )]
+    );
+}
+
+/// Every pattern of a `case` is asked, and `_` has no name after it.
+#[test]
+fn every_pattern_of_a_case_is_asked() {
+    let made = Made::from(
+        r#"
+import java.util.*;
+public class Main {
+    record Pair(Object a, Object b) { }
+    record Job(String name, Runnable r) { }
+    static String of(Object o) {
+        return switch (o) {
+            case Pair(_, ArrayList<?> a) -> "list " + a.size();
+            case Pair(Pair(_, _), _) -> "pair";
+            case Job(_, Runnable r) -> "job";
+            case Integer _, LinkedList<?> _ -> "either";
+            case String _, Job _ when o == null -> "never";
+            default -> "";
+        };
+    }
+    static int constants(String s, int i) {
+        switch (i) { case 1, 2: return 1; default: }
+        return switch (s) { case "a", "b" -> 1; case "c" -> 2; default -> 3; };
+    }
+    public static void main(String[] args) { }
+}
+"#,
+    );
+    let only = "the JVM runtime tells List, Set and Map only";
+    assert_eq!(
+        made.stops(),
+        [
+            format!("Main.java:8: a case of java.util.ArrayList: {only}"),
+            format!("Main.java:11: a case of java.util.LinkedList: {only}"),
+        ]
+    );
+}
+
+/// `A(o -> ..) { .. }`: the arguments are code of the enum, not of the class
+/// that the constant has for its body.
+#[test]
+fn the_arguments_of_a_constant_are_not_in_its_body() {
+    let made = Made::from(
+        r#"
+import java.util.*;
+import java.util.function.Predicate;
+public class Main {
+    enum Op {
+        A(o -> o instanceof ArrayDeque) {
+            class ArrayDeque { }
+            @Override boolean is(Object o) { return o instanceof ArrayDeque; }
+        },
+        B(new Predicate<>() { class Stack { } public boolean test(Object o) { return o instanceof Stack || o instanceof Vector; } }) {
+            class Vector { }
+            @Override boolean is(Object o) { return o instanceof Vector || o instanceof LinkedList; }
+        };
+        final Predicate<Object> first;
+        Op(Predicate<Object> first) { this.first = first; }
+        abstract boolean is(Object o);
+    }
+    public static void main(String[] args) { }
+}
+"#,
+    );
+    let only = "the JVM runtime tells List, Set and Map only";
+    assert_eq!(
+        made.stops(),
+        [
+            format!("Main.java:6: instanceof java.util.ArrayDeque: {only}"),
+            format!("Main.java:10: instanceof java.util.Vector: {only}"),
+            format!("Main.java:12: instanceof java.util.LinkedList: {only}"),
+        ]
+    );
+}
+
+/// A lambda in the arguments of a call is not what the cast is of.
+#[test]
+fn a_cast_of_a_call_that_gets_a_lambda_is_asked() {
+    let made = Made::from(
+        r#"
+public class Main {
+    static class Job implements Runnable { public void run() { } }
+    static Object pick(Object o, Runnable r) { return o; }
+    static void none() { }
+    static void casts(Object o) {
+        Runnable a = (Runnable) pick(o, () -> { });
+        Runnable b = (Runnable) (() -> { });
+        Runnable c = (Runnable) new Job()::run;
+        Runnable d = (Runnable) ((Runnable) (Main::none));
+        Runnable e = (Runnable) (pick(o, Main::none));
+        Runnable f = (Runnable) (new Job())::run;
+        java.util.function.IntUnaryOperator g = (java.util.function.IntUnaryOperator) x -> x + 1;
+        java.util.function.IntBinaryOperator h = (java.util.function.IntBinaryOperator) (x, y) -> x + y;
+    }
+    public static void main(String[] args) { }
+}
+"#,
+    );
+    let others = "the JVM runtime cannot tell whether an object is one";
+    assert_eq!(
+        made.stops(),
+        [7, 11].map(|line| format!("Main.java:{line}: a cast to java.lang.Runnable: {others}"))
+    );
+}
+
+/// A class without fields and methods has a constructor to call when the code
+/// makes one, however its name is written.
+#[test]
+fn a_class_that_is_made_with_type_arguments_has_its_constructor() {
+    let made = Made::good(
+        r#"
+import java.util.function.Supplier;
+public class Main {
+    static class Outer<T> {
+        class Inner { Inner() { System.out.println("inner"); } }
+        void make() { new Outer<T>.Inner(); }
+    }
+    static class Kept<T> { Kept() { System.out.println("kept"); } }
+    static class Given { <T> Given() { System.out.println("given"); } }
+    static class Names { static int one() { return 1; } }
+    public static void main(String[] args) {
+        new Outer<String>().make();
+        Supplier<?> kept = Kept<String>::new;
+        kept.get();
+        new <String>Given();
+        System.out.println(Names.one());
+    }
+}
+"#,
+    );
+    for id in ["Inner::new", "Kept::new", "Given::new"] {
+        assert!(made.slot(id).rule_body.is_none(), "{id}");
+    }
+    assert!(!made.open().contains(&"Names::new"));
+}
+
+/// What says that a constant is one is the compiler: NaN and the infinities
+/// by whatever name or sum, and not a `Double.NaN` of the program.
+#[test]
+fn a_constant_that_is_no_number_has_its_value() {
+    let made = Made::good(
+        r#"
+public class Main {
+    static final double NONE = Double.NaN;
+    static abstract class Shape {
+        Shape() { System.out.println(seen()); }
+        abstract String seen();
+    }
+    static class Far extends Shape {
+        final double gap = NONE;
+        final double held = Double.NaN;
+        String seen() { return gap + " " + held; }
+    }
+    static class Own {
+        static class Double { static final double NaN = two(); }
+        static double two() { return 2.0; }
+        static class Near extends Shape {
+            final double held = Double.NaN;
+            String seen() { return "near " + held; }
+        }
+    }
+    public static void main(String[] args) {
+        new Far();
+        System.out.println(new Own.Near().seen());
+    }
+}
+"#,
+    );
+    made.has(&[
+        "            gap: jvm::Field::new(f64::NAN),\n            held: jvm::Field::new(f64::NAN),\n",
+        // Java prints `near 0.0`, and then `near 2.0`.
+        "            held: jvm::Field::new(0.0),\n",
+    ]);
+    // These have no name to find in the source.
+    let made = Made::good(
+        "public class Main {\n    static final double HUGE = Double.MAX_VALUE * 2;\n    static final double GAP = HUGE - HUGE;\n    static final float LOW = -1f / 0;\n    public static void main(String[] args) { System.out.println(HUGE + GAP + LOW); }\n}\n",
+    );
+    made.has(&[
+        "    pub const HUGE: f64 = f64::INFINITY;\n    pub const GAP: f64 = f64::NAN;\n    pub const LOW: f32 = f32::NEG_INFINITY;\n",
+    ]);
+}
+
+/// Null in an `Object` has two forms in the runtime, and the prompt says how
+/// to ask for both.
+#[test]
+fn code_that_asks_an_object_for_null_is_told_how() {
+    let source = |more: &str| {
+        format!(
+            r#"
+public class Main {{
+    {more}
+    static String local(String s) {{ Object o = s; if (o == null) return "none"; return "some"; }}
+    static String text(String s) {{ return s == null ? "none" : s; }}
+    static String plain(String s) {{ return s; }}
+    @Override public boolean equals(Object o) {{ return o != null; }}
+    @Override public int hashCode() {{ return 1; }}
+    public static void main(String[] args) {{ System.out.println(local(null) + text(null) + plain("a")); }}
+}}
+"#
+        )
+    };
+    let told = |made: &Made| -> Vec<String> {
+        let ask = |h: &String| h.starts_with("An `Object` (`jvm::V`) can be null as `None` and as");
+        let slots = made.skeleton.slots.iter();
+        let told = slots.filter(|s| s.hints.iter().any(ask));
+        told.map(|s| s.name.clone()).collect()
+    };
+    assert_eq!(told(&Made::good(&source(""))), ["local", "equals"]);
+    // Code can have the field without the word.
+    assert_eq!(
+        told(&Made::good(&source("static Object kept;"))),
+        ["local", "text", "equals", "main"]
+    );
+}
+
 /// Every type with others below it is an enum of all of them, and each is
 /// made into those above it: in a line of `n` classes that is `n * n * n`
 /// lines (200 of them, 5 KB of Java, took 139 MB).
