@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustport::frontend::{self, extract_py};
-use rustport::ir::{CALLBACK_OUTSIDE_V1, Function, Item, Program, Type};
+use rustport::ir::{CALLBACK_OUTSIDE_V1, Function, Item, OutsideKind, Program, Type};
 use rustport::sandbox::Limits;
 
 fn fixture(name: &str) -> PathBuf {
@@ -11916,4 +11916,1521 @@ fn a_default_none_that_no_run_took_stays_in_the_field() {
         types: vec![Type::Int, Type::Null],
     };
     assert_eq!(fields, [&Type::Int, &or_null, &Type::Int]);
+}
+
+/// What each function of `main.py` changes and raises, and what the program
+/// says of it in a comment on its `def` line: `def put(self, xs):  # &mut
+/// self, mut xs, KeyError`. Every one but `__init__` has the comment.
+fn effects(source: &str) -> (Vec<String>, Vec<String>) {
+    let program = program_of(&[("main.py", source)]);
+    let line = |mutates_this: bool, f: &Function| {
+        let mut said: Vec<String> = Vec::new();
+        said.extend(mutates_this.then(|| "&mut self".to_string()));
+        said.extend(
+            (f.params.iter())
+                .filter(|p| p.mutated)
+                .map(|p| format!("mut {}", p.name)),
+        );
+        said.extend(f.raises.iter().cloned());
+        format!("{}: {}", f.name, said.join(", "))
+    };
+    let mut found = Vec::new();
+    for item in &program.module("main.py").unwrap().items {
+        match item {
+            Item::Class(c) => {
+                found.extend((c.methods.iter()).map(|m| line(m.mutates_this, &m.function)));
+            }
+            Item::Function(f) => found.push(line(false, f)),
+            _ => {}
+        }
+    }
+    let expected = (source.lines())
+        .filter_map(|l| {
+            let (head, said) = l.trim_start().strip_prefix("def ")?.split_once("  #")?;
+            Some(format!("{}: {}", head.split('(').next()?, said.trim()))
+        })
+        .collect();
+    (found, expected)
+}
+
+/// Issue #368: what a method raises was counted for a call on `self` or on a
+/// name, not on an element or on what a method gives back: its caller had no
+/// `Result`, and nothing said so.
+const ELEMENTS_THAT_RAISE: &str = r#"class Dog:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def sell(self, k: int) -> None:  # &mut self, ValueError
+        if k > self.n:
+            raise ValueError("sold out")
+        self.n -= k
+
+    def label(self) -> str:  #
+        return str(self.n)
+
+
+class Cat:
+    def __init__(self) -> None:
+        self.sold = False
+
+    def sell(self, k: int) -> None:  # &mut self, KeyError
+        if self.sold:
+            raise KeyError("sold")
+        self.sold = True
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.rows: list[Dog] = []
+        self.by: dict[str, Dog] = {}
+        self.both: list[Dog | Cat] = []
+        self.plain = []
+        self.named = {}
+
+    def find(self, i: int) -> Dog:  #
+        return self.rows[i]
+
+    def look(self, i: int):  #
+        return self.rows[i]
+
+    def by_index(self) -> None:  # &mut self, ValueError
+        self.rows[0].sell(1)
+
+    def by_key(self) -> None:  # &mut self, ValueError
+        self.by["a"].sell(1)
+
+    def by_get(self) -> None:  # &mut self, ValueError
+        self.by.get("a").sell(1)
+
+    def found(self) -> None:  # &mut self, ValueError
+        self.find(0).sell(1)
+
+    def looked(self) -> None:  # &mut self, KeyError, ValueError
+        self.look(0).sell(1)
+
+    def unknown(self) -> None:  # &mut self, KeyError, ValueError
+        self.plain[0].sell(1)
+
+    def unknown_key(self) -> None:  # &mut self, KeyError, ValueError
+        self.named["a"].sell(1)
+
+    def either(self) -> None:  # &mut self, KeyError, ValueError
+        self.both[0].sell(1)
+
+    def least(self) -> None:  # &mut self, KeyError, ValueError
+        min(self.rows, key=str).sell(1)
+
+    def or_new(self) -> None:  # &mut self, ValueError
+        (self.rows[0] or Dog(1)).sell(1)
+
+    def new(self) -> None:  # ValueError
+        Dog(1).sell(1)
+
+    def caught(self) -> None:  # &mut self
+        try:
+            self.rows[0].sell(1)
+        except ValueError:
+            print("none left")
+
+    def labels(self) -> str:  #
+        return self.rows[0].label() + self.find(0).label()
+
+
+class Late(Shop):
+    def twice(self) -> None:  # &mut self, ValueError
+        super().by_index()
+        super().by_index()
+
+
+print(Late().labels())
+"#;
+
+#[test]
+fn a_method_of_an_element_raises_in_its_caller() {
+    let (found, expected) = effects(ELEMENTS_THAT_RAISE);
+    assert_eq!(expected.len(), 19);
+    assert_eq!(found, expected);
+}
+
+/// Issue #369: a container changed by the name of its type, and a list that
+/// is a new one after one branch only. A list is the caller's own again only
+/// where every way to the change made a new one.
+const CONTAINERS_CHANGED: &str = r#"from collections import deque
+
+
+class Stack:
+    def __init__(self) -> None:
+        self.items: list[int] = []
+        self.keys: dict[str, list[int]] = {}
+
+    def push(self, x: int) -> None:  # &mut self
+        list.append(self.items, x)
+
+    def put(self, key: str, x: int) -> None:  # &mut self
+        dict.setdefault(self.keys, key, []).append(x)
+
+    def filed(self, more: bool) -> list[int]:  # &mut self
+        items = self.items
+        if more:
+            items = list(items)
+        items.append(1)
+        return items
+
+
+def by_type(xs: list[int]) -> None:  # mut xs
+    list.append(xs, 1)
+
+
+def by_key(table: dict[str, int]) -> None:  # mut table
+    dict.__setitem__(table, "a", 1)
+
+
+def by_deque(xs) -> None:  # mut xs
+    deque.append(xs, 1)
+
+
+def by_class(s: Stack) -> None:  # mut s
+    Stack.push(s, 1)
+
+
+def taken_out(xs: list[int]) -> None:  # mut xs, ValueError
+    list.remove(xs, 1)
+
+
+def read(xs: list[int]) -> int:  # ValueError
+    return list.index(xs, 1)
+
+
+def own_name(list, xs) -> None:  # mut list
+    list.append(xs)
+
+
+def one_branch(files: list[str], n: int) -> None:  # mut files
+    if n:
+        files = list(files)
+    files.append("a")
+
+
+def every_branch(files: list[str], n: int) -> None:  #
+    if n:
+        files = list(files)
+    else:
+        files = files[:]
+    files.append("a")
+
+
+def branch_that_ends(files: list[str], n: int) -> None:  # mut files
+    if n:
+        files = list(files)
+        files.append("b")
+        return
+    files.append("a")
+
+
+def after_an_end(files: list[str], n: int) -> None:  #
+    if not n:
+        return
+    files = list(files)
+    files.append("a")
+
+
+def one_case(files: list[str], n: int) -> None:  # mut files
+    match n:
+        case 1:
+            files = list(files)
+        case 2:
+            print(n)
+    files.append("a")
+
+
+def in_a_loop(files: list[str], more: list[str]) -> None:  # mut files
+    for each in more:
+        files = files + [each]
+    files.append("a")
+
+
+def in_a_try(files: list[str], n: int) -> None:  # mut files
+    try:
+        n = int("a")
+        files = list(files)
+    except ValueError:
+        n = 0
+    files.append("a")
+
+
+def picked(a: list[int], b: list[int], n: int) -> None:  # mut a, mut b
+    xs = a if n else b
+    xs.append(1)
+
+
+print(Stack())
+"#;
+
+#[test]
+fn a_container_changed_by_its_type_or_after_one_branch_is_changed() {
+    let (found, expected) = effects(CONTAINERS_CHANGED);
+    assert_eq!(expected.len(), 18);
+    assert_eq!(found, expected);
+}
+
+/// A chain of `elif` and a sum are as long as the program makes them: 600 of
+/// each are read, and every arm counts. An arm that ends in a `return` or a
+/// `raise` leaves nothing, also one inside an `elif`; a test that may not
+/// run leaves what was there before.
+#[test]
+fn a_long_chain_of_branches_is_read() {
+    let arms = |first: &str| -> String {
+        let more: String = (0..600)
+            .map(|i| format!("    elif k == {i}:\n        out = list(rows)\n"))
+            .collect();
+        format!(
+            "def go(rows, k):\n    if k < 0:\n        {first}\n{more}    else:\n        raise KeyError(k)\n    out.append(1)\n"
+        )
+    };
+    let sum = format!(
+        "def go(rows, more, k):\n    (more{} + rows)[0].append(1)\n",
+        " + [[]]".repeat(600)
+    );
+    let one_of: String = (0..600)
+        .map(|i| format!("list(rows) if k == {i} else "))
+        .collect();
+    for (code, expected) in [
+        (arms("out = rows"), "go(mut rows, k)"),
+        (arms("out = []"), "go(rows, k)"),
+        (sum, "go(mut rows, mut more, k)"),
+        (
+            format!("def go(rows, k):\n    out = {one_of}rows\n    out.append(1)\n"),
+            "go(mut rows, k)",
+        ),
+        (
+            "def go(rows, k):\n    if k < 0:\n        rows = list(rows)\n    elif k == 0:\n        return\n    elif k == 1:\n        raise KeyError(k)\n    else:\n        return\n    rows.append(1)\n".to_string(),
+            "go(rows, k)",
+        ),
+        (
+            "def go(rows, k):\n    if k < 0:\n        print(k)\n    elif (rows := list(rows)) == [k]:\n        print(k)\n    rows.append(1)\n".to_string(),
+            "go(mut rows, k)",
+        ),
+    ] {
+        let program = program_of(&[("main.py", &code)]);
+        let facts = facts_of_main(&program);
+        let (signature, _) = facts[0].split_once(" raises").unwrap();
+        assert_eq!(signature, expected, "{}", &code[..60]);
+    }
+}
+
+/// Issue #369: what a function gives back may be a part of what it is given.
+/// A change of that is a change of the argument; one of a value the function
+/// made is not.
+const PARTS_GIVEN_BACK: &str = r#"class Row:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def finish(self) -> None:  # &mut self
+        self.n += 1
+
+    def to_dict(self):  #
+        return {"n": self.n}
+
+
+TASKS = [{"id": 1, "done": False}]
+OTHER = [{"id": 1, "done": False}]
+
+
+def find(tasks, i):  #
+    for task in tasks:
+        if task["id"] == i:
+            return task
+    return None
+
+
+def pick(rows: list[Row], i: int) -> Row:  #
+    return rows[i]
+
+
+def copied(rows):  #
+    return list(rows)
+
+
+def handed(rows: list[Row]) -> Row:  #
+    return pick(rows, 0)
+
+
+def fill(rows: list[int], n: int = 0) -> None:  # mut rows
+    rows.append(n)
+
+
+def done(tasks, i) -> None:  # mut tasks
+    find(tasks, i)["done"] = True
+
+
+def done_later(tasks, i) -> None:  # mut tasks
+    task = find(tasks, i)
+    if task:
+        task["done"] = True
+
+
+def done_first() -> None:  #
+    find(TASKS, 1)["done"] = True
+
+
+def seen_first() -> bool:  #
+    return find(OTHER, 1)["done"]
+
+
+def finish_first(rows: list[Row]) -> None:  # mut rows
+    pick(rows, 0).finish()
+
+
+def finish_handed(rows: list[Row]) -> None:  # mut rows
+    handed(rows).finish()
+
+
+def add_to_a_copy(rows) -> None:  #
+    copied(rows).append(1)
+
+
+def finish_in_a_copy(rows: list[Row]) -> None:  # mut rows
+    copied(rows)[0].finish()
+
+
+def total(row: Row):  #
+    found = row.to_dict()
+    found["total"] = 2
+    return found
+
+
+def by_keyword(xs: list[int], ys: list[int]) -> None:  # mut ys
+    fill(n=len(xs), rows=ys)
+
+
+def named_there(rows: list[Row]) -> None:  # mut rows
+    if row := rows[0]:
+        row.finish()
+
+
+def in_pairs(a: list[int], b: list[int]) -> None:  # mut b
+    x, y = a[0], b
+    y.append(x)
+
+
+def a_slice(rows: list[Row]) -> None:  #
+    part = rows[:]
+    part.append(Row(1))
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.rows: list[Row] = []
+
+    def finish(self) -> None:  # &mut self
+        pick(self.rows, 0).finish()
+
+    def totals(self):  #
+        found = [row.to_dict() for row in self.rows]
+        found.append({})
+        return found
+
+
+print(TASKS, OTHER, Shop())
+"#;
+
+#[test]
+fn a_change_of_what_a_function_gives_back_changes_the_argument() {
+    let (found, expected) = effects(PARTS_GIVEN_BACK);
+    assert_eq!(expected.len(), 22);
+    assert_eq!(found, expected);
+    let program = program_of(&[("main.py", PARTS_GIVEN_BACK)]);
+    let changed: Vec<(&str, bool)> = (constants(&program).iter())
+        .map(|c| (c.name.as_str(), c.mutated))
+        .collect();
+    assert_eq!(changed, [("TASKS", true), ("OTHER", false)]);
+}
+
+/// Issue #315: `s = sys` gives the module another name, and `s.stdout = ..`
+/// changes the same `sys.stdout`. A variable of another function, a
+/// parameter and an object of the program with that name are not the module.
+#[test]
+fn a_standard_name_changed_through_a_variable_stops() {
+    let start = "import io\nimport json\nimport sys\n\n\nclass Own:\n    stdout = 0\n\n\n";
+    for (code, expected) in [
+        (
+            "s = sys\ns.stdout = io.StringIO()",
+            Some("sys.stdout = .. main.py:11"),
+        ),
+        (
+            "s = sys\nt = s\nt.stdout = io.StringIO()",
+            Some("sys.stdout = .. main.py:12"),
+        ),
+        (
+            "s = sys\nsetattr(s, \"stdout\", io.StringIO())",
+            Some("sys.stdout = .. main.py:11"),
+        ),
+        ("j = json\ndel j.dumps", Some("del json.dumps main.py:11")),
+        (
+            "s, j = sys, json\nj.dumps = str",
+            Some("json.dumps = .. main.py:11"),
+        ),
+        (
+            "out = sys.stdout\nout.write = print",
+            Some("sys.stdout.write = .. main.py:11"),
+        ),
+        (
+            "s = sys\n\n\ndef quiet() -> None:\n    s.stdout = io.StringIO()\n\n\nquiet()",
+            Some("sys.stdout = .. main.py:14"),
+        ),
+        (
+            "def quiet() -> None:\n    s = sys\n    s.stdout = io.StringIO()\n\n\nquiet()",
+            Some("sys.stdout = .. main.py:12"),
+        ),
+        ("s = sys\nprint(s.argv)", None),
+        ("s = sys\ns.path = [\"a\"]", None),
+        ("s = Own()\ns.stdout = 1", None),
+        (
+            "s = sys\n\n\ndef own(s: Own) -> None:\n    s.stdout = 1\n\n\nown(Own())",
+            None,
+        ),
+        (
+            "def name() -> str:\n    s = sys\n    return s.argv[0]\n\n\ndef own() -> None:\n    s = Own()\n    s.stdout = 1\n\n\nown()\nprint(name())",
+            None,
+        ),
+    ] {
+        let found = uses_of(&[("main.py", &format!("{start}{code}\nprint(1)\n"))], None);
+        let expected: Vec<String> = expected.iter().map(|e| format!("Construct {e}")).collect();
+        assert_eq!(found, expected, "{code}");
+    }
+}
+
+/// Issue #372: a chain of 900 names is read as one of three is, and so is a
+/// store to its end, by another name of the module and through a module of
+/// the project too. From about 500 names on it was a `RecursionError`.
+#[test]
+fn a_long_attribute_chain_is_read() {
+    let util = ("util.py", "import os\n");
+    for (start, root, end, line) in [
+        ("import os\nx = ", "os", "", 1),
+        (
+            "import os\n\n\ndef f():\n    return ",
+            "os",
+            "()\n\n\nf()",
+            1,
+        ),
+        ("import os\n", "os", " = 1", 1),
+        ("import os\no = os\n", "o", " = 1", 1),
+        ("import util\n", "util.os", " = 1", 0),
+    ] {
+        let read = |depth: usize| -> (Vec<String>, Vec<(u32, OutsideKind, String)>) {
+            let names: String = (0..depth).map(|i| format!(".a{}", i % 7)).collect();
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(util.0), util.1).unwrap();
+            fs::write(
+                dir.path().join("main.py"),
+                format!("{start}{root}{names}{end}\n"),
+            )
+            .unwrap();
+            let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+            let marks = program.unsupported.iter().filter(|u| u.file == "main.py");
+            (
+                marks
+                    .map(|u| format!("{} {}", u.line, u.construct))
+                    .collect(),
+                (program.outside_uses.iter())
+                    .map(|u| (u.line, u.kind, u.name.chars().take(11).collect()))
+                    .collect(),
+            )
+        };
+        let (marks, uses) = read(900);
+        assert_eq!((&marks, &uses), (&read(3).0, &read(3).1), "{start}{root}");
+        assert_eq!(marks.len(), line, "{start}{root}: {marks:?}");
+        let stores = uses
+            .iter()
+            .filter(|(_, kind, name)| *kind == OutsideKind::Construct && name == "os.a0.a1.a2");
+        assert_eq!(stores.count(), usize::from(end == " = 1"), "{uses:?}");
+    }
+}
+
+/// Issue #372: 1600 modules that each star-import the next, in a circle, are
+/// read in 256 MiB (before: 723), and a name of the last one is found where
+/// it is defined.
+#[test]
+fn star_imports_in_a_long_circle_stay_small() {
+    let n = 1600;
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let text = format!(
+            "from m{next} import *\n\n\ndef take{i}(xs):\n    take{next}(xs)\n    lost{i}(xs)\n"
+        );
+        fs::write(dir.path().join(format!("m{i}.py")), text).unwrap();
+    }
+    fs::write(
+        dir.path().join(format!("m{}.py", n - 1)),
+        "from m0 import *\n\n\ndef last(xs):\n    xs.append(1)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "from m0 import *\n\n\ndef go(xs):\n    last(xs)\n\n\ngo([])\n",
+    )
+    .unwrap();
+    let program = extract_py_within(dir.path(), 256 << 20);
+    assert_eq!(facts_of_main(&program), ["go(mut xs) raises []"]);
+}
+
+/// Issue #372: a file star-imported again brings nothing new, only its place
+/// in the order: the last import of a name counts. Each import used to copy
+/// every name of the file.
+#[test]
+fn a_file_star_imported_again_is_read_once() {
+    let one = "def take(xs):\n    xs.append(1)\n";
+    let two = "def take(xs):\n    return len(xs)\n";
+    for (imports, expected) in [
+        ("from one import *\nfrom two import *\n", "go(xs) raises []"),
+        (
+            "from one import *\nfrom two import *\nfrom one import *\n",
+            "go(mut xs) raises []",
+        ),
+        (
+            "from two import *\nfrom one import *\nfrom two import *\n",
+            "go(xs) raises []",
+        ),
+    ] {
+        let main = format!("{imports}\n\ndef go(xs):\n    take(xs)\n\n\ngo([])\n");
+        let program = program_of(&[("one.py", one), ("two.py", two), ("main.py", &main)]);
+        assert_eq!(facts_of_main(&program), [expected], "{imports}");
+    }
+    let mut took = Vec::new();
+    for n in [2000, 8000] {
+        let names: Vec<String> = (0..n).map(|i| format!("g{i}")).collect();
+        let mut big = "def last(xs):\n    xs.append(1)\n\n\nif True:\n".to_string();
+        for line in names.chunks(100) {
+            big.push_str(&format!("    {} = 0\n", line.join(" = ")));
+        }
+        let main = format!(
+            "{}\n\ndef go(xs):\n    last(xs)\n\n\ngo([])\n",
+            "from big import *\n".repeat(n)
+        );
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            let program = program_of(&[("big.py", &big), ("main.py", &main)]);
+            fastest = fastest.min(started.elapsed().as_secs_f64());
+            assert_eq!(facts_of_main(&program), ["go(mut xs) raises []"]);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 8.0 * took[0] + 1.0,
+        "{:.2}s, then {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Issue #372: a name of 5000 letters stands in a mark by its first 120.
+#[test]
+fn a_long_name_in_a_mark_is_cut() {
+    let (long, cut) = ("n".repeat(5000), "n".repeat(120));
+    for (source, expected) in [
+        (
+            format!("def {long}():\n    return 1\n\n\ndef {long}():\n    return 2\n"),
+            format!("5 module name defined twice ({cut}...)"),
+        ),
+        (
+            format!("import a as {long}\nimport b as {long}\n"),
+            format!("2 two module imports bind the name {cut}..."),
+        ),
+        (
+            format!("import {long}\n"),
+            format!("1 import from a package ({cut}...)"),
+        ),
+        (
+            "def twice():\n    return 1\n\n\ndef twice():\n    return 2\n".to_string(),
+            "5 module name defined twice (twice)".to_string(),
+        ),
+    ] {
+        let program = program_of(&[
+            ("a.py", "x = 1\n"),
+            ("b.py", "x = 2\n"),
+            ("main.py", &source),
+        ]);
+        let marks: Vec<String> = (program.unsupported.iter())
+            .map(|u| format!("{} {}", u.line, u.construct))
+            .collect();
+        assert_eq!(marks, [expected]);
+    }
+}
+
+/// Review of PR #370: a class whose `__init__` can raise, its own or the
+/// one it inherits, and `partial(make)` stop as `defaultdict(make)` does.
+#[test]
+fn a_defaultdict_of_a_class_or_a_partial_that_raises_stops() {
+    let start = "import functools\nfrom collections import defaultdict\n\n\nclass Row:\n    def __init__(self, n: int = 0) -> None:\n        if n < 1:\n            raise ValueError(\"n\")\n        self.n = n\n\n\nclass Sub(Row):\n    pass\n\n\nclass Plain:\n    def __init__(self) -> None:\n        self.n = 0\n\n\ndef make(n: int) -> int:\n    if n < 1:\n        raise ValueError(\"n\")\n    return n\n\n\ndef zero(n: int) -> int:\n    return 0\n\n\n";
+    for (maker, name) in [
+        ("Row", Some("Row")),
+        ("Sub", Some("Sub")),
+        ("functools.partial(make, 0)", Some("make")),
+        (
+            "functools.partial(functools.partial(make), 0)",
+            Some("make"),
+        ),
+        ("functools.partial(Row, 1)", Some("Row")),
+        ("Plain", None),
+        ("functools.partial(zero, 0)", None),
+        ("list", None),
+    ] {
+        let text = format!("{start}TABLE = defaultdict({maker})\nprint(TABLE[\"a\"])\n");
+        let expected: Vec<String> = (name.iter())
+            .map(|name| format!("Construct defaultdict({name}) main.py:31"))
+            .collect();
+        assert_eq!(uses_of(&[("main.py", &text)], None), expected, "{maker}");
+    }
+}
+
+/// Review of PR #370: a function of a standard module that changes what it
+/// is given is one through a module of the project too. The frontend ended
+/// with an `AttributeError` at `util.heapq.heappush(h, x)`.
+#[test]
+fn a_standard_function_through_a_module_changes_its_argument() {
+    for (util, import, call, expected) in [
+        (
+            "import heapq\n",
+            "import util",
+            "util.heapq.heappush(h, x)",
+            "push(mut h, x)",
+        ),
+        (
+            "import bisect\n",
+            "import util as u",
+            "u.bisect.insort(h, x)",
+            "push(mut h, x)",
+        ),
+        (
+            "from heapq import heappush\n",
+            "import util",
+            "util.heappush(h, x)",
+            "push(mut h, x)",
+        ),
+        (
+            "import heapq\n",
+            "import util",
+            "util.heapq.nlargest(x, h)",
+            "push(h, x)",
+        ),
+        (
+            "import heapq\n",
+            "import util",
+            "util = x\n    util.heapq.heappush(h, x)",
+            "push(h, x)",
+        ),
+    ] {
+        let main = format!("{import}\n\n\ndef push(h, x):\n    {call}\n\n\npush([], 1)\n");
+        let program = program_of(&[("util.py", util), ("main.py", &main)]);
+        let facts = facts_of_main(&program);
+        let (signature, _) = facts[0].split_once(" raises").unwrap();
+        assert_eq!(signature, expected, "{call}");
+        assert_eq!(program.outside_uses.len(), 0, "{call}");
+    }
+}
+
+/// Issue #368: what is called on an object of a type may be the method that
+/// a class below it has in its place. `super()` of a class outside the
+/// project says nothing about what its method gives back.
+const CLASSES_BELOW: &str = r#"from outside import Router
+
+
+class Pet:
+    def sell(self, n: int) -> int:  #
+        return n
+
+
+class Dog(Pet):
+    def __init__(self) -> None:
+        self.n = 0
+
+    def sell(self, n: int) -> int:  # &mut self, ValueError
+        if n > 1:
+            raise ValueError("no")
+        self.n = n
+        return n
+
+
+class Shop:
+    def __init__(self) -> None:
+        self.rows: list[Pet] = [Dog()]
+
+    def pets(self) -> list[Pet]:  #
+        return self.rows
+
+    def by_index(self) -> int:  # &mut self, ValueError
+        return self.rows[0].sell(1)
+
+    def in_a_loop(self) -> None:  # &mut self, ValueError
+        for row in self.rows:
+            row.sell(1)
+
+    def given_back(self) -> None:  # &mut self, ValueError
+        for row in self.pets():
+            row.sell(1)
+
+    def caught(self) -> None:  # &mut self
+        try:
+            self.rows[0].sell(1)
+        except ValueError:
+            pass
+
+
+class App(Router):
+    def process(self, rule):  # mut rule
+        rule = super().process(rule)
+        rule.target = 1
+        return rule
+
+
+def one(p: Pet) -> int:  # mut p, ValueError
+    return p.sell(1)
+
+
+def lone(s: Shop) -> int:  #
+    return len(s.rows)
+
+
+print(one(Dog()), lone(Shop()), App())
+"#;
+
+#[test]
+fn a_method_of_a_class_below_is_one_that_a_call_may_run() {
+    let (found, expected) = effects(CLASSES_BELOW);
+    assert_eq!(expected.len(), 10);
+    assert_eq!(found, expected);
+}
+
+/// Review of PR #381: what a function gives back may hold what it was given:
+/// in a container it filled, in an object, in what a call that nobody knows
+/// gives, or in what a class below gives in its place. A change of that is a
+/// change of the argument; one of the new container, or of a value made for
+/// it, is not.
+const HELD_AND_GIVEN_BACK: &str = r#"from collections.abc import Callable
+
+
+class Task:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.done = False
+        self.tags: list[str] = []
+
+    def finish(self) -> None:  # &mut self
+        self.done = True
+
+    def to_dict(self):  #
+        return {"name": self.name, "done": self.done}
+
+    def shared(self):  #
+        return {"name": self.name, "tags": self.tags}
+
+
+class View:
+    def __init__(self, rows) -> None:
+        self.rows = rows
+
+
+def same(task):  #
+    return task
+
+
+class Board:
+    def __init__(self) -> None:
+        self.tasks: list[Task] = []
+        self.groups: list[list[Task]] = []
+
+    def active(self):  #
+        out = []
+        for t in self.tasks:
+            if not t.done:
+                out.append(t)
+        return out
+
+    def everything(self):  #
+        out = []
+        out.extend(self.tasks)
+        return out
+
+    def by_name(self):  #
+        out = {}
+        for t in self.tasks:
+            out[t.name] = t
+        return out
+
+    def summed(self):  #
+        out = []
+        out += self.tasks
+        return out
+
+    def grouped(self):  #
+        out: dict[bool, list[Task]] = {}
+        for t in self.tasks:
+            out.setdefault(t.done, []).append(t)
+        return out
+
+    def visited(self):  #
+        out = []
+
+        def visit(t):
+            out.append(t)
+
+        for t in self.tasks:
+            visit(t)
+        return out
+
+    def each(self, use) -> None:  #
+        for t in self.tasks:
+            use(t)
+
+    def by_lambda(self):  #
+        out = []
+        self.each(lambda t: out.append(t))
+        return out
+
+    def by_method(self):  #
+        out = []
+        self.each(out.append)
+        return out
+
+    def picked(self):  #
+        def pick(i):
+            return self.tasks[i]
+
+        return pick(0)
+
+    def matched(self):  #
+        match self.tasks:
+            case [first, *_]:
+                return first
+        return Task("a")
+
+    def nested(self):  #
+        row = []
+        out = [row]
+        for t in self.tasks:
+            row.append(t)
+        return out
+
+    def view(self):  #
+        return View(self.tasks)
+
+    def flat(self):  #
+        return sum(self.groups, [])
+
+    def mapped(self):  #
+        return list(map(same, self.tasks))
+
+    def wrapped(self):  #
+        return [same(t) for t in self.tasks]
+
+    def dicts(self):  #
+        out = []
+        for t in self.tasks:
+            out.append(t.to_dict())
+        return out
+
+    def rows(self):  #
+        out = []
+        for t in self.tasks:
+            out.append({"name": t.name, "tags": t.tags})
+        return out
+
+    def finish_active(self) -> None:  # &mut self
+        for t in self.active():
+            t.finish()
+
+    def finish_everything(self) -> None:  # &mut self
+        for t in self.everything():
+            t.finish()
+
+    def finish_named(self, name: str) -> None:  # &mut self
+        self.by_name()[name].done = True
+
+    def finish_summed(self) -> None:  # &mut self
+        self.summed()[0].finish()
+
+    def finish_grouped(self) -> None:  # &mut self
+        for group in self.grouped().values():
+            group[0].finish()
+
+    def finish_visited(self) -> None:  # &mut self
+        self.visited()[0].finish()
+
+    def finish_by_lambda(self) -> None:  # &mut self
+        self.by_lambda()[0].finish()
+
+    def finish_by_method(self) -> None:  # &mut self
+        self.by_method()[0].finish()
+
+    def finish_picked(self) -> None:  # &mut self
+        self.picked().finish()
+
+    def finish_matched(self) -> None:  # &mut self
+        self.matched().finish()
+
+    def finish_nested(self) -> None:  # &mut self
+        self.nested()[0][0].finish()
+
+    def finish_viewed(self) -> None:  # &mut self
+        self.view().rows.append(Task("a"))
+
+    def finish_flat(self) -> None:  # &mut self
+        self.flat()[0].finish()
+
+    def finish_mapped(self) -> None:  # &mut self
+        self.mapped()[0].finish()
+
+    def finish_wrapped(self) -> None:  # &mut self
+        self.wrapped()[0].finish()
+
+    def tag_a_row(self) -> None:  # &mut self
+        self.rows()[0]["tags"].append("a")
+
+    def add_to_active(self):  #
+        found = self.active()
+        found.append(Task("a"))
+        found.sort(key=lambda t: t.name)
+        return found
+
+    def add_to_grouped(self):  #
+        found = self.grouped()
+        found[True] = []
+        found[False].append(Task("a"))
+        return found
+
+    def another_view(self):  #
+        found = self.view()
+        found.rows = []
+        return found
+
+    def count_dicts(self):  #
+        found = self.dicts()
+        for i, row in enumerate(found):
+            row["n"] = i
+        found[0]["n"] = 2
+        return found
+
+    def count_rows(self):  #
+        found = self.rows()
+        for row in found:
+            row["n"] = 1
+        return found
+
+    def count_shared(self):  #
+        found = self.tasks[0].shared()
+        found["n"] = 2
+        return found
+
+
+def finish_all(board: Board) -> None:  # mut board
+    for t in board.active():
+        t.finish()
+
+
+def chosen(tasks: list[Task], names: list[str]):  #
+    out = []
+    for t in tasks:
+        if t.name in names:
+            out.append(t)
+    return out
+
+
+def finish_chosen(tasks: list[Task], names: list[str]) -> None:  # mut tasks
+    chosen(tasks, names)[0].finish()
+
+
+def applied(use: Callable[[list[Task]], list[Task]], tasks: list[Task]):  #
+    return use(tasks)
+
+
+def finish_applied(tasks: list[Task]) -> None:  # mut tasks
+    applied(same, tasks)[0].finish()
+
+
+class Base:
+    def __init__(self, rows: list[Task]) -> None:
+        self.rows = rows
+
+    def pick(self):  # NotImplementedError
+        raise NotImplementedError
+
+    def report(self):  # NotImplementedError
+        raise NotImplementedError
+
+    def close(self) -> None:  # &mut self, NotImplementedError
+        self.pick().done = True
+
+    def count(self):  # NotImplementedError
+        found = self.report()
+        found["n"] = 2
+        return found
+
+
+class First(Base):
+    def pick(self):  #
+        return self.rows[0]
+
+    def report(self):  #
+        return {"n": len(self.rows)}
+
+
+class Lookup:
+    def lookup(self, instance):  # NotImplementedError
+        raise NotImplementedError
+
+    def store(self, instance, value) -> None:  # mut instance, NotImplementedError
+        self.lookup(instance)["value"] = value
+
+
+class Headers(Lookup):
+    def lookup(self, obj):  #
+        return obj.headers
+
+
+def close(base: Base) -> None:  # mut base, NotImplementedError
+    base.pick().done = True
+
+
+print(Board(), First([]), Headers())
+"#;
+
+#[test]
+fn a_change_of_what_is_held_in_what_a_function_gives_back_changes_the_argument() {
+    let (found, expected) = effects(HELD_AND_GIVEN_BACK);
+    assert_eq!(expected.len(), 59);
+    assert_eq!(found, expected);
+    let (found, expected) = effects(NAMED_LIST);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(found, expected);
+}
+
+/// Review of PR #381: the shape of docutils, where a local is named `list`.
+const NAMED_LIST: &str = r#"class Node:
+    def __init__(self) -> None:
+        self.parent = None
+        self.nodes = []
+
+    def walk(self, use) -> None:  #
+        for node in self.nodes:
+            node.walk(use)
+            use(node)
+
+    def everything(self):  #
+        list = []
+        self.walk(lambda node: list.append(node))
+        return list
+
+    def clear(self) -> None:  # &mut self, KeyError, ValueError
+        for node in self.everything():
+            node.parent.nodes.remove(node)
+
+
+print(Node())
+"#;
+
+/// Review of PR #381: an `except` and a `finally` come after any part of the
+/// `try`, also after one that ends in a `return` or a `raise`. What follows
+/// the `try` does not.
+const BOUND_IN_A_TRY: &str = r#"def in_finally(rows: list[int]) -> None:  # mut rows
+    out = list(rows)
+    try:
+        out = rows
+        return
+    finally:
+        out.append(1)
+
+
+def in_except(rows: list[int], bad: bool) -> None:  # mut rows
+    out = list(rows)
+    try:
+        if bad:
+            out = rows
+            raise ValueError("bad")
+    except ValueError:
+        out.append(1)
+
+
+def before_it_is_copied(rows: list[int]) -> None:  # mut rows
+    out: list[int] = []
+    try:
+        out = rows
+        print(len(out))
+        out = list(rows)
+    except ValueError:
+        out.append(1)
+
+
+def in_a_handler(rows: list[int]) -> None:  # mut rows
+    out = list(rows)
+    try:
+        print(int("a"))
+    except ValueError:
+        out = rows
+        return
+    finally:
+        out.append(1)
+
+
+def in_a_try_inside(rows: list[int], bad: bool) -> None:  # mut rows
+    out = list(rows)
+    try:
+        try:
+            if bad:
+                out = rows
+                return
+        finally:
+            print(len(out))
+    finally:
+        out.append(1)
+
+
+def after_it(rows: list[int], bad: bool) -> None:  #
+    out = list(rows)
+    try:
+        if bad:
+            out = rows
+            return
+    finally:
+        print(len(out))
+    out.append(1)
+
+
+def bound_in_finally(rows: list[int], bad: bool) -> None:  #
+    out = rows
+    try:
+        if bad:
+            return
+    finally:
+        out = list(rows)
+    out.append(1)
+
+
+def always_a_copy(rows: list[int], bad: bool) -> None:  #
+    out = list(rows)
+    try:
+        if bad:
+            out = sorted(rows)
+            raise ValueError("bad")
+    except ValueError:
+        out.append(1)
+    finally:
+        out.append(2)
+
+
+print(in_finally([]))
+"#;
+
+#[test]
+fn what_a_part_of_a_try_binds_reaches_its_except_and_finally() {
+    let (found, expected) = effects(BOUND_IN_A_TRY);
+    assert_eq!(expected.len(), 8);
+    assert_eq!(found, expected);
+}
+
+/// Review of PR #381: a method kept in a field holds a copy of the object it
+/// was taken off, so what changes that object later stops. That is also so
+/// where a function gave the object back; one made for it is not in `env`.
+const KEPT_OFF_WHAT_A_CALL_GAVE: &str = r#"from typing import Callable
+
+
+class Ext:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.count = 0
+
+    def parse(self, x: int) -> int:
+        return self.count + x
+
+
+class Env:
+    def __init__(self) -> None:
+        self.exts: list[Ext] = [Ext("a")]
+
+    def every(self) -> list[Ext]:
+        return self.exts
+
+    def gathered(self) -> list[Ext]:
+        out = []
+        for e in self.exts:
+            out.append(e)
+        return out
+
+    def made(self) -> list[Ext]:
+        return [Ext("b")]
+
+    def run(self) -> int:
+        p = Parser(self)
+        for e in self.exts:
+            e.count += 1
+        return p.table["a"](1)
+
+
+class Parser:
+    def __init__(self, env: Env) -> None:
+        self.table: dict[str, Callable[[int], int]] = {}
+        KEPT
+
+
+print(Env().run())
+"#;
+
+#[test]
+fn a_method_kept_off_what_a_function_gives_back_stops() {
+    let each = |from: &str| format!("for e in {from}:\n            self.table[e.name] = e.parse");
+    let reason = format!("{CALLBACK_OUTSIDE_V1} (a function that stays uses self, which changes)");
+    for (kept, stops) in [
+        (each("env.exts"), true),
+        (each("env.every()"), true),
+        (each("env.gathered()"), true),
+        (
+            r#"self.table["a"] = env.every()[0].parse"#.to_string(),
+            true,
+        ),
+        (each("env.made()"), false),
+        (
+            r#"self.table["b"] = env.made()[0].parse"#.to_string(),
+            false,
+        ),
+    ] {
+        let source = KEPT_OFF_WHAT_A_CALL_GAVE.replace("KEPT", &kept);
+        let program = program_of(&[("main.py", &source)]);
+        let reasons: Vec<&str> = (program.unsupported.iter())
+            .map(|u| u.construct.as_str())
+            .filter(|c| c.starts_with(CALLBACK_OUTSIDE_V1))
+            .collect();
+        let expected: &[&str] = if stops { &[&reason] } else { &[] };
+        assert_eq!(reasons, expected, "{kept}");
+    }
+}
+
+/// Second review of PR #381: a table that a function made anew is no part of
+/// what it was given, so a callback that holds it does not stop. One that
+/// holds the rows themselves, in a new list or object, still does.
+const KEPT_WITH_WHAT_A_CALL_MADE: &str = r#"from typing import Callable
+
+
+class Row:
+    def __init__(self, name: str, n: int) -> None:
+        self.name = name
+        self.n = n
+        self.tags: list[int] = []
+
+    def read(self, x: int) -> int:
+        return self.n + x
+
+
+class Mark:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def read(self, x: int) -> int:
+        return len(self.name) + x
+
+
+class View:
+    def __init__(self, rows: list[Row]) -> None:
+        self.rows = rows
+
+    def read(self, x: int) -> int:
+        return self.rows[0].n + x
+
+
+def index(rows: list[Row]) -> dict[str, int]:
+    return {r.name: r.n for r in rows}
+
+
+def pairs(rows: list[Row]) -> list[tuple[str, int]]:
+    return [(r.name, r.n) for r in rows]
+
+
+def tags(rows: list[Row]) -> dict[str, list[int]]:
+    return {r.name: r.tags for r in rows}
+
+
+def by_name(rows: list[Row]) -> dict[str, Row]:
+    return {r.name: r for r in rows}
+
+
+def mark_of(rows: list[Row]) -> Mark:
+    return Mark(rows[0].name)
+
+
+def view_of(rows: list[Row]) -> View:
+    return View(rows)
+
+
+def reader(rows: list[Row]) -> Callable[[int], int]:
+    names = index(rows)
+    return lambda x: names["a"] + x
+
+
+class Table:
+    def __init__(self) -> None:
+        self.rows: list[Row] = [Row("a", 1)]
+        self.keys: dict[str, Callable[[int], int]] = {}
+
+    def setup(self) -> None:
+        made = MADE
+        self.keys["a"] = KEPT
+
+    def bump(self) -> None:
+        for r in self.rows:
+            r.n += 1
+            r.tags.append(1)
+        self.rows.append(Row("b", 2))
+
+
+t = Table()
+t.setup()
+t.bump()
+print(t.keys["a"](1))
+"#;
+
+const BINDS_ITSELF: &str = r#"self.rows[0]
+
+        def read(x: int) -> int:
+            made = Mark("b")
+            return made.read(x)
+"#;
+
+#[test]
+fn a_callback_stops_only_for_what_a_call_did_not_make_anew() {
+    for (made, kept, stops) in [
+        ("index(self.rows)", r#"lambda x: made["a"] + x"#, false),
+        ("pairs(self.rows)", "lambda x: made[0][1] + x", false),
+        ("mark_of(self.rows)", "made.read", false),
+        ("0", "mark_of(self.rows).read", false),
+        ("0", "reader(self.rows)", false),
+        // A name that the function binds itself is not the one around it, and
+        // the parameter of a lambda beside it is not its own.
+        (BINDS_ITSELF, "read", false),
+        ("tags(self.rows)", r#"lambda x: len(made["a"]) + x"#, true),
+        ("by_name(self.rows)", r#"lambda x: made["a"].n + x"#, true),
+        ("view_of(self.rows)", "made.read", true),
+        ("0", "view_of(self.rows).read", true),
+        ("0", r#"by_name(self.rows)["a"].read"#, true),
+        (
+            "self.rows[0]",
+            "(lambda x: made.n + x, lambda made: made)[0]",
+            true,
+        ),
+    ] {
+        let source = (KEPT_WITH_WHAT_A_CALL_MADE.replace("MADE", made)).replace("KEPT", kept);
+        let program = program_of(&[("main.py", &source)]);
+        let found = (program.unsupported.iter())
+            .filter(|u| u.construct.starts_with(CALLBACK_OUTSIDE_V1))
+            .count();
+        assert_eq!(found, usize::from(stops), "{made}, {kept}");
+    }
+}
+
+/// Second review of PR #381: what a comprehension gathers is as deep in what
+/// it reads as its `for` says, `c` of `for k, c in d.items()` in the pairs
+/// and of `for row in rows for c in row` in each row.
+const GATHERED_BY_A_COMPREHENSION: &str = r#"class Cell:
+    def __init__(self) -> None:
+        self.on = False
+
+    def turn(self) -> None:  # &mut self
+        self.on = True
+
+
+class Board:
+    def __init__(self) -> None:
+        self.rows: list[list[Cell]] = [[Cell()]]
+        self.cells: list[Cell] = [Cell()]
+        self.named: dict[str, Cell] = {"a": Cell()}
+
+    def of_items(self) -> dict[str, Cell]:  #
+        return {k: c for k, c in self.named.items() if not c.on}
+
+    def of_enumerate(self) -> list[Cell]:  #
+        return [c for i, c in enumerate(self.cells) if i]
+
+    def of_zip(self, flags: list[bool]) -> list[Cell]:  #
+        return [c for c, flag in zip(self.cells, flags) if flag]
+
+    def of_rows(self) -> list[Cell]:  #
+        return [c for row in self.rows for c in row]
+
+    def of_numbered_rows(self) -> list[Cell]:  #
+        return [c for i, row in enumerate(self.rows) if i for c in row]
+
+    def of_fresh(self) -> list[Cell]:  #
+        return [c for row in [[Cell()], [Cell()]] for c in row]
+
+    def of_names(self) -> list[str]:  #
+        return [k for k, c in self.named.items()]
+
+    def turn_items(self) -> None:  # &mut self
+        for c in self.of_items().values():
+            c.turn()
+
+    def turn_enumerate(self) -> None:  # &mut self
+        for c in self.of_enumerate():
+            c.turn()
+
+    def turn_zip(self) -> None:  # &mut self
+        for c in self.of_zip([True]):
+            c.turn()
+
+    def turn_rows(self) -> None:  # &mut self
+        for c in self.of_rows():
+            c.turn()
+
+    def turn_numbered_rows(self) -> None:  # &mut self
+        self.of_numbered_rows()[0].on = True
+
+    def turn_first(self) -> None:  # &mut self
+        max((c for k, c in self.named.items()), key=lambda c: c.on).turn()
+
+    def turn_fresh(self) -> None:  #
+        for c in self.of_fresh():
+            c.turn()
+
+    def more_items(self) -> None:  #
+        found = self.of_items()
+        found["b"] = Cell()
+
+    def more_rows(self) -> None:  #
+        found = self.of_rows()
+        found.append(Cell())
+
+
+def turn_here(named: dict[str, Cell]) -> None:  # mut named
+    todo = [c for k, c in named.items() if not c.on]
+    for c in todo:
+        c.turn()
+
+
+def turn_rows_here(rows: list[list[Cell]]) -> None:  # mut rows
+    for c in [c for row in rows for c in row]:
+        c.turn()
+
+
+def shadowed(c: Cell, rows: list[list[Cell]]) -> list[Cell]:  #
+    return [c for c in [Cell(), Cell()]]
+
+
+def turn_shadowed(c: Cell) -> None:  #
+    shadowed(c, [])[0].turn()
+
+
+def more_here(named: dict[str, Cell]) -> int:  #
+    todo = [c for k, c in named.items() if not c.on]
+    todo.append(Cell())
+    return len(todo)
+
+
+turn_here({})
+"#;
+
+#[test]
+fn a_change_of_what_a_comprehension_gathers_changes_what_it_reads() {
+    let (found, expected) = effects(GATHERED_BY_A_COMPREHENSION);
+    assert_eq!(expected.len(), 22);
+    assert_eq!(found, expected);
 }

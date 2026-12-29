@@ -2694,6 +2694,965 @@ end of 3
     );
 }
 
+/// `ALL.add(this)`, a method of its own, a lambda or an inner object: others
+/// see the object before the constructors below have run, so it is there
+/// first, with 0 and null in its fields.
+#[test]
+fn an_object_is_seen_before_its_constructor_has_run() {
+    let made = Made::good(
+        r#"
+import java.util.ArrayList;
+import java.util.List;
+public class Main {
+    static abstract class Day {
+        static final List<Day> ALL = new ArrayList<>();
+        private final int number;
+        protected String log = "log";
+        Day(int number) {
+            this.number = number;
+            ALL.add(this);
+            log += solve();
+        }
+        Day() { this(ALL.size() + 10); log += "!"; }
+        abstract String solve();
+        int number() { return number; }
+        @Override public String toString() { return number + ":" + log; }
+    }
+    static class First extends Day {
+        int tries = 5;
+        final int extra;
+        String seen;
+        First() { extra = 7; log += tries + "," + extra + seen; }
+        @Override String solve() { tries++; seen = "s" + tries + extra; return "<" + number() + " " + tries + ">"; }
+    }
+    static class Second extends First {
+        final List<String> words = new ArrayList<>(List.of("w"));
+        final String name;
+        Second(String word) { super(); words.add(word); name = word; log += words; }
+        @Override String solve() { return super.solve() + (words == null) + name; }
+    }
+    static class Plain extends Day {
+        int k = 3;
+        String solve() { return "k" + k; }
+    }
+    static class Register {
+        static String all = "";
+        final String of;
+        Register(String of) { this.of = of; show(this); }
+        static void show(Register r) { all += r + ";"; }
+        @Override public String toString() { return "r" + of; }
+    }
+    static class Twice extends Register {
+        private int times = 2;
+        Twice(int n) { super("t" + n); times *= n; show(this); }
+        @Override public String toString() { return super.toString() + times; }
+    }
+    static class Count {
+        int n = 1;
+        final Runnable more;
+        Count() { more = () -> n++; more.run(); }
+    }
+    static class Tally extends Count { }
+    static class Ring {
+        String text = "ring";
+        final Link link;
+        Ring() { link = new Link(); text += link.of(); }
+        class Link { String of() { return "<" + text + ">"; } }
+    }
+    static class Big extends Ring { }
+    public static void main(String[] args) {
+        new First();
+        new Second("x");
+        Day plain = new Plain();
+        Day anon = new Day(40) {
+            String solve() { return "anon" + args.length; }
+        };
+        System.out.println(Day.ALL + " " + plain.number() + anon);
+        new Register("a");
+        System.out.println(new Twice(4) + " " + Register.all);
+        Count count = new Tally();
+        count.more.run();
+        System.out.println(count.n + new Big().text);
+    }
+}
+"#,
+    );
+    made.has(&[
+        "    pub number: jvm::Field<i32>,\n    pub log: jvm::Late<jvm::JString>,\n",
+        "    pub fn blank() -> DayFields {\n        DayFields {\n            number: jvm::Field::new(0),\n            log: jvm::Late::unset(),\n        }\n    }\n",
+        "            base: DayFields::blank(),\n",
+        "    pub fn blank(args: jvm::Array<jvm::JString>) -> Day1Fields {\n",
+        // What Java adds is written by the rules.
+        "    pub fn construct(&self) {\n        Day::from(self.clone()).construct();\n        self.k.set(3);\n    }\n",
+        "        let made = Day1(Rc::new(Day1Fields::blank(args)));\n        made.construct(number);\n        made\n",
+    ]);
+    let source = &made.slot("First::construct").ts_source;
+    assert!(
+        source.starts_with("super(); // Java does this first\n// For each object"),
+        "{source}"
+    );
+    assert!(
+        !made
+            .slot("Second::construct")
+            .ts_source
+            .starts_with("super(); //")
+    );
+    let hints = made.slot("Day::construct").hints.join("\n");
+    assert!(
+        hints.contains(
+            "`this(..)` calls on `self` `construct_int` for `Day(int)`, `construct` for `Day()`."
+        ),
+        "{hints}"
+    );
+    let hints = made.slot("Twice::construct").hints.join("\n");
+    assert!(
+        hints.contains("`super(..)` calls on `Register::from(self.clone())` `construct` for `Register(java.lang.String)`."),
+        "{hints}"
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let _ = First::new();
+let _ = Second::new("x".into());
+let plain: Day = Plain::new().into();
+let anon: Day = Day1::new(args.clone(), 40).into();
+jvm::system::out_println(&jvm::concat!(Day::all(), " ", plain.number(), anon));
+let _ = Register::new("a".into());
+jvm::system::out_println(&jvm::concat!(Twice::new(4), " ", Register::all()));
+let count: Count = Tally::new().into();
+count.more.get().unwrap()().or_throw();
+jvm::system::out_println(&jvm::concat!(count.n.get(), Big::new().text.get()));"#,
+        ),
+        ("Day::init_all", "jvm::ArrayList::new()"),
+        (
+            "Day::construct_int",
+            "self.number.set(number);\nself.log.set(\"log\".into());\nDay::all().add(self.clone());\nself.log.set(jvm::concat!(self.log.get(), self.solve()));",
+        ),
+        (
+            "Day::construct",
+            "self.construct_int(Day::all().size() + 10);\nself.log.set(jvm::concat!(self.log.get(), \"!\"));",
+        ),
+        ("Day::number", "self.number.get()"),
+        ("Day::to_string", "jvm::concat!(self.number.get(), \":\", self.log.get())"),
+        (
+            "First::construct",
+            "Day::from(self.clone()).construct();\nself.tries.set(5);\nself.extra.set(7);\nself.log.set(jvm::concat!(self.log.get(), self.tries.get(), \",\", self.extra.get(), self.seen.get()));",
+        ),
+        (
+            "First::first_solve",
+            "self.tries.set(self.tries.get() + 1);\nself.seen.set(Some(jvm::concat!(\"s\", self.tries.get(), self.extra.get())));\njvm::concat!(\"<\", self.number(), \" \", self.tries.get(), \">\")",
+        ),
+        (
+            "Second::construct",
+            r#"First::from(self.clone()).construct();
+self.words.set(Some(jvm::ArrayList::from(&jvm::List::of(["w".into()]))));
+self.words.get().unwrap().add(word.clone());
+self.name.set(Some(word));
+self.log.set(jvm::concat!(self.log.get(), self.words.get()));"#,
+        ),
+        (
+            "Second::solve",
+            "jvm::concat!(First::from(self.clone()).first_solve(), self.words.get().is_none(), self.name.get())",
+        ),
+        ("Plain::solve", "jvm::concat!(\"k\", self.k.get())"),
+        ("Day1::solve", "jvm::concat!(\"anon\", self.args.length())"),
+        ("Register::construct", "self.of.set(of);\nRegister::show(self);"),
+        ("Register::show", "Register::set_all(jvm::concat!(Register::all(), r, \";\"));"),
+        ("Register::register_to_string", "jvm::concat!(\"r\", self.of.get())"),
+        (
+            "Twice::construct",
+            "Register::from(self.clone()).construct(jvm::concat!(\"t\", n));\nself.times.set(2);\nself.times.set(self.times.get() * n);\nRegister::show(&self.clone().into());",
+        ),
+        (
+            "Twice::to_string",
+            "jvm::concat!(Register::from(self.clone()).register_to_string(), self.times.get())",
+        ),
+        (
+            "Count::construct",
+            "self.n.set(1);\nlet this = self.clone();\nself.more.set(Some(Rc::new(move || { this.n.set(this.n.get() + 1); Ok(()) })));\nself.more.get().unwrap()().or_throw();",
+        ),
+        (
+            "Ring::construct",
+            "self.text.set(\"ring\".into());\nself.link.set(Some(Link::new(self.clone())));\nself.text.set(jvm::concat!(self.text.get(), self.link.get().unwrap().of()));",
+        ),
+        ("Link::of", "jvm::concat!(\"<\", self.outer.text.get(), \">\")"),
+    ]);
+    assert_eq!(
+        printed,
+        "[10:log<10 1>!5,7s10, 11:log<11 1>truenull!5,7s10[w, x], 12:logk0!, 40:loganon0] 1240:loganon0\nrt48 ra;rt40;rt48;\n3ring<ring>\n"
+    );
+}
+
+/// Java writes the value of a compile-time constant wherever its name is, so
+/// nobody sees a field with one empty, whichever object it is read from.
+#[test]
+fn a_constant_is_there_before_the_constructor_has_run() {
+    let made = Made::good(
+        r#"
+public class Main {
+    static final double BIG = Double.MAX_VALUE;
+    static abstract class Shape {
+        Shape() { System.out.println("made " + name() + " " + sides() + " " + seen(this)); }
+        abstract String name();
+        abstract int sides();
+    }
+    static class Tri extends Shape {
+        final String label = "tri";
+        final int n = 1 + 2;
+        final char c = 'c';
+        final boolean closed = true;
+        final double far = 1 / 0.0;
+        final Integer boxed = 3;
+        final int count;
+        String plain = "p";
+        Tri(int count) { this.count = count; }
+        String name() { return label + this.label + plain + c + closed + far + boxed; }
+        int sides() { return n + this.n + count; }
+    }
+    static class Low extends Tri {
+        final long wide = 1L << 40;
+        Low() { super(1); }
+        String name() { return wide + super.name(); }
+    }
+    static class Dot extends Shape {
+        final int n = 0x10;
+        final String none = "";
+        String name() { return none; }
+        int sides() { return n; }
+    }
+    static String seen(Shape s) {
+        return s instanceof Tri t ? t.n + t.label + t.count : "-";
+    }
+    public static void main(String[] args) {
+        Tri t = new Tri(5);
+        System.out.println(t.name() + " " + t.sides() + " " + seen(t));
+        System.out.println(new Low().name());
+        new Dot();
+    }
+}
+"#,
+    );
+    made.has(&[
+        "            label: jvm::Field::new(Some(\"tri\".into())),\n            n: jvm::Field::new(3),\n            c: jvm::Field::new(99),\n            closed: jvm::Field::new(true),\n            far: jvm::Field::new(f64::INFINITY),\n            boxed: jvm::Field::new(None),\n            count: jvm::Field::new(0),\n",
+        "            wide: jvm::Field::new(1099511627776),\n",
+        // Nothing is left to do.
+        "    pub fn construct(&self) {\n        Shape::from(self.clone()).construct();\n    }\n",
+    ]);
+    let tri = made.slot("Tri::construct");
+    assert!(
+        tri.ts_source
+            .contains("For each object, after super(..):\nfinal Integer boxed = 3;\nString plain = \"p\";\n// Then"),
+        "{}",
+        tri.ts_source
+    );
+    let hints = tri.hints.join("\n");
+    assert!(
+        hints.contains(
+            "Its constants have their values already: `label`, `n`, `c`, `closed`, `far`."
+        ),
+        "{hints}"
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let t = Tri::new(5);
+jvm::system::out_println(&jvm::concat!(t.name(), " ", t.sides(), " ", Main::seen(&t.clone().into())));
+jvm::system::out_println(&Low::new().name());
+let _ = Dot::new();"#,
+        ),
+        (
+            "Main::seen",
+            r#"match s.as_tri() {
+    Some(t) => jvm::concat!(t.n.get(), t.label.get(), t.count.get()),
+    None => "-".into(),
+}"#,
+        ),
+        (
+            "Shape::construct",
+            r#"jvm::system::out_println(&jvm::concat!("made ", self.name(), " ", self.sides(), " ", Main::seen(self)));"#,
+        ),
+        (
+            "Tri::construct",
+            "Shape::from(self.clone()).construct();\nself.boxed.set(Some(3));\nself.plain.set(Some(\"p\".into()));\nself.count.set(count);",
+        ),
+        (
+            "Tri::tri_name",
+            "Some(jvm::concat!(self.label.get(), self.label.get(), self.plain.get(), self.c.get(), self.closed.get(), self.far.get(), self.boxed.get()))",
+        ),
+        ("Tri::sides", "self.n.get() + self.n.get() + self.count.get()"),
+        ("Low::construct", "Tri::from(self.clone()).construct(1);"),
+        ("Dot::name", "self.none.get()"),
+        ("Dot::sides", "self.n.get()"),
+        ("Low::name", "Some(jvm::concat!(self.wide.get(), Tri::from(self.clone()).tri_name()))"),
+    ]);
+    assert_eq!(
+        printed,
+        "made tritrinullctrueInfinitynull 6 3tri0\ntritripctrueInfinity3 11 3tri5\nmade 1099511627776tritrinullctrueInfinitynull 6 3tri0\n1099511627776tritripctrueInfinity3\nmade  16 -\n"
+    );
+}
+
+/// The rules read the words of the source: the frontend stops at those that
+/// Java reads in another way, so no field gets the value of a text that is
+/// none, and no `this(..)` and no `instanceof` goes unseen.
+#[test]
+fn an_escape_hides_nothing_from_the_rules() {
+    let source = r#"
+import java.util.ArrayList;
+import java.util.List;
+public class Main {
+    static final List<Object> ALL = new ArrayList<>();
+    static String secret() { return "secret"; }
+    static class Upper {
+        int seen;
+        Upper() { ALL.add(this); seen = 1; }
+    }
+    static class Lower extends Upper {
+        String text = "\u0022 + secret() + \u0022";
+        double rate = 010;
+        String plain = "p";
+    }
+    static class Plain {
+        String text = "\u0022 + secret() + \u0022";
+        double rate = 010;
+    }
+    static class Two extends Upper {
+        int of;
+        Two(int of) { this.of = of; }
+        Two() { \u0074his(4); }
+    }
+    static boolean is(Object o) { return o \u0069nstanceof ArrayList; }
+    public static void main(String[] args) {
+        Lower x = new Lower();
+        Plain y = new Plain();
+        System.out.println(x.text + " " + x.rate + " " + y.text + y.rate + new Two().of + is(ALL));
+    }
+}
+"#;
+    let made = Made::from(source);
+    let found = made.stops();
+    let (literal, word) = (
+        "Unicode escape of a quote, a backslash or a line break",
+        "Unicode escape outside of a literal and a comment",
+    );
+    let found: Vec<&str> = found.iter().map(String::as_str).collect();
+    assert_eq!(
+        found,
+        [
+            format!("Main.java:12: {literal}"),
+            format!("Main.java:17: {literal}"),
+            format!("Main.java:23: {word}"),
+            format!("Main.java:25: {word}"),
+        ]
+    );
+    // `010` is 8: the rules leave it to the model.
+    let plain = source.replace("\\u0022 + secret() + \\u0022", "x");
+    let made = Made::from(
+        &plain
+            .replace("\\u0074his", "this")
+            .replace("\\u0069n", "in"),
+    );
+    assert_eq!(
+        made.stops(),
+        [
+            "Main.java:25: instanceof java.util.ArrayList: the JVM runtime tells List, Set and Map only"
+        ]
+    );
+    let open = made.open();
+    for constructor in ["Lower::construct", "Plain::new"] {
+        assert!(open.contains(&constructor), "{constructor}: {open:?}");
+    }
+}
+
+/// A constructor is told of those it can call: of a thousand, not all.
+#[test]
+fn the_constructors_of_a_class_are_told_in_proportion() {
+    let told = |count: usize| {
+        let all: String = (0..count)
+            .map(|i| format!("        Low(A{i} a) {{ super(); }}\n"))
+            .collect();
+        let types: String = (0..count)
+            .map(|i| format!("    record A{i}(int x) {{}}\n"))
+            .collect();
+        let made = Made::from(&format!(
+            "public class Main {{\n{types}    static class Up {{\n        static Up last;\n        Up() {{ last = this; }}\n    }}\n    static class Low extends Up {{\n        int n;\n{all}        Low() {{ this(new A0(1)); }}\n    }}\n    public static void main(String[] args) {{ new Low(); }}\n}}\n"
+        ));
+        assert_eq!(made.stops(), [] as [&str; 0]);
+        let slots = made.skeleton.slots.iter();
+        let hints: usize = slots.flat_map(|s| &s.hints).map(String::len).sum();
+        let first = made.slot("Low::construct").hints.join("\n");
+        assert!(
+            first.contains(&format!(
+                "and {} more, each named after its types",
+                count + 1 - 50
+            )),
+            "{first}"
+        );
+        hints
+    };
+    let (few, many) = (told(100), told(400));
+    assert!(many < 8 * few, "{few} {many}");
+}
+
+/// The same with type parameters, a constructor that throws, and a Java
+/// method that has the name of the one that the rules add.
+#[test]
+fn a_generic_object_is_seen_before_its_constructor_has_run() {
+    let made = Made::good(
+        r#"
+import java.util.ArrayList;
+import java.util.List;
+public class Main {
+    static class Refused extends Exception {
+        Refused(String why) { super(why); }
+    }
+    static abstract class Cell<T> {
+        final T value;
+        final List<T> seen = new ArrayList<>();
+        Cell(T first, int times) throws Refused {
+            if (times < 0) throw new Refused("times " + times);
+            for (int i = 0; i < times; i++) seen.add(pass(first));
+            value = first;
+        }
+        abstract T pass(T x);
+    }
+    static class Same<T> extends Cell<T> {
+        private int passed;
+        Same(T x, int times) throws Refused { super(x, times); passed += 10; }
+        T pass(T x) { passed++; return x; }
+        int construct() { return -passed; }
+    }
+    static class Twice<T> extends Same<T> {
+        String log = "log";
+        Twice(T x) throws Refused { this(x, 2); log += seen.size(); }
+        Twice(T x, int times) throws Refused { super(x, times); log += ":" + times; }
+        @Override T pass(T x) { log = "lost"; return super.pass(x); }
+    }
+    public static void main(String[] args) {
+        try {
+            Twice<String> twice = new Twice<>("a");
+            System.out.println(twice.value + twice.seen + twice.log + ((Same<String>) twice).passed + twice.construct());
+            Cell<Integer> one = new Same<>(5, 1);
+            System.out.println(one.value + one.seen.get(0));
+            new Same<>("x", -1);
+        } catch (Refused e) {
+            System.out.println(e.getMessage());
+        }
+    }
+}
+"#,
+    );
+    made.has(&[
+        "    pub fn blank() -> TwiceFields<T> {\n",
+        "    pub fn new(x: T, times: i32) -> Result<Same<T>, jvm::Throwable> {\n        let made = Same::Same(SameObject(Rc::new(SameFields::blank())));\n        made.construct2(x, times)?;\n        Ok(made)\n    }\n",
+    ]);
+    let hints = made.slot("Twice::construct_object_int").hints.join("\n");
+    assert!(
+        hints.contains("`construct2` for `Same(java.lang.Object,int)`."),
+        "{hints}"
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let made = || -> Result<(), jvm::Throwable> {
+    let twice = Twice::new_object(jvm::JString::from("a"))?;
+    let same = Same::from(twice.clone());
+    jvm::system::out_println(&jvm::concat!(twice.value.get(), twice.seen.get(), twice.log.get(), same.passed.get(), same.construct()));
+    let one: Cell<i32> = Same::new(5, 1)?.into();
+    jvm::system::out_println(&(one.value.get().unwrap() + one.seen.get().at(0)));
+    Same::new(jvm::JString::from("x"), -1)?;
+    Ok(())
+};
+let e = Refused::catch(&made().err().unwrap()).unwrap();
+jvm::system::out_println(&e.get_message());"#,
+        ),
+        (
+            "Cell::construct",
+            r#"self.seen.set(jvm::ArrayList::new());
+if times < 0 { return Err(Refused::new(jvm::concat!("times ", times)).into()); }
+for _ in 0..times { self.seen.get().add(self.pass(&first)); }
+self.value.set(Some(first));
+Ok(())"#,
+        ),
+        (
+            "Same::construct2",
+            r#"Cell::from(self.clone()).construct(x, times)?;
+self.passed.set(self.passed.get() + 10);
+Ok(())"#,
+        ),
+        (
+            "Same::same_pass",
+            r#"self.passed.set(self.passed.get() + 1);
+x.clone()"#,
+        ),
+        (
+            "Same::construct",
+            r#"-self.passed.get()"#,
+        ),
+        (
+            "Twice::construct_object",
+            r#"self.construct_object_int(x, 2)?;
+self.log.set(Some(jvm::concat!(self.log.get(), self.seen.get().size())));
+Ok(())"#,
+        ),
+        (
+            "Twice::construct_object_int",
+            r#"Same::from(self.clone()).construct2(x, times)?;
+self.log.set(Some("log".into()));
+self.log.set(Some(jvm::concat!(self.log.get(), ":", times)));
+Ok(())"#,
+        ),
+        (
+            "Twice::pass",
+            r#"self.log.set(Some("lost".into()));
+self.super_pass(x)"#,
+        ),
+    ]);
+    assert_eq!(printed, "a[a, a]log:2212-12\n10\ntimes -1\n");
+}
+
+/// Java asks an object for its class alone, and Rust for its type arguments
+/// too: what the runtime cannot answer stops the program, and does not
+/// become a `false`.
+#[test]
+fn a_generic_class_is_asked_for_by_its_class() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Shown { String shown(); }
+    static class Box<T> implements Shown {
+        final T held;
+        Box(T held) { this.held = held; }
+        public String shown() { return "<" + held + ">"; }
+        @Override public boolean equals(Object o) { return o instanceof Box<?> b && Objects.equals(held, b.held); }
+        @Override public int hashCode() { return 7; }
+    }
+    static class Crate<T> {
+        final T held;
+        Crate(T held) { this.held = held; }
+        @Override public boolean equals(Object o) { return o instanceof Crate<?> b && Objects.equals(held, b.held); }
+        @Override public int hashCode() { return 7; }
+    }
+    static class Plain implements Shown {
+        public String shown() { return "plain"; }
+    }
+    record Pair<A, B>(A a, B b) { }
+    static String of(Object o) { return o instanceof Shown s ? s.shown() : "none"; }
+    static String step(String word) {
+        Object text = new Box<>("a");
+        return switch (word) {
+            case "same" -> new Box<>("a").equals(text) + " " + new Box<>("b").equals(text) + " " + new Pair<>("a", 1).equals(new Pair<>("a", 1));
+            case "crate" -> text.equals(new Crate<>("a")) + " " + new Crate<>("a").equals(text) + " " + text.equals("a") + " " + text.equals(null);
+            case "plain" -> of(new Plain()) + of("x");
+            case "number" -> "" + text.equals(new Box<>(1));
+            case "pair" -> "" + ((Object) new Pair<>("a", 1)).equals(new Pair<>(1, 1));
+            default -> of(text);
+        };
+    }
+    public static void main(String[] args) {
+        for (String word : args) System.out.println(step(word));
+    }
+}
+"#,
+    );
+    made.has(&[
+        "impl<T: jvm::Object> jvm::Object for Box2<T> {\n    const GENERIC: &'static str = \"Main$Box\";\n\n    fn class_name(&self) -> &str {\n        \"Main$Box\"\n    }\n",
+        "impl jvm::Object for Plain {\n    fn class_name(&self) -> &str {\n",
+        "        if [\"Main$Box\"].contains(&jvm::Object::class_name(v)) {\n            jvm::unsupported(\"an object of a class with type parameters as Main$Shown\");\n        }\n",
+    ]);
+    let step = r##"let a = || jvm::JString::from("a");
+let boxed = Box2::new(a());
+let text = jvm::v(&boxed);
+match word.to_string().as_str() {
+    "same" => jvm::concat!(boxed.equals(&Some(text.clone())), " ", Box2::new(jvm::JString::from("b")).equals(&Some(text)), " ",
+        Pair::new(a(), 1).equals(&Pair::new(a(), 1))),
+    "crate" => jvm::concat!(jvm::Object::equals(&text, &jvm::v(&Crate::new(a()))), " ", Crate::new(a()).equals(&Some(text)), " ",
+        boxed.equals(&Some(jvm::v(&a()))), " ", boxed.equals(&None)),
+    "plain" => jvm::concat!(Main::of(&jvm::v(&Plain::new())), Main::of(&jvm::v(&a()))),
+    "number" => jvm::concat!("", jvm::Object::equals(&text, &jvm::v(&Box2::new(1)))),
+    "pair" => jvm::concat!("", jvm::Object::equals(&jvm::v(&Pair::new(a(), 1)), &jvm::v(&Pair::new(1, 1)))),
+    _ => Main::of(&text),
+}"##;
+    let run = |words: &[&str]| {
+        let main = format!(
+            "for word in {words:?} {{\n    jvm::system::out_println(&Main::step(&word.into()));\n}}"
+        );
+        made.runs(&[
+            (
+                "Main::of",
+                r#"Shown::from_v(o).map_or("none".into(), |s| s.shown())"#,
+            ),
+            ("Main::step", step),
+            ("Main::main", &main),
+            ("Box2::new", "Box2(Rc::new(Box2Fields { held }))"),
+            ("Box2::shown", r#"jvm::concat!("<", self.held, ">")"#),
+            (
+                "Box2::equals",
+                "o.as_ref().and_then(|o| o.downcast::<Box2<T>>()).is_some_and(|b| self.held.equals(&b.held))",
+            ),
+            ("Box2::hash_code", "7"),
+            ("Crate::new", "Crate(Rc::new(CrateFields { held }))"),
+            (
+                "Crate::equals",
+                "o.as_ref().and_then(|o| o.downcast::<Crate<T>>()).is_some_and(|b| self.held.equals(&b.held))",
+            ),
+            ("Crate::hash_code", "7"),
+            ("Plain::shown", r#""plain".into()"#),
+        ])
+    };
+    assert_eq!(
+        run(&["same", "crate", "plain"]),
+        "true false true\nfalse false false false\nplainnone\n"
+    );
+    for (word, what) in [
+        ("number", "Main$Box with other type arguments"),
+        ("pair", "Main$Pair with other type arguments"),
+        (
+            "shown",
+            "an object of a class with type parameters as Main$Shown",
+        ),
+    ] {
+        let printed = run(&[word]);
+        let reason = format!("{what} is outside rustport's JVM runtime");
+        assert!(printed.contains(&reason), "{word}: {printed}");
+        assert!(!printed.contains("false"), "{word}: {printed}");
+    }
+}
+
+/// The `equals` that an editor writes for a class with type parameters.
+#[test]
+fn a_generic_class_is_cast_to_after_its_class_is_known() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static class Box<T> {
+        final T held;
+        Box(T held) { this.held = held; }
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            Box<?> box = (Box<?>) o;
+            return Objects.equals(held, box.held);
+        }
+        @Override public int hashCode() { return Objects.hash(held); }
+    }
+    static class Crate<T> {
+        final T held;
+        Crate(T held) { this.held = held; }
+        @Override public boolean equals(Object o) {
+            if (o == null || getClass() != o.getClass()) return false;
+            return Objects.equals(held, ((Crate<?>) o).held);
+        }
+        @Override public int hashCode() { return 1; }
+    }
+    static String step(String word) {
+        Box<String> box = new Box<>("a");
+        return switch (word) {
+            case "same" -> box.equals(new Box<>("a")) + " " + box.equals(new Box<>("b")) + " " + box.equals(box) + " " + new Box<String>(null).equals(new Box<String>(null));
+            case "other" -> box.equals(new Crate<>("a")) + " " + new Crate<>("a").equals(box) + " " + box.equals("a") + " " + box.equals(null);
+            default -> "" + new Box<String>(null).equals(new Box<Integer>(null));
+        };
+    }
+    public static void main(String[] args) {
+        for (String word : args) System.out.println(step(word));
+    }
+}
+"#,
+    );
+    let of_class = |name: &str| {
+        format!(
+            "let Some(o) = o else {{ return false }};\nif jvm::Object::class_name(self) != jvm::Object::class_name(o) {{ return false; }}\nlet b = o.downcast::<{name}<T>>().unwrap();\nself.held.equals(&b.held)"
+        )
+    };
+    let step = r##"let text = |s: &str| Some(jvm::JString::from(s));
+let boxed = Box2::new(text("a"));
+let v = |x: &Box2<Option<jvm::JString>>| Some(jvm::v(x));
+match word.to_string().as_str() {
+    "same" => jvm::concat!(boxed.equals(&v(&Box2::new(text("a")))), " ", boxed.equals(&v(&Box2::new(text("b")))), " ",
+        boxed.equals(&v(&boxed)), " ", Box2::new(None::<jvm::JString>).equals(&v(&Box2::new(None)))),
+    "other" => jvm::concat!(boxed.equals(&Some(jvm::v(&Crate::new(text("a"))))), " ", Crate::new(text("a")).equals(&v(&boxed)), " ",
+        boxed.equals(&Some(jvm::v("a"))), " ", boxed.equals(&None)),
+    _ => jvm::concat!("", Box2::new(None::<jvm::JString>).equals(&Some(jvm::v(&Box2::new(None::<i32>))))),
+}"##;
+    let run = |words: &[&str]| {
+        let main = format!(
+            "for word in {words:?} {{\n    jvm::system::out_println(&Main::step(&word.into()));\n}}"
+        );
+        made.runs(&[
+            ("Main::step", step),
+            ("Main::main", &main),
+            ("Box2::new", "Box2(Rc::new(Box2Fields { held }))"),
+            ("Box2::equals", &of_class("Box2")),
+            ("Box2::hash_code", "jvm::hash!(self.held)"),
+            ("Crate::new", "Crate(Rc::new(CrateFields { held }))"),
+            ("Crate::equals", &of_class("Crate")),
+            ("Crate::hash_code", "1"),
+        ])
+    };
+    assert_eq!(
+        run(&["same", "other"]),
+        "true false true true\nfalse false false false\n"
+    );
+    let printed = run(&["null"]);
+    let reason = "Main$Box with other type arguments is outside rustport's JVM runtime";
+    assert!(printed.contains(reason), "{printed}");
+}
+
+/// Outside of a family of classes that Java hands an object or a variable to
+/// without a word: those come before the constructor.
+#[test]
+fn an_object_seen_early_with_one_around_it_is_told() {
+    let made = Made::from(
+        r#"
+public class Main {
+    String all = "";
+    class Item {
+        Item() { all += name(); }
+        String name() { return "item"; }
+    }
+    class Named extends Item {
+        String name() { return "named"; }
+    }
+    public static void main(String[] args) {
+        Main main = new Main();
+        main.new Named();
+        System.out.println(main.all);
+    }
+}
+"#,
+    );
+    assert_eq!(
+        made.stops(),
+        [
+            "Main.java:5: a constructor that uses the object it makes, in a class with others below it that has an object or a variable around it (Main.Item)"
+        ]
+    );
+}
+
+/// The collections of the runtime under the classes of a program: a
+/// `Comparator` and an `Iterable` of its own, functions in a `Deque`, and
+/// the methods of the JDK with more than one name in Rust.
+#[test]
+fn a_program_with_collections_runs() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+import java.util.function.*;
+public class Main {
+    record Item(String name, int price, List<String> tags) {
+        Item { tags = List.copyOf(tags); }
+        boolean has(String tag) { return tags.contains(tag); }
+    }
+    static class ByPrice implements Comparator<Item> {
+        int asked;
+        @Override public int compare(Item a, Item b) { asked++; return Integer.compare(a.price(), b.price()); }
+    }
+    static class Shop implements Iterable<Item> {
+        private final Map<String, List<Item>> byTag = new TreeMap<>();
+        private final List<Item> all = new ArrayList<>();
+        private static int shops;
+        final int id = ++shops;
+        Shop add(Item item) {
+            all.add(item);
+            for (String tag : item.tags()) byTag.computeIfAbsent(tag, k -> new ArrayList<>()).add(item);
+            return this;
+        }
+        @Override public Iterator<Item> iterator() { return all.iterator(); }
+        Optional<Item> cheapest(Predicate<Item> wanted) {
+            Item best = null;
+            for (Item i : this) if (wanted.test(i) && (best == null || i.price() < best.price())) best = i;
+            return Optional.ofNullable(best);
+        }
+        Map<String, Integer> totals() {
+            Map<String, Integer> totals = new LinkedHashMap<>();
+            byTag.forEach((tag, items) -> { for (Item i : items) totals.merge(tag, i.price(), Integer::sum); });
+            return totals;
+        }
+        List<Item> sorted(Comparator<? super Item> by) {
+            List<Item> copy = new ArrayList<>(all);
+            copy.sort(by);
+            return copy;
+        }
+    }
+    static class Undo {
+        private final Deque<Runnable> steps = new ArrayDeque<>();
+        void push(Runnable r) { steps.push(r); }
+        boolean pop() {
+            if (steps.isEmpty()) return false;
+            steps.pop().run();
+            return true;
+        }
+    }
+    static <K, V extends Comparable<V>> K top(Map<K, V> map) {
+        K best = null;
+        V most = null;
+        for (Map.Entry<K, V> e : map.entrySet())
+            if (most == null || e.getValue().compareTo(most) > 0) { best = e.getKey(); most = e.getValue(); }
+        return best;
+    }
+    static String names(Collection<Item> items) {
+        StringBuilder out = new StringBuilder("[");
+        for (Item i : items) out.append(out.length() > 1 ? "," : "").append(i.name());
+        return out.append("]").toString();
+    }
+    public static void main(String[] args) {
+        Shop shop = new Shop();
+        shop.add(new Item("pen", 3, List.of("desk", "small"))).add(new Item("lamp", 20, List.of("desk")))
+            .add(new Item("pin", 1, List.of("small"))).add(new Item("cup", 3, new ArrayList<>()));
+        ByPrice by = new ByPrice();
+        System.out.println(names(shop.sorted(by)) + (by.asked > 2) + names(shop.sorted(by.reversed())));
+        System.out.println(names(shop.sorted(Comparator.comparing(Item::name))) + names(shop.sorted(by.thenComparing((a, b) -> b.name().compareTo(a.name())))));
+        System.out.println(shop.totals() + " " + top(shop.totals()) + " " + top(new HashMap<String, Integer>()));
+        System.out.println(shop.cheapest(i -> i.has("desk")).map(Item::name).orElse("none") + shop.cheapest(i -> i.price() > 99).isPresent() + shop.id);
+        Undo undo = new Undo();
+        List<Integer> log = new ArrayList<>(List.of(1, 2, 3));
+        undo.push(() -> log.add(0, 9));
+        undo.push(log::clear);
+        System.out.println(log + " " + undo.pop() + log + undo.pop() + log + undo.pop());
+        List<Integer> nums = new ArrayList<>(List.of(3, 1, 2));
+        nums.remove(0);
+        nums.remove(Integer.valueOf(2));
+        System.out.println(nums + " " + shop.cheapest(i -> false).orElse(null) + " " + new Random(42L).nextInt(100));
+        Set<Item> seen = new HashSet<>();
+        System.out.println(seen.add(new Item("a", 1, List.of("x"))) + "" + seen.add(new Item("a", 1, List.of("x"))) + seen.size() + new Item("a", 1, List.of("x")));
+    }
+}
+"#,
+    );
+    assert_eq!(
+        made.slot("Main::main").hints[1..],
+        [
+            "`remove` of a list with an `int` takes a place: `remove_at(i)`. With an object, an `Integer` too, it is `remove(&x)`.",
+            "`orElse(null)` is `into_option()`.",
+        ]
+    );
+    assert_eq!(made.slot("Shop::totals").hints, [] as [&str; 0]);
+    let printed = made.runs(&[
+        (
+            "Main::top",
+            r#"let (mut best, mut most): (Option<K>, Option<V>) = (None, None);
+for e in &map.entry_set() {
+    let value = e.get_value();
+    if most.as_ref().is_none_or(|most| value.compare_to(most).unwrap() > 0) {
+        best = Some(e.get_key());
+        most = Some(value);
+    }
+}
+best"#,
+        ),
+        (
+            "Main::names",
+            r#"let out = jvm::StringBuilder::from_text("[");
+for i in items { out.append(if out.length() > 1 { "," } else { "" }).append(&i.name()); }
+out.append("]").to_jstring()"#,
+        ),
+        (
+            "Main::main",
+            r#"let item = |name: &str, price, tags: &[&str]| Item::new(name.into(), price, jvm::List::of(tags.iter().map(|t| jvm::JString::from(*t))));
+let shop = Shop::new();
+shop.add(&item("pen", 3, &["desk", "small"])).add(&item("lamp", 20, &["desk"])).add(&item("pin", 1, &["small"])).add(&item("cup", 3, &[]));
+let by = ByPrice::new();
+let price: jvm::Comparator<Item> = by.clone().into();
+jvm::system::out_println(&jvm::concat!(Main::names(&shop.sorted(&price).into()), by.asked.get() > 2, Main::names(&shop.sorted(&price.reversed()).into())));
+let name = jvm::Comparator::comparing(|i: Item| Ok(i.name()));
+let back = jvm::Comparator::new(|a: Item, b: Item| Ok(b.name().compare_to(&a.name())));
+jvm::system::out_println(&jvm::concat!(Main::names(&shop.sorted(&name).into()), Main::names(&shop.sorted(&price.then_comparing(&back)).into())));
+jvm::system::out_println(&jvm::concat!(shop.totals(), " ", Main::top(&shop.totals()), " ", Main::top(&jvm::HashMap::new::<jvm::JString, i32>())));
+let desk: jvm::Func1<Item, bool> = Rc::new(|i: Item| Ok(i.has(&"desk".into())));
+let dear: jvm::Func1<Item, bool> = Rc::new(|i: Item| Ok(i.price() > 99));
+jvm::system::out_println(&jvm::concat!(shop.cheapest(&desk).map(|i| Ok(i.name())).or_throw().or_else("none".into()), shop.cheapest(&dear).is_present(), shop.id));
+let undo = Undo::new();
+let log = jvm::ArrayList::from(&jvm::List::of([1, 2, 3]));
+let (one, two) = (log.clone(), log.clone());
+undo.push(&(Rc::new(move || one.add_at(0, 9)) as jvm::Func0<()>));
+undo.push(&(Rc::new(move || { two.clear(); Ok(()) }) as jvm::Func0<()>));
+jvm::system::out_println(&jvm::concat!(log, " ", undo.pop(), log, undo.pop(), log, undo.pop()));
+let nums = jvm::ArrayList::from(&jvm::List::of([3, 1, 2]));
+nums.remove_at(0).or_throw();
+nums.remove(&2);
+let none: jvm::Func1<Item, bool> = Rc::new(|_| Ok(false));
+jvm::system::out_println(&jvm::concat!(nums, " ", shop.cheapest(&none).into_option(), " ", jvm::Random::new(42).next_int_below(100).or_throw()));
+let seen = jvm::HashSet::new();
+let a = || item("a", 1, &["x"]);
+jvm::system::out_println(&jvm::concat!(seen.add(a()), "", seen.add(a()), seen.size(), a()));"#,
+        ),
+        (
+            "Item::new",
+            r#"Item { name, price, tags: jvm::List::copy_of(&tags) }"#,
+        ),
+        (
+            "Item::has",
+            r#"self.tags.contains(tag)"#,
+        ),
+        (
+            "ByPrice::compare",
+            r#"self.asked.set(self.asked.get() + 1);
+a.price().cmp(&b.price()) as i32"#,
+        ),
+        (
+            "Shop::new",
+            r#"Shop::set_shops(Shop::shops() + 1);
+Shop(Rc::new(ShopFields { by_tag: jvm::TreeMap::new().into(), all: jvm::ArrayList::new(), id: Shop::shops() }))"#,
+        ),
+        (
+            "Shop::add",
+            r#"self.all.add(item.clone());
+for tag in &item.tags() {
+    self.by_tag.compute_if_absent(tag, |_| Ok(jvm::ArrayList::new())).or_throw().add(item.clone());
+}
+self.clone()"#,
+        ),
+        (
+            "Shop::iterator",
+            r#"self.all.iterator()"#,
+        ),
+        (
+            "Shop::cheapest",
+            r#"let mut best: Option<Item> = None;
+for i in self.iterator() {
+    if wanted(i.clone()).or_throw() && best.as_ref().is_none_or(|best| i.price() < best.price()) {
+        best = Some(i);
+    }
+}
+jvm::Optional::of_nullable(best)"#,
+        ),
+        (
+            "Shop::totals",
+            r#"let totals = jvm::LinkedHashMap::new();
+self.by_tag.for_each(|tag, items| {
+    for i in &items { totals.merge(tag.clone(), i.price(), |a, b| Ok(a + b)).or_throw(); }
+    Ok(())
+}).or_throw();
+totals"#,
+        ),
+        (
+            "Shop::sorted",
+            r#"let copy = jvm::ArrayList::from(&self.all);
+copy.sort(by);
+copy"#,
+        ),
+        (
+            "Undo::new",
+            r#"Undo(Rc::new(UndoFields { steps: jvm::ArrayDeque::new() }))"#,
+        ),
+        (
+            "Undo::push",
+            r#"self.steps.push(r.clone());"#,
+        ),
+        (
+            "Undo::pop",
+            r#"if self.steps.is_empty() { return false; }
+self.steps.pop().or_throw()().or_throw();
+true"#,
+        ),
+    ]);
+    assert_eq!(
+        printed,
+        "[pin,pen,cup,lamp]true[lamp,pen,cup,pin]\n[cup,lamp,pen,pin][pin,pen,cup,lamp]\n{desk=23, small=4} desk null\npenfalse1\n[1, 2, 3] true[]true[9]false\n[1] null 30\ntruefalse1Item[name=a, price=1, tags=[x]]\n"
+    );
+}
+
 /// The places of an array are empty before they are filled, so sorting it
 /// hands null to `compareTo`: `Comparable<Pair?>` is still its own type.
 #[test]
@@ -2738,6 +3697,24 @@ jvm::system::out_println(&text);"#,
     assert_eq!(printed, "1234\n");
 }
 
+/// A member of the JDK that the front end gives no place for is not passed
+/// over.
+#[test]
+fn a_member_without_a_place_stops_too() {
+    let mut made = Made::from(
+        "import java.util.*;\npublic class Main {\n    public static void main(String[] args) {\n        System.out.println(\n            Math.sin(1));\n    }\n}\n",
+    );
+    assert_eq!(
+        made.stops(),
+        ["Main.java:5: the JVM runtime has no java.lang.Math.sin(double)"]
+    );
+    made.program.library_uses.clear();
+    assert_eq!(
+        made.stops(),
+        ["Main.java:2: the JVM runtime has no java.lang.Math.sin(double)"]
+    );
+}
+
 /// What the rules or the runtime cannot do stops the conversion, each with its
 /// reason and place.
 #[test]
@@ -2768,7 +3745,6 @@ fn what_cannot_be_written_stops_with_its_place() {
             "Main.java:10: regular expression outside the v1 range: made at run time",
             "Main.java:8: the JVM runtime has no String.split with the pattern \" +\"",
             "Main.java:9: the JVM runtime has no String.split with the pattern \"a|b\"",
-            "Main.java:10: String.split with a pattern that is no literal",
         ],
     );
     // The last bit of these is not known to be Java's.
@@ -2778,6 +3754,178 @@ fn what_cannot_be_written_stops_with_its_place() {
             "Main.java:3: the JVM runtime has no java.lang.Math.sin(double)",
             "Main.java:4: the JVM runtime has no java.lang.Math.exp(double)",
             "Main.java:4: the JVM runtime has no java.lang.Math.log(double)",
+        ],
+    );
+    // The runtime has one type for every list, and Java asks for the class.
+    stops(
+        r#"    static class Stack { int size; }
+    static String of(Object o, java.util.Collection<String> c) {
+        if (o instanceof java.util.ArrayList<?> l) return "a" + l.size();
+        if (o instanceof java.util.List<?> l) return "l" + l.size();
+        if (o instanceof final java.util.Map.Entry<?, ?> e) return "e" + e.getKey();
+        if (o instanceof Stack s) return "s" + s.size;
+        Runnable none = (Runnable) () -> {};
+        none.run();
+        return "" + ((java.util.LinkedList<String>) c).size();
+    }"#,
+        &[
+            "Main.java:4: instanceof java.util.ArrayList: the JVM runtime tells List, Set and Map only",
+            "Main.java:6: instanceof java.util.Map.Entry: the JVM runtime tells List, Set and Map only",
+            "Main.java:10: a cast to java.util.LinkedList: the JVM runtime tells List, Set and Map only",
+        ],
+    );
+    // An object of the runtime has one type, and none of its interfaces.
+    stops(
+        r#"    record Pair(int a, int b) { }
+    static class Job implements Runnable { public void run() { } }
+    static void call(java.util.function.IntSupplier s) { }
+    static String of(Object o) {
+        if (o instanceof Runnable r) r.run();
+        if (o instanceof java.util.function.Supplier<?>) return "s";
+        if (o instanceof Comparable<?>) return "c";
+        if (o instanceof CharSequence) return "t";
+        if (o instanceof Number) return "n";
+        if (o instanceof Record) return "r";
+        if (o instanceof Object[]) return "a";
+        if (o instanceof int[][]) return "i";
+        ((Runnable) o).run();
+        ((java.util.function.Consumer<String>) o).accept("x");
+        return switch (o) { case Runnable r -> "r"; case String[] a -> "a"; default -> ""; };
+    }
+    static String kept(Object o) {
+        if (o instanceof int[] a) return "i" + a.length;
+        if (o instanceof Integer i) return "n" + i;
+        if (o instanceof Boolean b && b) return "b";
+        if (o instanceof String s) return s;
+        if (o instanceof StringBuilder s) return "s" + s;
+        if (o instanceof IllegalStateException e) return e.getMessage();
+        if (o instanceof Pair p) return "p" + p.a();
+        if (o instanceof Pair(int a, int b)) return "p" + a + b;
+        call((java.util.function.IntSupplier) () -> 3);
+        Runnable r = (Runnable) Main::none;
+        r = (Runnable) new Job()::run;
+        return switch (o) { case Long l when l > 3 -> "l"; case Pair p -> "p"; case char[] c -> "c"; default -> ""; };
+    }
+    static void none() { }"#,
+        &[
+            "Main.java:15: cast that Java does not check (java.util.function.Consumer<java.lang.String>)",
+            "Main.java:6: instanceof java.lang.Runnable: the JVM runtime cannot tell whether an object is one",
+            "Main.java:7: instanceof java.util.function.Supplier: the JVM runtime cannot tell whether an object is one",
+            "Main.java:8: instanceof java.lang.Comparable: the JVM runtime cannot tell whether an object is one",
+            "Main.java:9: instanceof java.lang.CharSequence: the JVM runtime cannot tell whether an object is one",
+            "Main.java:10: instanceof java.lang.Number: the JVM runtime cannot tell whether an object is one",
+            "Main.java:11: instanceof Record: the JVM runtime cannot tell whether an object is one",
+            "Main.java:12: instanceof Object[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:13: instanceof int[][]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:14: a cast to java.lang.Runnable: the JVM runtime cannot tell whether an object is one",
+            "Main.java:15: a cast to java.util.function.Consumer: the JVM runtime cannot tell whether an object is one",
+            "Main.java:16: a case of String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:16: a case of java.lang.Runnable: the JVM runtime cannot tell whether an object is one",
+        ],
+    );
+    // A cast that Java does without a look at the object is none of these.
+    stops(
+        r#"    static class Ring<T> {
+        T[] items;
+        Ring(int n) { items = (T[]) new Object[n]; }
+        T[] copy() { return (T[]) items.clone(); }
+        T[] own() { return (T[]) this.items; }
+    }
+    static class Node<K> { K key; }
+    static <K> Node<K>[] nodes(int n) { return (Node<K>[]) new Node[n]; }
+    static void of(Object o, java.util.Map<String, Object> map, Object... all) {
+        Object[] a = (Object[]) o;
+        String[] b = (String[]) map.get("a");
+        String[] c = (String[]) all[0];
+        int[][] d = (int[][]) (o);
+        Object[] e = (Object[]) made();
+        String[] f = (String[]) new java.util.ArrayList<Object>().get(0);
+        Object[] g = (Object[]) (all == null ? o : made());
+    }
+    static Object made() { return null; }
+    static void kept(Object o, String[] names, java.util.List<String> list, int[]... grid) {
+        int[] a = (int[]) o;
+        String[] b = (String[]) null;
+        Object[] c = (Object[]) names;
+        String[] d = (String[]) (names).clone();
+        String[] e = (String[]) list.toArray(new String[0]);
+        String[] f = (String[]) java.util.Arrays.copyOf(names, 1);
+        int[][] g = (int[][]) grid.clone();
+        int[] h = (int[]) grid[0];
+        String[][] deep = { names };
+        String[] i = (String[]) deep[a[0]];
+    }"#,
+        &[
+            "Main.java:9: cast that Java does not check (Main.Node<K>[])",
+            "Main.java:11: a cast to Object[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:12: a cast to String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:13: a cast to String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:14: a cast to int[][]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:15: a cast to Object[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:16: a cast to String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:17: a cast to Object[]: the JVM runtime cannot tell whether an object is one",
+        ],
+    );
+    // A pattern in a pattern asks too, unless it is of the type that is there.
+    stops(
+        r#"    record Box(Object in) { }
+    record Full(java.util.ArrayList<String> list, Runnable run, String[] names, Box box) { }
+    record Any<T>(T in) { }
+    static String of(Object o) {
+        if (o instanceof Box(java.util.ArrayList<?> a)) return "a" + a.size();
+        if (o instanceof Any<?>(final Runnable r) && r != null) return "r";
+        return switch (o) {
+            case Box(java.util.LinkedList<?> l) -> "l" + l.size();
+            case Box(String[] s) -> "s" + s.length;
+            case Full(java.util.ArrayList<String> a, var r, String[] s,
+                Box(CharSequence c)) -> "f";
+            default -> "";
+        };
+    }
+    static String kept(Object o) {
+        return switch (o) {
+            case Full(java.util.ArrayList<String> a, Runnable r, String[] s, Box(String t)) -> t;
+            case Full(var a, var r, var s, var b) -> "v";
+            case Box(Box(Integer i)) -> "i" + i;
+            case Box(java.util.List<?> l) -> "l" + l.size();
+            case Box(int[] l) -> "n" + l.length;
+            case Any<?>(Object in) -> "o" + in;
+            default -> "";
+        };
+    }"#,
+        &[
+            "Main.java:6: instanceof java.util.ArrayList: the JVM runtime tells List, Set and Map only",
+            "Main.java:7: instanceof java.lang.Runnable: the JVM runtime cannot tell whether an object is one",
+            "Main.java:9: a case of java.util.LinkedList: the JVM runtime tells List, Set and Map only",
+            "Main.java:10: a case of String[]: the JVM runtime cannot tell whether an object is one",
+            "Main.java:12: a case of java.lang.CharSequence: the JVM runtime cannot tell whether an object is one",
+        ],
+    );
+    // A cast asks what `instanceof` asks.
+    stops(
+        r#"    static int of(Object o) {
+        CharSequence c = (CharSequence) o;
+        Number n = (Number) o;
+        return ((Object) c).hashCode() + ((String) o).length() + (Integer) o;
+    }"#,
+        &[
+            "Main.java:3: a cast to java.lang.CharSequence: the JVM runtime cannot tell whether an object is one",
+            "Main.java:4: a cast to java.lang.Number: the JVM runtime cannot tell whether an object is one",
+        ],
+    );
+    // Rust ends the program where Java throws these.
+    stops(
+        r#"    static int deep(int n) {
+        try { return deep(n + 1); }
+        catch (StackOverflowError e) { return 1; }
+        catch (IllegalStateException | OutOfMemoryError e) { return 2; }
+        catch (VirtualMachineError e) { return 3; }
+        catch (Error e) { return 4; }
+    }"#,
+        &[
+            "Main.java:4: standard library function outside the v1 runtime (java.lang.StackOverflowError)",
+            "Main.java:5: standard library function outside the v1 runtime (java.lang.OutOfMemoryError)",
+            "Main.java:6: standard library function outside the v1 runtime (java.lang.VirtualMachineError)",
         ],
     );
     // What the runtime asks an exception for has one answer.
@@ -2796,13 +3944,7 @@ fn what_cannot_be_written_stops_with_its_place() {
             "Main.java:2: the class Main.Words, which has java.util.Iterator.remove only from a class below it",
         ],
     );
-    // The object is not there yet when its fields are made.
-    stops(
-        "    static class A {\n        A() { hook(); }\n        void hook() {}\n    }\n    static class B extends A {\n        @Override void hook() {}\n    }\n    static A f() { return new B(); }",
-        &[
-            "Main.java:3: a constructor that uses the object it makes, in a class with others below it (Main.A)",
-        ],
-    );
+    // Its constants have no object to hand on while their fields are made.
     stops(
         "    enum Op {\n        ADD;\n        final int at;\n        Op() { at = ordinal(); }\n    }\n    static int f() { return Op.ADD.at; }",
         &["Main.java:5: a constructor that uses the object it makes, in an enum (Main.Op)"],
@@ -2831,6 +3973,103 @@ fn what_cannot_be_written_stops_with_its_place() {
         ],
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The name of a type is the JDK's unless the program's own is what Java
+/// finds: one of the same package, one around it, or one that is imported.
+#[test]
+fn a_type_of_another_package_hides_none_of_the_jdk() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, text: &str| {
+        let path = dir.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "a/ArrayList.java",
+        "package a;\npublic class ArrayList { public static class Vector { } }\n",
+    );
+    write(
+        "a/TreeMap.java",
+        "package a;\npublic class TreeMap { boolean f(Object o) { return o instanceof ArrayList; } }\n",
+    );
+    write(
+        "b/Main.java",
+        "package b;\nimport java.util.*;\nimport a.TreeMap;\npublic class Main {\n    static class Stack { }\n    static boolean asked(Object o) {\n        return o instanceof ArrayList\n            || o instanceof Vector || o instanceof HashSet;\n    }\n    static boolean kept(Object o) {\n        return o instanceof TreeMap || o instanceof LinkedList || o instanceof Stack || o instanceof a.ArrayList;\n    }\n    public static void main(String[] args) { }\n}\n",
+    );
+    write(
+        "b/LinkedList.java",
+        "package b;\nimport a.ArrayList.*;\nclass LinkedList { boolean f(Object o) { return o instanceof Vector || o instanceof Main.Stack; } }\n",
+    );
+    write(
+        "c/Below.java",
+        "package c;\nimport a.*;\nclass Below extends a.ArrayList { boolean f(Object o) { return o instanceof Vector || o instanceof ArrayList; } }\nclass Beside { boolean f(Object o) { return o instanceof java.util.Stack; } }\n",
+    );
+    let only = "the JVM runtime tells List, Set and Map only";
+    assert_eq!(
+        Made::of(dir.path()).stops(),
+        [
+            format!("b/Main.java:7: instanceof java.util.ArrayList: {only}"),
+            format!("b/Main.java:8: instanceof java.util.HashSet: {only}"),
+            format!("b/Main.java:8: instanceof java.util.Vector: {only}"),
+            format!("c/Below.java:4: instanceof java.util.Stack: {only}"),
+        ]
+    );
+}
+
+/// The source of a class has that of the classes in it. A name there is what
+/// Java finds from the innermost one, and it is asked once.
+#[test]
+fn a_type_in_a_class_of_a_class_is_the_one_of_the_program() {
+    let made = Made::from(
+        r#"
+import java.util.*;
+import java.util.Map.Entry;
+public class Main {
+    sealed interface Expr {
+        record Num(int v) implements Expr { }
+        record Late(Expr l, Runnable r) implements Expr { }
+        default int eval() {
+            return switch (this) {
+                case Num n -> n.v();
+                case Late(Expr l, Runnable r) -> l.eval();
+            };
+        }
+    }
+    static class Table {
+        static class Entry {
+            String key = "k";
+            @Override public boolean equals(Object o) { return o instanceof Entry e && e.key.equals(key); }
+            @Override public int hashCode() { return 1; }
+        }
+        static String key(Object o) { return o instanceof Stack ? "" : ((Entry) o).key; }
+    }
+    static class Base { static class Item { } }
+    static class Low extends Base {
+        boolean is(Object o) { return o instanceof Item; }
+    }
+    static class Solver {
+        void one() { record P(int x) { boolean is(Object o) { return o instanceof P; } } } void two() { record P(int x) { boolean is(Object o) { return o instanceof P; } } }
+        Object made() {
+            return new Object() {
+                class Deep { boolean is(Object o) { return o instanceof Deep || o instanceof Vector; } }
+            };
+        }
+    }
+    static boolean after(Object o) { return o instanceof Entry; }
+    public static void main(String[] args) { }
+}
+"#,
+    );
+    let only = "the JVM runtime tells List, Set and Map only";
+    assert_eq!(
+        made.stops(),
+        [
+            format!("Main.java:21: instanceof java.util.Stack: {only}"),
+            format!("Main.java:31: instanceof java.util.Vector: {only}"),
+            format!("Main.java:35: instanceof java.util.Map.Entry: {only}"),
+        ]
+    );
 }
 
 /// Every type with others below it is an enum of all of them, and each is
@@ -2892,6 +4131,40 @@ fn static_fields_and_methods_take_time_in_proportion() {
     panic!("{took:?}");
 }
 
+/// Whether a name is always that of an array is found once: a cast of each
+/// of four times as many takes less than eight times as long.
+#[test]
+fn casts_of_arrays_take_time_in_proportion() {
+    let program = |count: usize| {
+        let body: String = (0..count)
+            .map(|i| {
+                format!(
+                    "        Object[] a{i} = names;\n        String[] b{i} = (String[]) a{i};\n"
+                )
+            })
+            .collect();
+        let source = format!(
+            "public class Main {{\n    static void f(String[] names) {{\n{body}    }}\n    public static void main(String[] args) {{ f(args); }}\n}}\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Main.java"), source).unwrap();
+        extract_java(dir.path()).unwrap()
+    };
+    let programs = [program(500), program(2000)];
+    let mut took = [f64::MAX; 2];
+    for _ in 0..5 {
+        for (program, fastest) in programs.iter().zip(&mut took) {
+            let started = Instant::now();
+            assert_eq!(skeleton::java_outside(program), []);
+            *fastest = fastest.min(started.elapsed().as_secs_f64());
+        }
+        if took[1] < 8.0 * took[0] {
+            return;
+        }
+    }
+    panic!("{took:?}");
+}
+
 /// The line beside a reason is cut where the frontend cuts it.
 #[test]
 fn a_long_line_is_shown_by_its_start() {
@@ -2913,6 +4186,71 @@ fn a_long_line_is_shown_by_its_start() {
     assert_eq!(shown, [(3, 120, true), (4, 120, true)]);
 }
 
+/// `System.in` and those that read from it or from a text are what the table
+/// says they are. The standard input is empty here.
+#[test]
+fn what_reads_the_input_runs() {
+    let made = Made::good(
+        r#"
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.io.StringReader;
+import java.util.Scanner;
+public class Main {
+    static int sum(String text) {
+        Scanner in = new Scanner(text);
+        int all = 0;
+        while (in.hasNextInt()) all += in.nextInt();
+        return all;
+    }
+    static String last(Reader from) throws IOException {
+        BufferedReader in = new BufferedReader(from, 4);
+        String last = "none";
+        for (String line = in.readLine(); line != null; line = in.readLine()) last = line;
+        return last;
+    }
+    public static void main(String[] args) throws IOException {
+        System.out.println(sum("1 20\n300 x 4") + last(new StringReader("a\nlonger")));
+        System.out.println(last(new InputStreamReader(System.in)));
+        System.out.write('w');
+        System.out.println(new char[] {'o', 'k'});
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"jvm::system::out_println(&jvm::concat!(Main::sum(&"1 20\n300 x 4".into()), Main::last(&jvm::StringReader::new("a\nlonger"))?));
+jvm::system::out_println(&Main::last(&jvm::InputStreamReader::new(jvm::system::input()))?);
+jvm::system::out().write('w' as i32);
+jvm::system::out_println_chars(&jvm::Array::from(vec!['o' as u16, 'k' as u16]));
+Ok(())"#,
+        ),
+        (
+            "Main::sum",
+            r#"let scanner = jvm::Scanner::from_text(text);
+let mut all = 0;
+while scanner.has_next_int() {
+    all += scanner.next_int().or_throw();
+}
+all"#,
+        ),
+        (
+            "Main::last",
+            r#"let reader = jvm::BufferedReader::with_size(from.clone(), 4)?;
+let mut last: jvm::JString = "none".into();
+while let Some(line) = reader.read_line()? {
+    last = line;
+}
+Ok(last)"#,
+        ),
+    ]);
+    assert_eq!(printed, "321longer\nnone\nwok\n");
+}
+
 /// The sample goes through the rules as a whole, and compiles. The runtime
 /// does not have all it needs yet: this list gets shorter as it grows.
 #[test]
@@ -2929,15 +4267,10 @@ fn the_sample_compiles_and_tells_what_the_runtime_lacks() {
     assert_eq!(
         made.stops(),
         [
-            "tabbook/BookReader.java:28: the JVM runtime has no java.io.BufferedReader.new(Reader)",
-            "tabbook/BookReader.java:28: the JVM runtime has no java.io.InputStreamReader.new(InputStream)",
-            "tabbook/BookReader.java:28: the JVM runtime has no java.lang.System.in",
             "tabbook/BookReader.java:29: the JVM runtime has no java.nio.file.Files.newBufferedReader(Path)",
             "tabbook/BookReader.java:29: the JVM runtime has no java.nio.file.Path.of(String,String[])",
-            "tabbook/BookReader.java:32: the JVM runtime has no java.io.BufferedReader.readLine()",
             "tabbook/BookReader.java:52: the JVM runtime has no String.split with the pattern \"\\\\s+\"",
             "tabbook/Main.java:45: the JVM runtime has no java.nio.file.Files.writeString(Path,CharSequence,OpenOption[])",
-            "tabbook/Main.java:48: the JVM runtime has no java.util.Collection.stream()",
             "tabbook/Main.java:49: the JVM runtime has no java.util.stream.Stream.filter(Predicate)",
             "tabbook/Main.java:50: the JVM runtime has no java.util.stream.Stream.map(Function)",
             "tabbook/Main.java:51: the JVM runtime has no java.util.stream.Collectors.joining(CharSequence)",
