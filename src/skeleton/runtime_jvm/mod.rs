@@ -283,8 +283,8 @@ pub use writer::Writer;
 
 /// Stops the program where the JDK goes on with an answer this runtime does
 /// not know. A panic, not an exception: the program must not catch it and
-/// go on with something else.
-fn unsupported(what: &str) -> ! {
+/// go on with something else. The rules write calls of it into the program.
+pub(crate) fn unsupported(what: &str) -> ! {
     panic!("{what} is outside rustport's JVM runtime");
 }
 
