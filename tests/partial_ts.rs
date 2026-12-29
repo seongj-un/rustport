@@ -136,8 +136,9 @@ fn timed(times: f64, more: f64, mut measure: impl FnMut() -> Vec<f64>) -> Vec<f6
 /// core is third depends on the machine (issue #123): `similarity`, or
 /// `distance` it calls. The boundary costs a call of `similarity` 1.66 µs
 /// (its values and strings counted), about what the call takes: timed
-/// below that (0.5 µs on a fast machine) its score is no gain, and only
-/// then may a function outside the core be third.
+/// below that (0.5 µs on a fast machine), or above it by less than the
+/// profile can tell, its score is no gain, and only then may a function
+/// outside the core be third.
 #[test]
 fn suggest_puts_the_ts_core_in_the_top_three() {
     let dir = tempfile::tempdir().unwrap();
@@ -154,9 +155,13 @@ fn suggest_puts_the_ts_core_in_the_top_three() {
     assert!(top.contains(&"matchcore.ts:matchAll"), "{top:?}");
     assert!(top.contains(&"matchcore.ts:rank"), "{top:?}");
     let similarity = entry(&report, "matchcore.ts:similarity");
+    // Its time is some 500 samples of 100 µs, which are off by about the
+    // root of their number, 4%. A CI run timed 1.667 µs a call and gave it
+    // a score of 0.1 ms of 51 ms, behind a function outside the core.
+    let total = similarity["profile"]["total_s"].as_f64().unwrap();
+    let score = similarity["score_s"].as_f64().unwrap();
     assert!(
-        top.iter().all(|id| id.starts_with("matchcore.ts:"))
-            || similarity["score_s"].as_f64().unwrap() <= 0.0,
+        top.iter().all(|id| id.starts_with("matchcore.ts:")) || score <= 0.04 * total,
         "{top:?} {similarity}"
     );
     // Not because the boundary is counted too high.
@@ -1644,6 +1649,472 @@ fn ts_facts_read_an_import_next_to_a_type_of_its_name() {
             [("lib.ts:load", &["fs".to_string()][..])],
             "{text}"
         );
+    }
+}
+
+/// The reason codes `suggest` gives each of `names`, functions of
+/// `core.ts`.
+fn core_codes(report: &Value, names: &[&str]) -> Vec<(String, Vec<String>)> {
+    names
+        .iter()
+        .map(|name| {
+            let e = entry(report, &format!("core.ts:{name}"));
+            (name.to_string(), codes(e))
+        })
+        .collect()
+}
+
+/// Issue #353: a name of an outside module that another file of the
+/// project passes on is a use of that module, as the import of it is:
+/// `export { readFileSync } from "node:fs"`, an import exported again,
+/// `export *`, each through a second file or through the file's namespace
+/// too. Such a name was a global of its own name (`readFileSync`), which
+/// no rule of `suggest` leaves a function out for, and no core can write
+/// a function that reads a file or the home folder. What a core can write
+/// of `node:path` (`join`, not `resolve`) stays as it was when it is
+/// passed on, and a function that imports an outside module itself is
+/// left out as before. A file that passes two outside modules on whole
+/// (`both.ts`) does not say which of them a name is from: the name is of
+/// both, unless one of them makes it a name a core can write.
+#[test]
+fn ts_facts_follow_an_outside_name_another_file_passes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("passed");
+    let src = project.join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("handed.ts"),
+        r#"import { appendFileSync } from "node:fs";
+export { readFileSync } from "node:fs";
+export { homedir as home } from "node:os";
+export { join, resolve as joinAll } from "node:path";
+export * as nodePath from "node:path";
+export * from "node:url";
+export { appendFileSync };
+"#,
+    );
+    write(
+        &src.join("again.ts"),
+        r#"export { readFileSync as read } from "./handed.ts";
+export * from "./handed.ts";
+"#,
+    );
+    write(
+        &src.join("both.ts"),
+        r#"export * from "node:url";
+export * from "node:path";
+"#,
+    );
+    write(
+        &src.join("core.ts"),
+        r#"import { readFileSync as directRead } from "node:fs";
+import { fileURLToPath as againUrl, home as againHome, read } from "./again.ts";
+import { fileURLToPath as eitherUrl, join as eitherJoin, resolve as eitherResolve } from "./both.ts";
+import { appendFileSync, fileURLToPath, home, join, joinAll, nodePath, readFileSync } from "./handed.ts";
+import * as handed from "./handed.ts";
+
+export function load(name: string): string { return readFileSync(name, "utf8"); }
+export function renamed(n: number): string { return home() + String(n); }
+export function exportedLater(name: string): number { appendFileSync(name, ""); return 1; }
+export function throughNamespace(name: string): string { return handed.readFileSync(name, "utf8"); }
+export function twoSteps(name: string): string { return read(name, "utf8"); }
+export function throughStar(n: number): string { return againHome() + String(n); }
+export function outsideStar(u: string): string { return fileURLToPath(u); }
+export function twoStars(u: string): string { return againUrl(u); }
+export function eitherStar(u: string): string { return eitherUrl(u); }
+export function eitherStarResolved(a: string): string { return eitherResolve(a); }
+export function eitherStarJoined(a: string): string { return eitherJoin(a, "x"); }
+export function resolved(a: string): string { return joinAll(a, "x"); }
+export function namespaceResolved(a: string): string { return nodePath.resolve(a); }
+export function direct(name: string): string { return directRead(name, "utf8"); }
+export function joined(a: string): string { return join(a, "x"); }
+export function namespaceJoined(a: string): string { return nodePath.join(a, "x"); }
+export function plain(n: number): number { return n + 1; }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let external = |name: &str| {
+        let id = format!("core.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        f.unwrap_or_else(|| panic!("{id}")).external.join(",")
+    };
+    for (name, modules) in [
+        ("load", "fs"),
+        ("renamed", "os"),
+        ("exportedLater", "fs"),
+        ("throughNamespace", "fs"),
+        ("twoSteps", "fs"),
+        ("throughStar", "os"),
+        ("outsideStar", "url"),
+        ("twoStars", "url"),
+        ("eitherStar", "path,url"),
+        ("eitherStarResolved", "path,url"),
+        ("eitherStarJoined", ""),
+        ("resolved", "path"),
+        ("namespaceResolved", "path"),
+        ("direct", "fs"),
+        ("joined", ""),
+        ("namespaceJoined", ""),
+        ("plain", ""),
+    ] {
+        assert_eq!(external(name), modules, "{name}");
+    }
+
+    // So `suggest` leaves them out, each for its module.
+    let report = suggest(&project, dir.path());
+    let has = |code: &str, names: &[&str]| {
+        for (name, found) in core_codes(&report, names) {
+            assert!(found.iter().any(|c| c == code), "{name}: {found:?}");
+        }
+    };
+    has(
+        "io",
+        &[
+            "load",
+            "renamed",
+            "exportedLater",
+            "throughNamespace",
+            "twoSteps",
+            "throughStar",
+            "direct",
+        ],
+    );
+    has(
+        "framework",
+        &[
+            "outsideStar",
+            "twoStars",
+            "eitherStar",
+            "eitherStarResolved",
+            "resolved",
+            "namespaceResolved",
+        ],
+    );
+    let kept = ["eitherStarJoined", "joined", "namespaceJoined", "plain"];
+    for (name, found) in core_codes(&report, &kept) {
+        assert!(
+            !found.iter().any(|c| c == "io" || c == "framework"),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+/// A name is followed through eight imports and re-exports (`MAX_PASSED_ON`
+/// of `partial_facts.mjs`, issue #353), which is where the chain of a name
+/// that files pass on in a circle ends too. `c8.ts` passes `readFileSync`
+/// on from `node:fs` and each file before it from the next: the import
+/// from `c2.ts` is the first of eight steps and reaches the module, the
+/// one from `c1.ts` would need a ninth and stays what such a name was
+/// before, a global of its own name.
+#[test]
+fn ts_facts_follow_a_passed_on_name_through_eight_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    for n in 1..=8 {
+        let from = match n {
+            8 => "node:fs".to_string(),
+            _ => format!("./c{}.ts", n + 1),
+        };
+        write(
+            &src.join(format!("c{n}.ts")),
+            &format!("export {{ readFileSync }} from \"{from}\";\n"),
+        );
+    }
+    write(
+        &src.join("circle.ts"),
+        "export { readFileSync } from \"./around.ts\";\n",
+    );
+    write(
+        &src.join("around.ts"),
+        "export { readFileSync } from \"./circle.ts\";\n",
+    );
+    write(
+        &src.join("core.ts"),
+        r#"import { readFileSync as eightSteps } from "./c2.ts";
+import { readFileSync as nineSteps } from "./c1.ts";
+import { readFileSync as inCircle } from "./circle.ts";
+
+export function atTheEnd(name: string): string { return eightSteps(name, "utf8"); }
+export function pastTheEnd(name: string): string { return nineSteps(name, "utf8"); }
+export function around(name: string): string { return inCircle(name, "utf8"); }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<(&str, String, String)> = facts
+        .facts
+        .functions
+        .iter()
+        .map(|f| (f.id.as_str(), f.external.join(","), f.builtins.join(",")))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("core.ts:atTheEnd", "fs".to_string(), String::new()),
+            ("core.ts:pastTheEnd", String::new(), "nineSteps".to_string()),
+            ("core.ts:around", String::new(), "inCircle".to_string()),
+        ]
+    );
+}
+
+/// Issue #353: what the initializer of a module binding needs of an
+/// outside module counts for the functions that read the binding, as the
+/// globals in it do (`process.cwd()`). The reader `p === home` beside
+/// `export const home = homedir()` named no outside module, and a core
+/// that holds `home` has to compute it, which none can: the runtime of a
+/// core reads no home folder and no file.
+///
+/// Only two kinds of reader came through that way. Any other use of a
+/// binding set by a call lets the value out and is a `state` write
+/// already (`home + "/x"`, `home.length`): what is left is a reader that
+/// only compares the binding, and a binding whose initializer makes a
+/// primitive around the call (a template, `+`, `String(..)`,
+/// `Number(..)`). A binding set with what a core can write of `node:path`
+/// (`join`, `basename`, `path.posix`, `path.sep`) stays in reach, and so
+/// does one that only another binding of that kind leads to.
+#[test]
+fn ts_facts_count_the_outside_modules_of_an_initializer_for_its_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("initial");
+    let src = project.join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("handed.ts"),
+        r#"export { homedir as home } from "node:os";
+export { join } from "node:path";
+"#,
+    );
+    write(
+        &src.join("consts.ts"),
+        r#"import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import path, { basename, join, relative, resolve } from "node:path";
+import { home as handedHome, join as handedJoin } from "./handed.ts";
+import * as handed from "./handed.ts";
+
+export const home = homedir();
+export const abs = resolve("data");
+export const dataFile = join("data", "names.txt");
+export const homeText = `${homedir()}/.config`;
+export const limit = Number(readFileSync("limit.txt", "utf8"));
+export const relText = String(relative("a", "b"));
+export const winText = `${path.win32.join("a", "b")}`;
+export const joinedText = `${join("data", "names")}.txt`;
+export const baseText = basename("a/b.txt") + "!";
+export const posixText = `${path.posix.join("a", "b")}${path.sep}`;
+export const viaHome = `${homeText}/more`;
+export const viaJoin = `${joinedText}.bak`;
+export const handedText = `${handedHome()}/x`;
+export const namespaceText = `${handed.home()}/y`;
+export const handedJoinText = `${handedJoin("a", "b")}${handed.join("c", "d")}`;
+"#,
+    );
+    write(
+        &src.join("core.ts"),
+        r#"import {
+  abs, baseText, dataFile, handedJoinText, handedText, home, homeText, joinedText, limit, namespaceText, posixText,
+  relText, viaHome, viaJoin, winText,
+} from "./consts.ts";
+import * as consts from "./consts.ts";
+
+export function sameHome(p: string): boolean { return p === home; }
+export function sameAbs(p: string): boolean { return p === abs; }
+export function sameDataFile(p: string): boolean { return p === dataFile; }
+export function useHomeText(n: number): string { return homeText + String(n); }
+export function useLimit(n: number): number { return limit + n; }
+export function useRelText(n: number): string { return relText + String(n); }
+export function useWinText(n: number): string { return winText + String(n); }
+export function useJoinedText(n: number): string { return joinedText + String(n); }
+export function useBaseText(n: number): string { return baseText + String(n); }
+export function usePosixText(n: number): string { return posixText + String(n); }
+export function useViaHome(n: number): string { return viaHome + String(n); }
+export function useViaJoin(n: number): string { return viaJoin + String(n); }
+export function useHandedText(n: number): string { return handedText + String(n); }
+export function useNamespaceText(n: number): string { return namespaceText + String(n); }
+export function useHandedJoinText(n: number): string { return handedJoinText + String(n); }
+export function throughNamespace(n: number): string { return consts.homeText + String(n); }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        f.unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, modules) in [
+        ("sameHome", "os"),
+        ("sameAbs", "path"),
+        ("sameDataFile", ""),
+        ("useHomeText", "os"),
+        ("useLimit", "fs"),
+        ("useRelText", "path"),
+        ("useWinText", "path"),
+        ("useJoinedText", ""),
+        ("useBaseText", ""),
+        ("usePosixText", ""),
+        ("useViaHome", "os"),
+        ("useViaJoin", ""),
+        ("useHandedText", "os"),
+        ("useNamespaceText", "os"),
+        ("useHandedJoinText", ""),
+        ("throughNamespace", "os"),
+    ] {
+        let f = function(name);
+        assert_eq!(f.external.join(","), modules, "{name}");
+        // Nothing else of the facts leaves the function out: it reads the
+        // binding and changes nothing.
+        assert_eq!(f.reads_state.len(), 1, "{name}: {:?}", f.reads_state);
+        assert!(f.writes_state.is_empty(), "{name}: {:?}", f.writes_state);
+        assert!(
+            f.reads_changing_state.is_empty(),
+            "{name}: {:?}",
+            f.reads_changing_state
+        );
+    }
+
+    // So `suggest` leaves the readers out, each for its module.
+    let report = suggest(&project, dir.path());
+    let has = |code: &str, names: &[&str]| {
+        for (name, found) in core_codes(&report, names) {
+            assert!(found.iter().any(|c| c == code), "{name}: {found:?}");
+        }
+    };
+    has(
+        "io",
+        &[
+            "sameHome",
+            "useHomeText",
+            "useLimit",
+            "useViaHome",
+            "useHandedText",
+            "useNamespaceText",
+            "throughNamespace",
+        ],
+    );
+    has("framework", &["sameAbs", "useRelText", "useWinText"]);
+    let kept = [
+        "sameDataFile",
+        "useJoinedText",
+        "useBaseText",
+        "usePosixText",
+        "useViaJoin",
+        "useHandedJoinText",
+    ];
+    for (name, found) in core_codes(&report, &kept) {
+        assert!(
+            !found.iter().any(|c| c == "io" || c == "framework"),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+/// Issue #353: `partial_facts.mjs` takes a core to be able to write these
+/// members of `node:path` and nothing else of an outside module. That
+/// list is the script's own, in JavaScript, so it is held here against
+/// what a request of a TypeScript core lists (the runtime's outline
+/// without the names the crate check refuses): each `path_` function says
+/// in the first line of its documentation which member it is. A member
+/// the runtime gains, or one the check starts to refuse, fails here until
+/// the script follows.
+#[test]
+fn the_path_members_a_ts_core_can_write_are_the_ones_its_requests_list() {
+    use std::collections::BTreeSet;
+
+    use rustport::crate_check::CoreRuntime;
+    use rustport::fill::prompt::{NodeUse, runtime_outline};
+    use rustport::partial::fill::prompt::runtime_for_core;
+
+    let script = fs::read_to_string(repo().join("frontends/ts/partial_facts.mjs")).unwrap();
+    // `const NAME = new Set(["a", "b"]);`
+    let set = |name: &str| -> BTreeSet<String> {
+        let start = format!("const {name} = new Set([");
+        let rest = script.split_once(start.as_str());
+        let list = rest.and_then(|(_, rest)| rest.split_once("]);"));
+        let (list, _) = list.unwrap_or_else(|| panic!("{name}"));
+        list.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect()
+    };
+    let of = |names: &[&str]| -> BTreeSet<String> {
+        let names = names.iter().copied();
+        names.map(String::from).collect()
+    };
+    let outline_of = |source: &str| runtime_outline("", "", NodeUse::of(std::iter::once(source)));
+    // The members of `node:path` the `path_` functions of an outline are.
+    let members_of = |outline: &str| -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut first_doc: Option<&str> = None;
+        for line in outline.lines() {
+            if let Some(doc) = line.strip_prefix("///") {
+                if first_doc.is_none() {
+                    first_doc = Some(doc);
+                }
+                continue;
+            }
+            if line.starts_with("pub fn path_") {
+                let member = first_doc
+                    .and_then(|doc| doc.trim_start().strip_prefix("`path."))
+                    .and_then(|rest| rest.split_once('('))
+                    .unwrap_or_else(|| panic!("{line}: {first_doc:?}"))
+                    .0;
+                found.insert(member.to_string());
+            }
+            first_doc = None;
+        }
+        found
+    };
+
+    let whole = outline_of("import path from \"node:path\";\n");
+    let shown = runtime_for_core(&whole, CoreRuntime::Js);
+    let listed = members_of(&shown);
+    let refused: BTreeSet<String> = members_of(&whole).difference(&listed).cloned().collect();
+    assert_eq!(refused, of(&["relative", "resolve"]));
+    // The values the runtime states and has no function for.
+    let values = of(&["delimiter", "sep"]);
+    for value in &values {
+        let stated = format!("`path.{value}` is ");
+        assert!(shown.contains(&stated), "{stated}:\n{shown}");
+    }
+    let members = set("CORE_PATH_MEMBERS");
+    assert_eq!(
+        members,
+        listed.union(&values).cloned().collect::<BTreeSet<String>>()
+    );
+    assert_eq!(
+        members,
+        of(&[
+            "basename",
+            "delimiter",
+            "dirname",
+            "extname",
+            "format",
+            "isAbsolute",
+            "join",
+            "normalize",
+            "parse",
+            "sep",
+        ])
+    );
+
+    // The modules: the ones whose import lists those functions, and
+    // `path.posix`, which the script reads as `path`.
+    assert!(shown.contains("`path.posix` is `path`"), "{shown}");
+    let modules = set("CORE_PATH_MODULES");
+    assert_eq!(modules, of(&["path", "path/posix"]));
+    for (module, lists) in [
+        ("node:path", true),
+        ("path", true),
+        ("node:path/posix", true),
+        ("path/posix", true),
+        ("node:path/win32", false),
+        ("node:url", false),
+    ] {
+        let outline = outline_of(&format!("import {{ join }} from \"{module}\";\n"));
+        assert_eq!(outline.contains("pub fn path_join("), lists, "{module}");
+        let bare = module.strip_prefix("node:").unwrap_or(module);
+        assert_eq!(modules.contains(bare), lists, "{module}");
     }
 }
 
@@ -5883,6 +6354,350 @@ fn ts_facts_of_2000_module_names_read_in_time() {
         "n=2000 {:.2}s, n=4000 {:.2}s",
         took[0],
         took[1]
+    );
+}
+
+/// What `/proc` showed of one `node` process while it ran.
+#[derive(Debug, Default)]
+struct NodeSeen {
+    /// Its command line.
+    argv: Vec<String>,
+    /// Its soft `RLIMIT_DATA` in bytes, 0 when it could not be read.
+    data_limit: u64,
+    /// The largest `VmData` read, in kB: what `RLIMIT_DATA` counts.
+    data_kb: u64,
+    /// The largest `VmHWM` read, in kB: the most that was resident.
+    resident_kb: u64,
+    /// The most threads read.
+    threads: u64,
+}
+
+/// The `node` process whose command line has `marker`, with that command
+/// line.
+fn node_with(marker: &str) -> Option<(u32, Vec<String>)> {
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let argv: Vec<String> = raw
+            .split(|byte| *byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect();
+        let node = argv
+            .first()
+            .is_some_and(|program| program == "node" || program.ends_with("/node"));
+        if node && argv.iter().any(|arg| arg.contains(marker)) {
+            return Some((pid, argv));
+        }
+    }
+    None
+}
+
+/// `VmData` and `VmHWM` in kB and `Threads` of a running process, from
+/// `/proc/<pid>/status`; `None` once it ended.
+fn status_of(pid: u32) -> Option<(u64, u64, u64)> {
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+    };
+    Some((field("VmData:")?, field("VmHWM:")?, field("Threads:")?))
+}
+
+/// The soft `RLIMIT_DATA` of a running process in bytes, from
+/// `/proc/<pid>/limits` (`Max data size  <soft>  <hard>  bytes`).
+fn data_limit_of(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/limits")).ok()?;
+    let rest = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Max data size"))?;
+    rest.split_whitespace().next()?.parse().ok()
+}
+
+/// Runs `read` and, every two milliseconds meanwhile, reads from `/proc`
+/// what the `node` it starts takes. `marker` is a text only that process
+/// has on its command line (the name of the test's own folder).
+fn watching_node<T>(marker: &str, read: impl FnOnce() -> T) -> (T, NodeSeen) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut seen = NodeSeen::default();
+            let mut pid = None;
+            while !done.load(Ordering::Relaxed) {
+                if pid.is_none()
+                    && let Some((found, argv)) = node_with(marker)
+                {
+                    pid = Some(found);
+                    seen.argv = argv;
+                    seen.data_limit = data_limit_of(found).unwrap_or(0);
+                }
+                if let Some(running) = pid {
+                    match status_of(running) {
+                        Some((data, resident, threads)) => {
+                            seen.data_kb = seen.data_kb.max(data);
+                            seen.resident_kb = seen.resident_kb.max(resident);
+                            seen.threads = seen.threads.max(threads);
+                        }
+                        None => pid = None,
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            seen
+        });
+        let out = read();
+        done.store(true, Ordering::Relaxed);
+        (out, watcher.join().unwrap())
+    })
+}
+
+/// Writes a line `cargo test` shows for a passing test too. libtest keeps
+/// what `println!` and `eprintln!` write and shows it for failures only,
+/// and CI runs without `--nocapture`.
+fn show_when_passing(line: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+/// Prints what `node` has before it reads a source: its version, V8's heap
+/// limit and, from `/proc/self`, the memory `RLIMIT_DATA` counts
+/// (`VmData`), how much is mapped writable and executable at once (the
+/// region V8 keeps for compiled code), how much is resident (`VmRSS`) and
+/// the threads.
+const NODE_AT_START: &str = r#"import { readFileSync } from 'node:fs';
+import { getHeapStatistics } from 'node:v8';
+
+const status = readFileSync('/proc/self/status', 'utf8');
+const field = (name) => Number(new RegExp(`^${name}:\\s*(\\d+)`, 'm').exec(status)[1]);
+let rwx = 0;
+for (const line of readFileSync('/proc/self/maps', 'utf8').split('\n')) {
+  const range = /^([0-9a-f]+)-([0-9a-f]+) rwxp /.exec(line);
+  if (range) rwx += parseInt(range[2], 16) - parseInt(range[1], 16);
+}
+console.log(JSON.stringify({
+  node: process.version,
+  heap_limit: getHeapStatistics().heap_size_limit,
+  data_kb: field('VmData'),
+  rwx_kb: rwx / 1024,
+  resident_kb: field('VmRSS'),
+  threads: field('Threads'),
+}));
+"#;
+
+/// Keeps every array it makes, until V8 gives the heap up.
+const NODE_FULL_HEAP: &str =
+    "const kept = [];\nfor (;;) kept.push(new Array(1 << 16).fill(kept.length));\n";
+
+/// Issue #364: `node` did not know the frontends' data limit (1 GiB,
+/// `RLIMIT_DATA`), and a CI runner ended the facts of 4000 module names
+/// with `std::bad_alloc` about once in fourteen runs. Two things were in
+/// the way. This reads both from `/proc` where the tests run (Linux counts
+/// the data limit otherwise than macOS shows memory), and the lines with
+/// the numbers are shown for a passing run too.
+///
+/// - V8 sized its heap from the machine. `read_facts` now runs `node` with
+///   a heap limit of half the frontends' limit
+///   (`frontend::node_memory_flags`).
+/// - Node 24 maps the region V8 keeps for compiled code when it starts,
+///   writable and executable but unused, and the limit counts it: on
+///   x86-64 `node` had 602 MiB of data before it read a source, 511 MiB of
+///   it that region, and the facts of 4000 names took 1018 MiB at most
+///   while 471 MiB were resident. A `node` frontend now has the region on
+///   top of the limit (`frontend::node_limits`).
+///
+/// So what `node` can fill is inside the frontends' limit: the rest of
+/// what it has at start, its heap limit and an eighth of the limit for
+/// what a frontend allocates outside the heap (on macOS the most one took
+/// in all under these options was 616 MB, about 100 MiB over its heap
+/// limit). And a heap that fills ends by Node's own report with that
+/// eighth still free, where the kernel used to refuse memory to whatever
+/// asked next.
+///
+/// Node 22 maps the region as it compiles, not at start. There the region
+/// is room outside the heap, and that it is mapped is not asserted.
+#[test]
+fn ts_facts_run_node_inside_the_data_limit() {
+    const MIB: u64 = 1024 * 1024;
+    // What every frontend may fill, and what a `node` frontend runs under:
+    // that with the region for compiled code on top.
+    let budget = rustport::sandbox::Limits::FRONTEND.data;
+    let limits = rustport::frontend::node_limits();
+    let code = limits.data - budget;
+    let flags = rustport::frontend::node_memory_flags(budget);
+    let dir = tempfile::tempdir().unwrap();
+    // `node` as a frontend starts it: with the options, under the limits.
+    let node_run = |script: &Path| {
+        let mut spec = Run::new("node")
+            .args(&flags)
+            .arg(script)
+            .current_dir(dir.path())
+            .spec(std::time::Duration::from_secs(120));
+        spec.limits = Some(limits);
+        spec
+    };
+
+    let script = dir.path().join("start.mjs");
+    fs::write(&script, NODE_AT_START).unwrap();
+    let out = rustport::exec::run(&node_run(&script)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let start: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let number = |key: &str| {
+        start[key]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{key}: {start}"))
+    };
+    let (heap, start_kb, rwx) = (
+        number("heap_limit"),
+        number("data_kb"),
+        number("rwx_kb") * 1024,
+    );
+    let version = start["node"].as_str().unwrap_or_else(|| panic!("{start}"));
+    let major: u64 = version
+        .trim_start_matches('v')
+        .split('.')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{version}"));
+
+    let src = dir.path().join("src");
+    module_name_shapes(&src, 4000);
+    let marker = dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let (facts, seen) = watching_node(&marker, || rustport::partial::ts::read_facts(&src));
+    let fill = dir.path().join("fill.mjs");
+    fs::write(&fill, NODE_FULL_HEAP).unwrap();
+    let (full, filled) = watching_node(&marker, || rustport::exec::run(&node_run(&fill)));
+
+    // The numbers first: a run that fails below still shows them.
+    show_when_passing(&format!(
+        "ts facts of 4000 module names: node {version} maps {} MiB of data at start ({} MiB of it writable and executable, {} MiB resident, {} threads) and {} MiB at most while it reads ({} MiB resident, {} threads); data limit {} MiB ({} MiB of it for the region of compiled code), heap limit {} MiB",
+        start_kb / 1024,
+        rwx / MIB,
+        number("resident_kb") / 1024,
+        number("threads"),
+        seen.data_kb / 1024,
+        seen.resident_kb / 1024,
+        seen.threads,
+        seen.data_limit / MIB,
+        code / MIB,
+        heap / MIB,
+    ));
+    let ended = match &full {
+        Ok(out) => format!(
+            "{}: {}",
+            rustport::exec::describe_status(&out.status),
+            String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .find(|line| {
+                    line.starts_with("FATAL ERROR: ")
+                        || line.starts_with("# Fatal ")
+                        || line.contains("std::bad_alloc")
+                })
+                .unwrap_or("no line about memory")
+        ),
+        Err(e) => format!("{e:?}"),
+    };
+    show_when_passing(&format!(
+        "node with a full heap: {} MiB of data at most ({} MiB resident, {} threads) under a data limit of {} MiB; it ended with {ended}",
+        filled.data_kb / 1024,
+        filled.resident_kb / 1024,
+        filled.threads,
+        filled.data_limit / MIB,
+    ));
+
+    let facts = facts.unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        facts
+            .facts
+            .functions
+            .iter()
+            .any(|f| f.id == "aliases.ts:f3999")
+    );
+    assert_eq!(heap, budget / 2, "{start}");
+    // `read_facts` started `node` with the options and under the limit, and
+    // `/proc` showed both.
+    assert_eq!(seen.argv.get(1..3), Some(&flags[..]), "{:?}", seen.argv);
+    assert_eq!(seen.data_limit, limits.data, "{seen:?}");
+    assert!(seen.threads > 0 && seen.data_kb > 0, "{seen:?}");
+
+    // What is on top of the frontends' limit is the region `node` maps for
+    // compiled code: the region is no larger, and from Node 24 on, which
+    // maps all of it at start, no smaller.
+    let slack = 16 * MIB;
+    assert!(
+        rwx <= code + slack,
+        "node {version} maps {} MiB writable and executable at start, more than the {} MiB on top of the data limit for it",
+        rwx / MIB,
+        code / MIB
+    );
+    if major >= 24 {
+        assert!(
+            code <= rwx + slack,
+            "node {version} maps {} MiB writable and executable at start: the {} MiB on top of the data limit are more than that, and room it can fill",
+            rwx / MIB,
+            code / MIB
+        );
+    }
+    // What `node` can fill is inside the frontends' limit: what it has at
+    // start without that region, its heap, and an eighth outside the heap.
+    let outside = budget / 8;
+    let rest = (start_kb * 1024).saturating_sub(rwx);
+    assert!(
+        rest + heap + outside <= budget,
+        "node has {} MiB at start without the region of compiled code: with a heap of {} MiB and {} MiB outside it that is over the {} MiB a frontend has",
+        rest / MIB,
+        heap / MIB,
+        outside / MIB,
+        budget / MIB
+    );
+    assert!(
+        start_kb * 1024 + heap + outside <= limits.data,
+        "node maps {} MiB at start: with a heap of {} MiB and {} MiB outside it that is over the data limit of {} MiB",
+        start_kb / 1024,
+        heap / MIB,
+        outside / MIB,
+        limits.data / MIB
+    );
+
+    // A heap that fills ends by Node's report, having grown by half the
+    // heap limit at least, and with that eighth still free under the data
+    // limit: the kernel did not have to refuse.
+    let full = full.unwrap_or_else(|e| panic!("{e:?}"));
+    let said = String::from_utf8_lossy(&full.stderr);
+    assert_eq!(
+        rustport::exec::describe_status(&full.status),
+        "signal 6",
+        "{said}"
+    );
+    assert!(said.contains("JavaScript heap out of memory"), "{said}");
+    assert!(
+        filled.data_kb * 1024 >= start_kb * 1024 + heap / 2,
+        "{filled:?}"
+    );
+    assert!(
+        filled.data_kb * 1024 + outside <= limits.data,
+        "node with a full heap took {} MiB of data: under {} MiB are left of the data limit of {} MiB",
+        filled.data_kb / 1024,
+        outside / MIB,
+        limits.data / MIB
     );
 }
 

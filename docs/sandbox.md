@@ -26,6 +26,7 @@ Linux의 Landlock으로 프로세스가 열 수 있는 파일을 허용 목록�
     - `~/.ssh`, `~/.gnupg`, `~/.claude`, `~/.config`와 그 아래 모든 폴더
     - `~/.local`, `~/.cargo`, `~/.hermes`, `CARGO_HOME` 폴더 자체(그 아래 도구 폴더, 예를 들어 `~/.cargo/bin`, `~/.hermes/tools/node-*/bin`은 넣습니다). `~/.hermes` 아래에는 도구와 함께 `~/.hermes/.env` 같은 비밀 파일이 있어서 폴더 자체만 뺍니다.
   - 실행하는 프로그램의 설치 폴더. `python3`, `node`, `cc`처럼 명령의 첫 단어를 `PATH`에서 찾아 그 파일과, 그 파일이 든 `bin/`의 상위 폴더를 허용합니다. 링크를 따라간 실제 위치와 링크 자체의 위치에서 각각 찾습니다(가상 환경의 `pyvenv.cfg`는 링크 쪽에 있습니다). 폴더는 위와 같이 실제 폴더로 판단해서, 상위 폴더가 위에서 뺀 폴더이면 `bin/` 폴더만 넣습니다.
+  - Kotlin 원본의 빌드에만: `PATH`에서 찾은 `java`의 설치 폴더. 이유는 아래 "5. JVM"에 있습니다.
   - 원본 실행: 원본에 빌드 단계가 있으면 그 빌드 결과 폴더
   - Rust 실행: 빌드한 실행 파일 하나. 샘플 폴더(`src/`, `cases/*/expected/`)는 읽을 수 없습니다.
   - cargo 빌드에만: `RUSTUP_HOME`(툴체인), `CARGO_HOME/bin`
@@ -79,6 +80,25 @@ Landlock ABI 4가 막지 못하는 것을 seccomp 필터로 막습니다. 구현
 - 파일 크기를 넘겨 쓰면 그 프로세스는 `SIGXFSZ`로 끝납니다.
 - 메모리는 `RLIMIT_AS`가 아니라 `RLIMIT_DATA`로 겁니다. Node(V8)는 시작할 때 주소 공간을 크게 잡아 두어서 `RLIMIT_AS` 1GiB에서는 시작도 하지 못합니다. `RLIMIT_DATA`는 실제로 쓰는 쓰기 가능한 메모리에 가깝습니다. Node는 512MiB에서는 시작하지 못하고 1GiB부터 시작해서, 2GiB로 정했습니다.
 - `RLIMIT_NPROC`은 상한을 건 프로세스가 fork하거나 스레드를 만들 때, 그 순간 계정 전체의 작업 수(스레드 포함)와 비교합니다. 그래서 상한을 "시작할 때의 계정 작업 수 + 2048"로 정합니다. 프로그램이 무한히 fork하면 2048개 근처에서 멈춥니다. 상한은 격리된 쪽에만 걸리므로 같은 계정의 다른 프로그램은 자기 상한(이 서버는 15187)을 그대로 씁니다. 반대로 실행 도중 다른 프로그램의 작업이 2048개 넘게 늘면 격리된 쪽이 스레드나 프로세스를 만들지 못해 실패할 수 있습니다("남은 위험" 참고).
+- 프런트엔드(소스를 읽어 중간 표현이나 사실을 내는 rustport 자신의 프로그램)는 더 작은 상한으로 돕니다(`Limits::FRONTEND`). 파일 하나 64MiB, 데이터 메모리 1GiB이고 나머지는 위 표와 같습니다. 작은 공유 서버에서 변환 하나가 메모리를 다 쓰지 않게 하려는 값입니다(issue #55). `node`로 도는 프런트엔드의 `RLIMIT_DATA`는 여기에 V8이 컴파일한 코드용으로 잡아 두는 영역의 크기를 더한 값입니다(x86-64 1,536MiB, arm64 1,280MiB, 그 밖의 아키텍처는 1GiB 그대로, `frontend::node_limits`). 까닭은 아래에 적습니다.
+- 런타임은 `RLIMIT_DATA`를 스스로 알지 못하므로 그 값에 맞춘 크기를 알려 줍니다. Go 프런트엔드에는 `GOMEMLIMIT`(상한의 3/4)을 줍니다. `node`로 도는 프런트엔드(`extract.mjs`, `partial_facts.mjs`, `partial_link.mjs`)에는 `--max-semi-space-size=16 --max-old-space-size=464`를 줍니다(issue #364, `frontend::node_memory_flags`).
+  - V8은 힙의 크기를 컴퓨터 메모리에서 정합니다(메모리 16GiB인 컴퓨터의 Node 24.14.0에서 힙 상한 4,288MiB). 알려 주지 않으면 힙이 `RLIMIT_DATA`를 모르고 자라고, 커널이 거절한 것이 C++ 쪽 할당이면 힙을 모을 기회 없이 `std::bad_alloc`으로 끝납니다. CI에서 이름 4,000개짜리 입력을 읽다가 14번에 1번쯤 그렇게 끝났습니다.
+  - 힙은 1GiB의 절반(512MiB)까지입니다. 젊은 세대가 48MiB(`--max-semi-space-size`의 세 배)이고 오래된 세대가 464MiB입니다. 힙이 차면 V8이 먼저 모으고, 그래도 모자라면 Node가 `FATAL ERROR: ... JavaScript heap out of memory`를 적고 끝납니다.
+  - 나머지 절반은 `node`가 힙 밖에 잡는 것의 몫입니다(스레드 스택과 C++ 쪽 할당). V8이 컴파일한 코드용으로 잡는 영역은 이 1GiB에 넣지 않고 `RLIMIT_DATA`에 따로 더합니다.
+  - Node 24의 V8(13.6)은 시작할 때 그 영역 전체를 쓰기·실행 가능으로 잡고, 코드를 컴파일해 넣을 때까지 건드리지 않습니다(V8의 `src/heap/code-range.cc`, `CodeRange::InitReservation`). 크기는 x86-64에서 512MiB, arm64에서 256MiB입니다(`src/common/globals.h`의 `kMaximalCodeRangeSize`). `RLIMIT_DATA`는 쓰지 않은 주소도 셉니다. CI(x86-64, Node 24.24.0)에서 `node`는 소스를 읽기 전에 이미 602MiB였고 그 가운데 511MiB가 이 영역이었습니다. 이름 4,000개를 읽는 동안에는 최대 1,018MiB였는데, 실제로 메모리에 올라온 것은 471MiB였습니다. 상한 1GiB까지 6MiB가 남는 값이어서 가끔 `std::bad_alloc`으로 끝났습니다.
+  - 그래서 `node`로 도는 프런트엔드의 `RLIMIT_DATA`에 그 영역의 크기를 더합니다. 늘어난 몫은 V8이 잡아만 두는 주소이고, 프런트엔드는 rustport의 스크립트만 실행하므로 그 안에 채워지는 것은 그 스크립트를 컴파일한 코드뿐입니다. `node`가 그 밖에 쓸 수 있는 메모리는 다른 프런트엔드와 같은 1GiB이고, 힙은 그 절반입니다. Python, Go, Java, C 프런트엔드의 상한은 바꾸지 않았습니다.
+  - 이것은 Node 24부터 맞는 말입니다. Node 22의 V8(12.4)은 그 영역을 시작할 때 잡지 않고 컴파일할 때마다 잡습니다. 그래서 Node 22에서는 더한 만큼(x86-64 512MiB, arm64 256MiB)이 `node`가 힙 밖에서 쓸 수 있는 자리가 됩니다. 힙 상한 512MiB는 어느 판에서나 같습니다. V8 12.4와 13.6의 소스에서 확인했고, 그 사이 판은 보지 않았습니다.
+  - arm64의 256MiB는 V8 소스에서 읽은 값이고 Linux에서 재지 않았습니다. 실제 영역이 더 크면 `node`의 몫이 그만큼 줄고, 더 작으면 그 차이만큼 상한이 느슨해집니다. 아래의 시험을 그 아키텍처에서 돌리면 두 경우 모두 실패로 나옵니다. 그 밖의 아키텍처는 영역의 크기를 확인하지 않아서 더하지 않습니다.
+  - Node 24.14.0의 `node --v8-options`에는 그 영역의 크기를 정하는 옵션이 없습니다. 영역을 잡지 않게 하는 옵션은 `--jitless`뿐인데, 이 옵션을 주면 프런트엔드가 실행하는 명령어가 2.8배로 늘어서(macOS에서 잰 값) 쓰지 않았습니다.
+  - 젊은 세대의 반쪽(semi-space)은 그대로 두면 64MiB이고(같은 컴퓨터), 작은 소스를 읽을 때도 반쪽 둘이 다 잡혀 있습니다. 16MiB로 주면 같은 소스를 약 100MB 적게 쓰고 읽습니다. 반쪽의 크기는 2의 거듭제곱으로 줍니다. V8은 다른 값을 2의 거듭제곱으로 올려 잡으므로(`Heap::ConfigureHeap`), 젊은 세대가 준 값의 세 배보다 커집니다. 코드가 컴파일할 때 이것을 확인합니다.
+  - 잰 값(macOS, Node 24.14.0, 입력마다 한 번에서 네 번): 부분 변환의 사실(`partial_facts.mjs`)을 읽을 때 최대 메모리가 이름 4,000개 입력에서 586~595MB → 480~487MB, typeorm의 `src` 전체에서 약 390 → 265~284MB, zod 323~336 → 222~231MB, date-fns 약 420 → 310MB입니다. 출력은 바이트까지 같았고, 실행한 명령어 수는 많아야 11% 늘었습니다.
+  - 힙 512MiB에 들지 않는 소스는 아래의 메모리 부족 오류로 끝납니다. macOS에서 `extract.mjs`는 typeorm의 `src` 전체를 읽었고(힙 최대 441MB), zod와 date-fns의 `src` 전체는 읽지 못했습니다. 이 둘은 오래된 세대를 720MiB와 784MiB로 주어야 읽혔고, 그때 최대 메모리가 899MB와 973MB였습니다. Linux에서는 이 셋을 재지 않았습니다.
+  - macOS는 `RLIMIT_DATA`를 걸지 않아서, 상한이 실제로 세는 값은 Linux에서 시험이 잽니다. `tests/partial_ts.rs`의 `ts_facts_run_node_inside_the_data_limit`이 두 줄을 적습니다(통과해도 보임). 첫 줄은 `node`가 시작할 때의 `VmData`와 그 가운데 쓰기·실행 가능한 영역, 이름 4,000개를 읽는 동안의 최대 `VmData`와 상주 메모리, 스레드 수, 그 프런트엔드에 실제로 걸린 `RLIMIT_DATA`입니다. 둘째 줄은 힙을 가득 채운 `node`의 최대 `VmData`와 끝난 까닭입니다.
+  - 같은 시험이 다음을 확인합니다. 사실을 읽는 `node`에 위의 옵션과 `RLIMIT_DATA`가 걸렸습니다. 시작할 때의 쓰기·실행 영역은 더한 크기보다 16MiB 넘게 크지 않고, Node 24 이상에서는 16MiB 넘게 작지도 않습니다. 그 영역을 뺀 시작 크기에 힙 상한과 128MiB(힙 밖 할당의 몫, 1GiB의 1/8)를 더한 값이 1GiB 안입니다. 시작 크기에 같은 둘을 더한 값이 `RLIMIT_DATA` 안입니다. 힙을 가득 채운 `node`는 Node의 메모리 부족 보고로 끝나고, 그때까지의 최대 `VmData`에 128MiB를 더해도 `RLIMIT_DATA` 안입니다.
+- 프런트엔드가 신호로 끝났고 stderr에 메모리가 모자랐다는 줄이 있으면 오류 글에 까닭과 실제로 건 상한을 적습니다. `node`로 도는 프런트엔드는 힙 상한과 `RLIMIT_DATA`를 함께 적습니다: `TypeScript 프런트엔드가 메모리 부족으로 소스를 읽지 못했습니다(힙 상한 512MiB, 데이터 메모리 한도 1536MiB, 종료 코드 signal 6): <소스 폴더>`(x86-64의 값). 그 밖의 프런트엔드는 전과 같이 `RLIMIT_DATA`만 적습니다: `...(데이터 메모리 한도 1GiB, 종료 코드 ...)`.
+  - 그런 줄은 셋입니다: `terminate called after throwing an instance of 'std::bad_alloc'`(C++ 런타임), `FATAL ERROR: `로 시작하고 `out of memory`가 있는 줄(Node), `# Fatal `로 시작하고 `out of memory`가 있는 줄(V8).
+  - 로그는 그 줄부터 40줄을 보여 줍니다. Node의 보고에는 그 줄 뒤에 네이티브 스택이 길게 붙어서, 끝의 40줄만 보여 주면 까닭이 잘려 나갑니다.
+  - 종료 코드로 끝난 실패와 위의 줄이 없는 신호는 전과 같은 글(`... 프런트엔드가 소스를 읽지 못했습니다(종료 코드 ...)`)과 끝의 40줄입니다. Go 프런트엔드의 오류 글은 바꾸지 않았습니다.
 
 ### 4. 자손 프로세스 정리
 
@@ -87,6 +107,33 @@ Landlock ABI 4가 막지 못하는 것을 seccomp 필터로 막습니다. 구현
 - 그래서 프로그램이 남긴 프로세스는, 그룹 안이든 밖이든 rustport가 다음 케이스로 넘어가기 전에 끝납니다.
 - 한계: 한 rustport 프로세스 안에서 여러 실행이 동시에 돌면(라이브러리 시험), 한 실행의 정리가 다른 실행이 남긴 고아를 조금 일찍 끝낼 수 있습니다. `rustport` 명령은 케이스를 하나씩 돌리므로 해당하지 않습니다.
 - 규칙: rustport 안에서 자식 프로세스는 `exec::run`(그리고 이를 쓰는 `exec::run_case`)으로만 띄웁니다. 정리는 rustport의 자식 중 `exec::run`이 기다리는 중이 아닌 것을 모두 고아로 보고 끝냅니다. 그래서 `std::process::Command`로 직접 띄운 자식은 다른 실행이 끝나는 순간 `SIGKILL`로 끝날 수 있습니다. 지금은 `cargo fetch`, `cargo generate-lockfile`, `claude` 백엔드를 포함한 모든 자식이 `exec::run`을 거칩니다. 격리 없이 띄울 것은 `Spec`의 `confine`을 `None`으로 둡니다. 이 규칙은 `clippy.toml`의 `disallowed-methods`가 지킵니다. `std::process::Command::new`는 `src/exec.rs`의 한 곳(`#[allow]`)에서만 쓸 수 있고, 시험 코드도 같습니다. 통합 시험은 `rustport` 바이너리를 `tests/common`의 `Run`(`exec::run`으로 끝까지 실행)으로, 오래 살아 있어야 하는 밖의 프로세스는 `exec::run`을 도는 스레드로 띄웁니다.
+
+### 5. JVM
+
+Java 샘플(`samples/java/*`)의 `javac`와 `java`, Kotlin 샘플(`samples/kotlin/*`)의 `java`도 위의 규칙 그대로 돕니다. JVM 때문에 더한 허용은 아래 "Kotlin 빌드"의 하나뿐이고, 나머지는 아래 옵션을 `sample.toml`의 명령에 적어 맞춥니다. 이유는 OpenJDK 25의 소스에서 확인했습니다.
+
+| 옵션 | 이유 |
+|---|---|
+| `-Xmx256m`, 빌드는 `-J-Xmx512m`(`javac`)와 `-J-Xmx1g`(`kotlinc`) | JVM은 힙의 최댓값을 컴퓨터 메모리의 1/4로 정합니다. 메모리가 8GiB를 넘으면 `RLIMIT_DATA`(2GiB)보다 커집니다. |
+| `-XX:ActiveProcessorCount=2` | GC와 컴파일러의 스레드 수가 컴퓨터마다 달라지지 않습니다. |
+| `-XX:+UseSerialGC` | GC 스레드와 GC용 메모리가 가장 적습니다. |
+| `-XX:-UsePerfData` | JVM은 `/tmp/hsperfdata_<계정>/<pid>`에 성능 자료를 씁니다. 격리 안에서는 쓰지 못하고, `--no-sandbox`에서는 실행 폴더 밖에 파일이 남습니다. |
+
+- **메모리**: JVM은 힙, 클래스 영역(1GiB), 컴파일한 코드 영역(240MiB)의 주소를 `PROT_NONE`으로 먼저 잡습니다. `RLIMIT_DATA`는 쓰기 가능한 메모리만 세므로 실제로 쓰기 시작한 만큼만 들어갑니다.
+- **읽지 못하는 `/proc` 파일**: 컨테이너 확인(`/proc/self/cgroup`, `/proc/self/mountinfo`)과 `/proc/self/coredump_filter`는 거절되고, JVM은 아무 말 없이 넘어갑니다. 컨테이너의 메모리와 CPU 상한을 알 수 없으므로 위 옵션으로 직접 정합니다.
+- **소켓**: 파일을 처음 열 때 함께 올라오는 네트워크 라이브러리가 IPv4와 IPv6를 쓸 수 있는지 소켓을 만들어 봅니다. 거절되면 없는 것으로 보고 넘어갑니다.
+- **신호**: JVM이 자기 스레드에 보내는 신호는 rustport가 띄운 프로세스 안의 것이라 ABI 5 이하의 신호 규칙에서도 됩니다. `java`를 셸 스크립트로 감싸면 자손이 되어 거절됩니다.
+- **임시 폴더**: `java.io.tmpdir`은 `TMPDIR`을 따르지 않고 늘 `/tmp`입니다. 폴더를 정하지 않은 `Files.createTempFile`은 케이스 실행에서 `AccessDeniedException`으로 끝납니다.
+- **홈 폴더와 계정**: `user.home`과 `user.name`은 `HOME`을 따르지 않고 계정 정보에서 옵니다. 격리 안에서는 실제 홈을 읽거나 쓰는 것이 거절되고, `--no-sandbox`에서는 실제 홈에 씁니다. 이 값을 출력하면 녹화에 계정 이름이 남습니다.
+- **시험**: `tests/java.rs`가 커널의 ABI와 ABI 4의 규칙에서 `tabbook`과 같은 옵션으로 작은 Java 프로그램을 짓고 실행합니다. 메모리 100MiB와 스레드 64개를 쓰는 것, stderr가 비어 있는 것, `HOME`과 `TMPDIR`에 아무것도 남기지 않는 것, 밖의 파일과 소켓이 거절되는 것을 봅니다.
+
+**Kotlin 빌드**: `kotlinc`는 `PATH`의 `java`를 띄우는 bash 스크립트입니다. 명령의 첫 단어로 열리는 것은 `kotlinc`의 설치 폴더이고, JDK는 `PATH`에 있는 `bin/`만 열려서 `java`가 `lib/`의 자기 라이브러리를 읽지 못하고 끝납니다. 그래서 `lang = "kotlin"`인 원본의 `build`에만 `PATH`에서 처음 찾은 `java`의 설치 폴더를 읽기와 실행으로 더 엽니다(`src/commands.rs`의 `build_policy`). Java 샘플의 `java`가 받는 것과 같은 범위이고, 홈 폴더나 비밀 폴더를 빼는 위의 판단도 똑같이 거칩니다. 쓰기, 소켓, 신호, 자원 상한은 그대로이고, Kotlin 원본의 케이스 실행과 다른 언어의 빌드에는 더하지 않습니다.
+
+- `JAVA_HOME`은 보지 않습니다. 환경 변수가 가리키는 폴더를 열지 않고, 빌드의 환경에도 넣지 않습니다. `kotlinc`는 `JAVA_HOME`이 있으면 그쪽 `java`를 먼저 쓰므로, 넣으면 연 것과 다른 JDK를 부르게 됩니다.
+- `java`를 `kotlinc`가 띄우므로 컴파일러의 JVM은 rustport가 띄운 프로세스가 아니라 그 자손입니다. ABI 5 이하에서는 자기 스레드로 보내는 신호가 거절됩니다. 케이스 실행은 `java`를 바로 부르므로 해당하지 않습니다.
+- `kotlinc`는 컴파일 전에 `java -version`을 한 번 더 부릅니다. 이 실행에는 `sample.toml`의 `-J` 옵션이 가지 않습니다.
+- 컴파일러는 메시지에 색을 넣으려고 네이티브 라이브러리를 `/tmp`에 풉니다. 격리가 거절하면 빌드는 되지만 stderr에 그 말이 한 줄 섞이므로 `-Dkotlin.colors.enabled=false`로 끕니다.
+- 시험: `src/commands.rs`의 단위 시험이 언어마다 빌드의 허용 목록을 견주어, Kotlin에만 그 JDK가 읽기와 실행으로 더해지는 것을 봅니다. `tests/kotlin.rs`는 격리 안에서 `kotlinc`로 짓고, 같은 빌드가 JDK 폴더와 샘플의 `src/`에 쓰지 못하는 것, rustport의 `JAVA_HOME`이 빌드에 닿지 않는 것, ABI 4의 규칙에서 `stride`가 기록과 같은 것을 봅니다.
 
 ## 신뢰 구분과 Landlock이 없을 때
 
@@ -132,7 +179,7 @@ cargo는 모든 단계에서 깨끗한 환경으로 돕니다.
   - 매크로 인자로 이름을 넘깁니다. `macro_rules! m { ($n:ident) => { $n!("/etc/hostname") } }` 뒤 `m!(include_str)`이라고 쓰면 호출 자리(`$n!`)에는 경로 검사를 할 리터럴 이름이 없습니다.
   - 그래서 `use ... as`만 보는 좁은 규칙으로는 부족하고, 이름 자체를 거절합니다. 같은 이름의 변수나 필드도 함께 거절됩니다.
 - 다른 프로그램 실행: `process::` 뒤에는 `ExitCode`, `exit`, `abort`, `Termination`만 올 수 있습니다(`process::Command`, `process::{Stdio}`, `std::os::unix::process::CommandExt` 등은 거절). `std::process`를 다른 이름으로 가져오는 것(`use std::process as p;`, 함수 안을 포함한 `use std::process::{self as P};`)과 `process::*`도 거절합니다. 이름을 그대로 두는 `process::{self, ExitCode}`는 됩니다. 원본 소스를 문자열로 품고 `node`나 `python3`을 불러 케이스를 통과하는 "변환"을 막기 위해서입니다. 어떻게 가져오든 `std::process`의 항목은 `process::` 뒤에 이름이 나오므로 이 규칙으로 걸립니다. 예외는 매크로가 인자로 경로를 조립하는 경우입니다(`macro_rules! start { ($m:ident, $c:ident) => { std::$m::$c::new("node") } }`와 `start!(process, Command)`). 그래서 `std::`, `core::`, `alloc::` 바로 뒤에 매크로 변수(`$`)가 오는 경로와, 매크로 호출의 인자나 `macro_rules!` 본문에 `::`나 `as` 없이 나오는 `process`도 거절합니다. `process`라는 이름의 메서드나 변수(`self.process(c)`, 매크로 인자 안의 `x.process()`)는 해당하지 않습니다. 다만 매크로 인자로 넘기는 `process`라는 변수는 거절됩니다. 그래서 변환 결과의 모듈 이름으로 `process`는 쓰지 않습니다. 매크로 호출은 키워드가 아닌 이름 뒤의 `!`와 괄호(`name!(...)`)로 봅니다. `if !(a)`나 `= !(b)` 같은 부정은 매크로 호출이 아닙니다.
-- 변환된 크레이트(`convert`가 쓴 것)의 파일 시스템: 런타임 파일 밖에서는 경로나 `use`에 `fs` 모듈이 나오면 거절합니다(`std::fs`, `std::os::unix::fs`, `use std::{fs}`). 런타임 파일은 그 크레이트 언어의 것만 인정합니다(TS `src/js.rs`, Python `src/py.rs`와 `src/py/`, C `src/c.rs`, Go `src/go.rs`와 `src/go/`). 런타임 파일은 이 검사를 하지 않으므로, rustport가 쓴 런타임과 바이트 단위로 같아야 하고 다른 언어의 런타임 경로에는 어떤 파일도 둘 수 없습니다(issue #101, PR #100 Argus 3차 참고 1). 전에는 네 언어의 런타임 경로 어느 것이든 내용과 상관없이 런타임 파일로 봤고, 생성기의 모듈 이름 예약(`docs/partial.md`)만이 프로젝트 모듈이 그 경로에 쓰이는 것을 막았습니다. 크레이트 언어는 생성기가 런타임 파일을 고를 때 쓰는 값(`Skeleton::runtime`)과 같아서, 쓰는 쪽과 검사하는 쪽이 어긋나지 않습니다. 변환된 프로그램은 격리 없이 실행되므로, 파일을 바꾸는 일을 런타임의 `rt_` 함수로만 하게 해서 응답 검사가 모든 변경을 이름으로 보게 하기 위해서입니다. 응답 검사가 함수마다 먼저 거절하고(`docs/convert.md`), 이 검사는 그 뒤의 안전망입니다. 변환의 모든 빌드는 `commands::prepare_converted_build`를 거칩니다. 같은 이름의 필드, 메서드, 변수(`self.fs`, `let fs`)는 해당하지 않습니다. 프로젝트의 TypeScript 메서드 이름 `fs`도 `fs_`가 되므로, 응답 검사를 지난 코드가 이 검사에서만 걸려 변환 전체가 멈추는 일은 없습니다.
+- 변환된 크레이트(`convert`가 쓴 것)의 파일 시스템: 런타임 파일 밖에서는 경로나 `use`에 `fs` 모듈이 나오면 거절합니다(`std::fs`, `std::os::unix::fs`, `use std::{fs}`). 런타임 파일은 그 크레이트 언어의 것만 인정합니다(TS `src/js.rs`, Python `src/py.rs`와 `src/py/`, C `src/c.rs`, Go `src/go.rs`와 `src/go/`, Java `src/jvm.rs`와 `src/jvm/`). 런타임 파일은 이 검사를 하지 않으므로, rustport가 쓴 런타임과 바이트 단위로 같아야 하고 다른 언어의 런타임 경로에는 어떤 파일도 둘 수 없습니다(issue #101, PR #100 Argus 3차 참고 1). 전에는 네 언어의 런타임 경로 어느 것이든 내용과 상관없이 런타임 파일로 봤고, 생성기의 모듈 이름 예약(`docs/partial.md`)만이 프로젝트 모듈이 그 경로에 쓰이는 것을 막았습니다. 크레이트 언어는 생성기가 런타임 파일을 고를 때 쓰는 값(`Skeleton::runtime`)과 같아서, 쓰는 쪽과 검사하는 쪽이 어긋나지 않습니다. 변환된 프로그램은 격리 없이 실행되므로, 파일을 바꾸는 일을 런타임의 `rt_` 함수로만 하게 해서 응답 검사가 모든 변경을 이름으로 보게 하기 위해서입니다. 응답 검사가 함수마다 먼저 거절하고(`docs/convert.md`), 이 검사는 그 뒤의 안전망입니다. 변환의 모든 빌드는 `commands::prepare_converted_build`를 거칩니다. 같은 이름의 필드, 메서드, 변수(`self.fs`, `let fs`)는 해당하지 않습니다. 프로젝트의 TypeScript 메서드 이름 `fs`도 `fs_`가 되므로, 응답 검사를 지난 코드가 이 검사에서만 걸려 변환 전체가 멈추는 일은 없습니다.
   - `compare --rust`로 사람이 준 크레이트(`reference-rust` 포함)에는 이 규칙을 두지 않습니다. 사람이 쓴 코드는 원본처럼 파일을 다룰 수 있어야 하고, rustport 안에서는 격리 안에서만 실행되기 때문입니다. 변환된 크레이트를 `compare --rust`로 다시 비교할 때도 같은 이유로 이 규칙은 걸리지 않습니다(변환할 때 이미 거쳤습니다).
 - 토큰으로 읽을 수 없는 Rust 소스
 

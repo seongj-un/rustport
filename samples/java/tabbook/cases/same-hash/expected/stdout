@@ -1,0 +1,20 @@
+tab              orders    charged       owed stamps
+BBBB                  1       1.00       1.00      0
+Q                     1       1.00       1.00      0
+AaAa                  1       1.00       1.00      0
+BBAa                  1       1.00       1.00      0
+a                     1       1.00       1.00      0
+AaBB                  1       1.00       1.00      0
+Aa                    1       1.00       1.00      0
+BB                    1       1.00       1.00      0
+people:
+  Aa -> Aa
+  BB -> BB
+  Q -> Q
+  a -> a
+  BBBB -> BBBB
+  AaAa -> AaAa
+  BBAa -> BBAa
+  AaBB -> AaBB
+sold: {tea=8}
+owed in all: 8.0

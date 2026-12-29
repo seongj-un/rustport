@@ -2,11 +2,17 @@
 //! skeleton rules on what it reads. Needs clang (`clang-18` or `clang`);
 //! c2rust is used when it is installed (`docs/convert-c.md`).
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::Run;
 use rustport::frontend_c::extract_c;
-use rustport::ir::{Function, Item, Module, Program, STD_FUNCTION_OUTSIDE_V1, Type};
+use rustport::ir::{
+    Function, FunctionName, Item, Module, Program, RUN_BY_ITSELF_OUTSIDE_V1,
+    STD_FUNCTION_OUTSIDE_V1, Type,
+};
 use rustport::skeleton;
 
 fn repo() -> PathBuf {
@@ -438,6 +444,22 @@ fn moves_in_a_file_are_in_the_range() {
     );
 }
 
+/// Issue #219: a program that calls `bsearch` is told of the runtime's
+/// (`library_calls`), one with a `bsearch` of its own is not.
+#[test]
+fn bsearch_is_told_to_the_programs_that_call_the_library_s() {
+    let calls = |head: &str| {
+        let (program, outside) = outside_calls(&format!(
+            "{head}static int by_id(const void *a, const void *b)\n{{\n    return *(const int *)a - *(const int *)b;\n}}\nint main(void)\n{{\n    static const int ids[] = {{1, 2, 2, 2, 5}};\n    int key = 2;\n    const int *hit = bsearch(&key, ids, 5, sizeof *ids, by_id);\n    return hit ? (int)(hit - ids) : 9;\n}}\n"
+        ));
+        assert_eq!(outside, []);
+        program.library_calls
+    };
+    assert_eq!(calls("#include <stdlib.h>\n"), ["bsearch"]);
+    let own = "#include <stddef.h>\nstatic void *bsearch(const void *k, const void *t, size_t n, size_t size, int (*by)(const void *, const void *))\n{\n    return n && size && by(k, t) == 0 ? (void *)t : NULL;\n}\n";
+    assert_eq!(calls(own), [""; 0]);
+}
+
 /// Issue #184: `rand` gives glibc's numbers for a seed the program knows.
 /// Where the seed may change from run to run the call that gives it is
 /// listed: `time` always, `getpid` and its kin only in a program that calls
@@ -517,6 +539,387 @@ fn processes_and_signals_main_reaches_are_outside_v1() {
     let notes = notes(&program);
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("(unused: setjmp)"), "{notes:?}");
+}
+
+/// Issue #316: no function names a `constructor`, a `destructor` or what a
+/// `cleanup` attribute calls, but C runs them. A signal there was a note.
+#[test]
+fn a_function_c_runs_by_itself_is_reached() {
+    const HEAD: &str =
+        "#include <signal.h>\n#include <sys/wait.h>\nstatic void on(int s) { (void)s; }\n";
+    const DROP: &str = "static void drop(int *p) { signal(*p, SIG_DFL); }\nstatic int run(int n) { __attribute__((cleanup(drop))) int s = n; return s; }\n";
+    let main = |body: &str| format!("int main(void) {{ return {body}; }}\n");
+    for (functions, body, line, name, noted) in [
+        (
+            "__attribute__((constructor)) static void start(void) { signal(SIGINT, on); }\n",
+            "0",
+            4,
+            "signal",
+            None,
+        ),
+        (
+            "static void end(void) { wait(0); }\nstatic void stop(void) __attribute__((destructor));\nstatic void stop(void) { end(); }\n",
+            "0",
+            4,
+            "wait",
+            None,
+        ),
+        (DROP, "run(2)", 4, "signal", None),
+        // Neither the variable's function nor one of another attribute runs.
+        (DROP, "0", 0, "", Some("(drop: signal)")),
+        (
+            "__attribute__((unused)) static void idle(void) { signal(SIGHUP, on); }\n",
+            "0",
+            0,
+            "",
+            Some("(idle: signal)"),
+        ),
+    ] {
+        let (program, listed) = outside_calls(&format!("{HEAD}{functions}{}", main(body)));
+        let wanted: Vec<(u32, String)> = match noted {
+            None => vec![(line, name.to_string())],
+            Some(_) => Vec::new(),
+        };
+        assert_eq!(listed, wanted, "{functions}");
+        let notes: Vec<&String> = program
+            .notes
+            .iter()
+            .filter(|n| n.contains("닿지 않는 함수"))
+            .collect();
+        assert_eq!(notes.len(), noted.iter().count(), "{functions}: {notes:?}");
+        for (note, want) in notes.iter().zip(noted) {
+            assert!(note.contains(want), "{note}");
+        }
+    }
+}
+
+/// Issue #316: a function outside v1 was found only as the callee of a
+/// call. Code that names one to call it later went to the model, or left a
+/// signal out without a word.
+#[test]
+fn a_function_outside_v1_is_found_where_it_is_only_named() {
+    const HEAD: &str = "#include <signal.h>\n#include <sys/wait.h>\n#include <time.h>\nstatic void on(int s) { (void)s; }\n";
+    let one = |line: u32, name: &str| vec![(line, name.to_string())];
+    for (functions, body, wanted) in [
+        ("", "(*signal)(SIGINT, on);", one(6, "signal")),
+        ("", "(0, signal)(SIGINT, on);", one(6, "signal")),
+        (
+            "typedef void (*handler)(int);\n",
+            "handler (*set)(int, handler) = signal; set(SIGINT, on);",
+            one(7, "signal"),
+        ),
+        (
+            "typedef time_t (*clock_of)(time_t *);\nstatic clock_of now = time;\n",
+            "now(0);",
+            one(6, "time"),
+        ),
+        (
+            "static pid_t (*const ended)(int *) = wait;\n",
+            "ended(0);",
+            one(5, "wait"),
+        ),
+        (
+            "",
+            "__attribute__((cleanup(wait))) int status = 0;",
+            one(6, "wait"),
+        ),
+        (
+            "#define WAITS __attribute__((cleanup(wait)))\n",
+            "WAITS int status = 0;",
+            one(7, "wait"),
+        ),
+        ("", "char row[wait(0) + 2]; row[0] = 1;", one(6, "wait")),
+        (
+            "static int size(void) { return wait(0); }\n",
+            "char row[size()]; row[0] = 1;",
+            one(5, "wait"),
+        ),
+        // A name of the program's own is none of them.
+        ("", "int time = 1, wait = time; (void)wait;", vec![]),
+        (
+            "static int waits(int wait) { return wait; }\n",
+            "waits(1);",
+            vec![],
+        ),
+    ] {
+        let source = format!("{HEAD}{functions}int main(void)\n{{ {body} return 0; }}\n");
+        let (_, listed) = outside_calls(&source);
+        assert_eq!(listed, wanted, "{source}");
+    }
+    // In a function nothing calls it is a note, as a call is.
+    let (program, listed) = outside_calls(&format!(
+        "{HEAD}void unused(void) {{ (*signal)(SIGINT, on); }}\nint main(void) {{ return 0; }}\n"
+    ));
+    assert_eq!(listed, []);
+    let noted = |n: &String| n.contains("닿지 않는 함수") && n.contains("(unused: signal)");
+    assert!(program.notes.iter().any(noted), "{:?}", program.notes);
+}
+
+/// What each `unsupported` entry of a project of one file says of a
+/// function C runs by itself, as (line, what the parentheses hold).
+fn startup_marks(source: &str) -> (Program, Vec<(u32, String)>) {
+    let program = program_of(source);
+    let marks = program.unsupported.iter().filter_map(|u| {
+        let rest = u.construct.strip_prefix(RUN_BY_ITSELF_OUTSIDE_V1)?;
+        let what = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
+        Some((u.line, what.to_string()))
+    });
+    let marks = marks.collect();
+    (program, marks)
+}
+
+/// Issue #316: C runs a `constructor` before `main` and a `destructor`
+/// after it, by priority; the converted program ran neither and said
+/// nothing. The order is the one the program itself prints, built with this
+/// machine's `cc`.
+#[test]
+fn functions_c_runs_by_itself_are_called_in_the_order_c_runs_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    for (name, source) in [
+        (
+            "log.h",
+            "#define START __attribute__((constructor))
+void open_log(void) __attribute__((constructor(300)));
+void close_log(void) __attribute__((destructor(300)));
+void tell(const char *what);
+",
+        ),
+        (
+            "log.c",
+            "#include <stdio.h>
+#include \"log.h\"
+void tell(const char *what) { puts(what); }
+void open_log(void) { tell(\"open_log\"); }
+void close_log(void) { tell(\"close_log\"); }
+static void START lastInit(void) { tell(\"lastInit\"); }
+static int __attribute__((__constructor__(101))) first(void) { tell(\"first\"); return 1; }
+",
+        ),
+        ("rows.h", "int rows(void);\n"),
+        (
+            "rows.c",
+            "#include \"log.h\"
+#include \"rows.h\"
+static void __attribute__((constructor(102))) first(void) { tell(\"first\"); }
+int rows(void) { return 0; }
+",
+        ),
+        (
+            "main.c",
+            "#include <stdlib.h>
+#include \"log.h\"
+#include \"rows.h\"
+static void bye(void) { tell(\"bye\"); }
+__attribute__((constructor( 299 ), destructor)) static void both(void) { tell(\"both\"); }
+static void __attribute__((__destructor__(65534))) middle(void) { tell(\"middle\"); }
+int main(void)
+{
+    atexit(bye);
+    tell(\"main\");
+    return rows();
+}
+",
+        ),
+    ] {
+        fs::write(src.join(name), source).unwrap();
+    }
+    let program = extract_c(&src, None).unwrap();
+    assert_eq!(program.unsupported, []);
+    let names = |functions: &[FunctionName]| -> Vec<(String, String)> {
+        let pairs = functions.iter().map(|f| (f.file.clone(), f.name.clone()));
+        pairs.collect()
+    };
+    let named = |all: &[(&str, &str)]| -> Vec<(String, String)> {
+        all.iter()
+            .map(|(f, n)| (f.to_string(), n.to_string()))
+            .collect()
+    };
+    let before = names(&program.before_main);
+    let after = names(&program.at_exit);
+    let wanted = [
+        ("log.c", "first"),
+        ("rows.c", "first"),
+        ("main.c", "both"),
+        ("log.c", "open_log"),
+        ("log.c", "lastInit"),
+    ];
+    assert_eq!(before, named(&wanted));
+    let wanted = [
+        ("main.c", "both"),
+        ("main.c", "middle"),
+        ("log.c", "close_log"),
+    ];
+    assert_eq!(after, named(&wanted));
+
+    let run = |program: &Path, args: &[&str]| {
+        let out = Run::new(program).args(args).current_dir(&src).output();
+        let out = out.unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(
+        Path::new("cc"),
+        &["-O2", "-o", "program", "log.c", "rows.c", "main.c"],
+    );
+    let printed = run(&src.join("program"), &[]);
+    let name = |(_, name): &(String, String)| name.clone();
+    let mut wanted: Vec<String> = before.iter().map(name).collect();
+    wanted.extend(["main".to_string(), "bye".to_string()]);
+    wanted.extend(after.iter().map(name));
+    assert_eq!(printed.lines().collect::<Vec<_>>(), wanted);
+
+    // `src/main.rs` calls them so, and may: a static function is visible in
+    // the crate. An answer is told not to add the call.
+    let skeleton = skeleton::generate(&program, "startup");
+    let files = skeleton.render_alone().files;
+    let main = "
+fn main() {
+    c::atexit(at_exit);
+    log::first();
+    rows::first();
+    main_c::both();
+    log::open_log();
+    log::last_init();
+    let status = main_c::main();
+    c::exit(status);
+}
+
+/// What C runs by itself when the program ends.
+fn at_exit() {
+    main_c::both();
+    main_c::middle();
+    log::close_log();
+}
+";
+    assert!(
+        files["src/main.rs"].ends_with(main),
+        "{}",
+        files["src/main.rs"]
+    );
+    // Another file does not import it: two may have one name.
+    for import in [
+        "use crate::log::{close_log, open_log, tell};\n",
+        "use crate::rows::{rows};\n",
+    ] {
+        let code = &files["src/main_c.rs"];
+        assert!(code.contains(import), "{import}\n---\n{code}");
+    }
+    let outline = skeleton.outline(&skeleton::Filled::default());
+    const CALLED: &str =
+        " // src/main.rs calls it where C runs it by itself: call it only where the C code does\n";
+    for (function, remark) in [
+        ("pub(crate) fn first() -> i32 { ... }", CALLED),
+        ("pub(crate) fn last_init() { ... }", CALLED),
+        ("pub fn open_log() { ... }", CALLED),
+        ("pub(crate) fn both() { ... }", CALLED),
+        ("fn bye() { ... }", "\n"),
+        ("pub fn main() -> i32 { ... }", "\n"),
+    ] {
+        let line = format!("{function}{remark}");
+        assert!(outline.contains(&line), "{line}\n---\n{outline}");
+    }
+}
+
+/// Issue #316: where C leaves the order open or `src/main.rs` cannot make
+/// the call, the conversion stops with the reason.
+#[test]
+fn a_function_c_runs_by_itself_in_no_known_order_is_marked() {
+    let open = |attribute: &str, name: &str, names: &str| {
+        format!("{attribute} {name}: C leaves the order of {names} open")
+    };
+    let number =
+        |name: &str| format!("constructor {name}: a priority that is not one plain number");
+    for (source, wanted) in [
+        // One file, no priority: gcc orders these at -O0 only.
+        (
+            "__attribute__((constructor)) static void a(void) { }
+__attribute__((constructor(65535))) static void b(void) { }
+",
+            vec![
+                (1, open("constructor", "a", "a, b")),
+                (2, open("constructor", "b", "a, b")),
+            ],
+        ),
+        (
+            "__attribute__((destructor(200))) static void a(void) { }
+__attribute__((destructor(200))) static void b(void) { }
+",
+            vec![
+                (1, open("destructor", "a", "a, b")),
+                (2, open("destructor", "b", "a, b")),
+            ],
+        ),
+        // The same number, but one before `main` and one after it.
+        (
+            "__attribute__((constructor(200))) static void a(void) { }
+__attribute__((destructor(200))) static void b(void) { }
+",
+            vec![],
+        ),
+        (
+            "#define FIRST 101
+__attribute__((constructor(FIRST))) static void a(void) { }
+__attribute__((constructor(0101))) static void b(void) { }
+",
+            vec![(2, number("a")), (3, number("b"))],
+        ),
+        (
+            "#define AT(n) __attribute__((constructor(n)))
+AT(101) static void a(void) { }
+",
+            vec![(2, number("a"))],
+        ),
+        (
+            "__attribute__((constructor)) static void a(int argc, char **argv) { (void)argc; (void)argv; }
+",
+            vec![(1, "constructor a: it takes arguments".to_string())],
+        ),
+        (
+            "__attribute__((constructor)) static char *a(void) { return 0; }
+",
+            vec![(
+                1,
+                "constructor a: it returns something other than a number".to_string(),
+            )],
+        ),
+        // A declaration alone runs nothing.
+        ("void a(void) __attribute__((constructor));\n", vec![]),
+    ] {
+        let source = format!("{source}int main(void) {{ return 0; }}\n");
+        let (program, marks) = startup_marks(&source);
+        assert_eq!(marks, wanted, "{source}");
+        if !marks.is_empty() {
+            assert_eq!((program.before_main, program.at_exit), (vec![], vec![]));
+        }
+    }
+    // A header's function runs once for each file that includes the header.
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "a.h",
+            "static void __attribute__((constructor)) a(void) { }\n",
+        ),
+        ("a_user.c", "#include \"a.h\"\n"),
+        ("main.c", "#include \"a.h\"\nint main(void) { return 0; }\n"),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let marks: Vec<(&str, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.construct.as_str()))
+        .collect();
+    let why = format!(
+        "{RUN_BY_ITSELF_OUTSIDE_V1} (constructor a: it runs once for each of the 2 files that include it)"
+    );
+    assert_eq!(marks, [("a.h", why.as_str())]);
 }
 
 /// Issue #317: starting a thread is listed where `main` reaches it and a
@@ -822,6 +1225,48 @@ fn program_of(source: &str) -> Program {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("main.c"), source).unwrap();
     extract_c(dir.path(), None).unwrap()
+}
+
+/// Issue #316: `-fopenmp` was left out without a word. The program is read
+/// as one that has no OpenMP, and the notes say so.
+#[test]
+fn a_build_with_openmp_is_read_without_it_and_noted() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.c"),
+        "#include <stdio.h>
+#ifdef _OPENMP
+static int threads(void) { return 8; }
+#else
+static int alone(void) { return 1; }
+#endif
+int main(void) {
+    int sum = 0;
+#pragma omp parallel for reduction(+ : sum)
+    for (int i = 0; i < 4; i++) sum += i;
+    printf(\"%d\\n\", sum);
+    return 0;
+}
+",
+    )
+    .unwrap();
+    let read = |flag: &str| {
+        let build = ["cc", "-std=c11", flag, "-o", "{bin}", "{src}/main.c"].map(String::from);
+        extract_c(dir.path(), Some(&build)).unwrap()
+    };
+    let program = read("-fopenmp");
+    let noted = program
+        .notes
+        .iter()
+        .filter(|n| n.contains("build 명령의 -fopenmp를 빼고 읽습니다"));
+    assert_eq!(noted.count(), 1, "{:?}", program.notes);
+    assert_eq!(program.unsupported, []);
+    let items = module(&program, "main.c").items.iter();
+    let names: Vec<&str> = items.map(|item| item.name()).collect();
+    assert_eq!(names, ["alone", "main"]);
+    let without = read("-O2");
+    let noted = without.notes.iter().any(|n| n.contains("openmp"));
+    assert!(!noted, "{:?}", without.notes);
 }
 
 /// Issue #160: `typedef enum {...} status;` is the enum `status`, as
@@ -1661,6 +2106,43 @@ int main(void) {
     }
 }
 
+/// Issue #285: the constant after the largest `__int128` was counted past the
+/// end of the number that holds it, and one past that was read as 0. No
+/// 64-bit type has these values, so the model writes them; the enum after
+/// them is read as ever.
+#[test]
+fn enum_constants_as_wide_as_an_int128_are_left_to_the_model() {
+    let program = program_of(
+        "enum huge { TOP = (__int128)(~(unsigned __int128)0 >> 1), NEXT };
+enum last { END = (__int128)(~(unsigned __int128)0 >> 1) };
+enum whole { ALL = ~(unsigned __int128)0, MORE };
+enum near { LOW = 1, HIGH };
+int main(void) { return LOW + HIGH; }
+",
+    );
+    let items = &module(&program, "main.c").items;
+    let known: Vec<(&str, bool)> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) => Some((c.name.as_str(), c.literal.is_some())),
+            _ => None,
+        })
+        .collect();
+    let unknown = ["TOP", "NEXT", "END", "ALL", "MORE"].map(|name| (name, false));
+    assert_eq!(known, unknown);
+    let near = items.iter().find_map(|item| match item {
+        Item::Enum(e) if e.name == "near" => Some(e),
+        _ => None,
+    });
+    let values: Vec<(&str, Option<i64>)> = near
+        .expect("a Rust enum")
+        .members
+        .iter()
+        .map(|m| (m.name.as_str(), m.value.as_ref().and_then(|v| v.as_i64())))
+        .collect();
+    assert_eq!(values, [("LOW", Some(1)), ("HIGH", Some(2))]);
+}
+
 /// Issue #181: a name is the one its own file declares: a `struct entry`, a
 /// typedef struct, or a typedef enum of another `.c` file is another type.
 #[test]
@@ -2071,6 +2553,418 @@ int main(void) { return list_sum() + (int)tree_sum(); }
     }
 }
 
+/// Issue #316: C has a `struct point` and a `Point` side by side, Rust calls
+/// both `Point`. A header names the type and another file has its fields:
+/// the module that declares one took the other in too (`E0255`), and a file
+/// that reads both headers took both (`E0252`).
+#[test]
+fn two_types_a_module_sees_have_two_rust_names() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "shape.h",
+            "typedef struct point Point;\nint width(const Point *p);\n",
+        ),
+        (
+            "polar.c",
+            "#include \"shape.h\"
+struct point { int x; int y; };
+int width(const Point *p) { return p->x; }
+",
+        ),
+        ("names.h", "typedef struct token Token;\n"),
+        ("token.h", "struct token { int kind; };\n"),
+        (
+            "main.c",
+            "#include \"names.h\"
+#include \"shape.h\"
+#include \"token.h\"
+static int kind(Token t) { return t.kind; }
+static int also(struct token t) { return t.kind; }
+int main(void) { struct token t = {1}; return kind(t) + also(t) + width(0); }
+",
+        ),
+        // A `Point` no other file sees keeps its name.
+        (
+            "zero.c",
+            "struct point { double at; };
+double at(struct point p) { return p.at; }
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let files = skeleton::generate(&program, "named").render_alone().files;
+    for (file, wants) in [
+        (
+            "src/shape.rs",
+            ["use crate::polar::{Point};\n", "pub type Point2 = Point;\n"],
+        ),
+        (
+            "src/polar.rs",
+            [
+                "pub struct Point {\n    pub x: i32,\n    pub y: i32,\n}",
+                "pub fn width(mut p: &Point2) -> i32 {",
+            ],
+        ),
+        (
+            "src/main_c.rs",
+            [
+                "fn kind(mut t: Token) -> i32 {",
+                "fn also(mut t: Token2) -> i32 {",
+            ],
+        ),
+        (
+            "src/zero.rs",
+            [
+                "pub struct Point {\n    pub at: f64,\n}",
+                "pub fn at(mut p: Point) -> f64 {",
+            ],
+        ),
+    ] {
+        let code = &files[file];
+        for want in wants {
+            assert!(code.contains(want), "{file}: {want}\n---\n{code}");
+        }
+    }
+    // One name, one type in every module.
+    for (file, code) in &files {
+        let mut names: Vec<&str> = Vec::new();
+        for line in code.lines() {
+            if let Some((_, list)) = line
+                .strip_prefix("use crate::")
+                .and_then(|l| l.split_once("::{"))
+            {
+                names.extend(list.trim_end_matches("};").split(", "));
+            }
+            for kind in ["pub type ", "pub struct "] {
+                let rest = line.strip_prefix(kind);
+                names.extend(rest.and_then(|r| r.split(' ').next()));
+            }
+        }
+        let distinct: std::collections::BTreeSet<&&str> = names.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            names.len(),
+            "{file}: {names:?}\n---\n{code}"
+        );
+    }
+}
+
+/// Issue #242: C tells `n` from `N` and `isEmpty` from `is_empty`, which are
+/// one name in Rust. Fields of a struct (`E0124`), parameters of a function
+/// (`E0415`) and what a module declares or takes from two headers (`E0252`)
+/// get numbers. The one C writes as Rust does keeps its name, whatever the
+/// order: the model calls what the C code calls `is_empty` by that name. A
+/// file's own `twice` hides that of another file, as in C. A variable that
+/// changes has its number in its thread-local: `Count` of `main.c` and
+/// `count` of a header were one, with no error where a file has both.
+#[test]
+fn c_names_that_are_one_in_rust_get_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "left.h",
+            "extern const int maxSize;\nextern int count;\nint isEmpty(int n);\n",
+        ),
+        (
+            "left.c",
+            "#include \"left.h\"
+const int maxSize = 3;
+int count = 7;
+static int Twice(int n) { return n + n; }
+int isEmpty(int n) { return Twice(n) > maxSize; }
+int twice(int n) { return 2 * n; }
+",
+        ),
+        (
+            "right.h",
+            "extern const int MAX_SIZE;\nint is_empty(int n);\n",
+        ),
+        (
+            "right.c",
+            "#include \"right.h\"
+const int MAX_SIZE = 4;
+static int total, Total;
+int is_empty(int n) { total++; Total += 2; return n == total + Total; }
+",
+        ),
+        (
+            "main.c",
+            "#include \"left.h\"
+#include \"right.h\"
+struct size { int N; int n; int type; int Type; int type2; };
+static const struct size unit = {1, 2, 3, 4, 5};
+static int Count = 8;
+static int area(struct size s, int W, int w) { return s.n * w + s.N * W; }
+static int twice(int n) { return n * 2; }
+int main(int n, char **N)
+{
+    Count += count++;
+    return area(unit, n, N[0][0]) + twice(n) + isEmpty(maxSize) + is_empty(MAX_SIZE);
+}
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "named");
+    let files = skeleton.render_alone().files;
+    for (file, wants) in [
+        (
+            "src/main_c.rs",
+            &[
+                "use crate::left::{COUNT_STATE, MAX_SIZE2, is_empty2};\n",
+                "use crate::right::{MAX_SIZE, is_empty};\n",
+                "pub struct Size {
+    /// C `N`.
+    pub n2: i32,
+    pub n: i32,
+    pub r#type: i32,
+    /// C `Type`.
+    pub type3: i32,
+    pub type2: i32,
+}
+",
+                "pub const UNIT: Size = Size { n2: 1, n: 2, r#type: 3, type3: 4, type2: 5 };\n",
+                "    /// `Count`, which functions change. Read it with `COUNT2_STATE.with_borrow(",
+                "    pub static COUNT2_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(COUNT2());\n",
+                "pub fn COUNT2() -> i32 {\n    8\n}",
+                "fn area(mut s: Size, mut w2: i32, mut w: i32) -> i32 {",
+                "fn twice(mut n: i32) -> i32 {",
+                "pub fn main(mut n: i32, mut n2: &[Vec<u8>]) -> i32 {",
+            ][..],
+        ),
+        (
+            "src/left.rs",
+            &[
+                "pub const MAX_SIZE2: i32 = 3;\n",
+                "    pub static COUNT_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(COUNT());\n",
+                "fn twice2(mut n: i32) -> i32 {",
+                "pub fn is_empty2(mut n: i32) -> i32 {",
+                "pub fn twice(mut n: i32) -> i32 {",
+            ],
+        ),
+        (
+            "src/right.rs",
+            &[
+                "pub const MAX_SIZE: i32 = 4;\n",
+                "    pub static TOTAL_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(TOTAL());\n",
+                "    pub static TOTAL2_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(TOTAL2());\n",
+                "pub fn is_empty(mut n: i32) -> i32 {",
+            ],
+        ),
+    ] {
+        let code = &files[file];
+        for want in wants {
+            assert!(code.contains(want), "{file}: {want}\n---\n{code}");
+        }
+    }
+    // The prompts say which C function a number is for, and nothing of a
+    // name without one.
+    let outline = skeleton.outline(&skeleton::Filled::default());
+    for want in [
+        "pub fn is_empty2(mut n: i32) -> i32 { ... } // C `isEmpty`\n",
+        "pub fn is_empty(mut n: i32) -> i32 { ... }\n",
+    ] {
+        assert!(outline.contains(want), "{want}\n---\n{outline}");
+    }
+}
+
+/// Issue #316: letters without capitals. The number was put into the name of
+/// a thread-local only for a function in capitals, and naming the variables
+/// never ended.
+#[test]
+fn c_variables_without_capitals_get_numbers() {
+    for (names, functions) in [
+        (["값", "값_"], ["값", "값2"]),
+        (["값", "_값"], ["값", "값2"]),
+        (["값", "값_STATE"], ["값", "값_STATE2"]),
+        (["값_STATE", "값"], ["값_STATE", "값2"]),
+        (["n", "값"], ["N", "값"]),
+    ] {
+        let [a, b] = names;
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "static int {a} = 1;\nstatic int {b} = 2;\nint main(void) {{ {a}++; {b} += 2; return {a} + {b}; }}\n"
+        );
+        fs::write(dir.path().join("main.c"), source).unwrap();
+        let program = extract_c(dir.path(), None).unwrap();
+        let skeleton = skeleton::generate(&program, "letters");
+        let code = &skeleton.render_alone().files["src/main_c.rs"];
+        for (name, function) in names.iter().zip(functions) {
+            let state = format!("{function}_STATE");
+            for want in [
+                format!(
+                    "    /// `{name}`, which functions change. Read it with `{state}.with_borrow("
+                ),
+                format!(
+                    "    pub static {state}: std::cell::RefCell<i32> = std::cell::RefCell::new({function}());\n"
+                ),
+                format!("pub fn {function}() -> i32 {{\n"),
+            ] {
+                assert_eq!(code.matches(&want).count(), 1, "{want}\n---\n{code}");
+            }
+            let slot = skeleton.slot(&format!("main_c::{function}")).unwrap();
+            assert_eq!(slot.state_name(), state);
+        }
+    }
+}
+
+/// Issue #316: a file can use a name that no header it reads itself
+/// defines: one of a header's header, one whose definition is in a `.c` of
+/// another name, and one it declares itself. `count` of the C code was then
+/// the file's own `Count`, with no error.
+#[test]
+fn c_names_read_through_any_declaration_get_numbers() {
+    const MAIN: &str = "static int Count = 8;
+static int isEmpty(int n) { return n + 1; }
+int main(void) { Count++; count += 2; return is_empty(Count) + isEmpty(count); }
+";
+    const LEFT: &str = "int count = 7;\nint is_empty(int n) { return n == 0; }\n";
+    const DECLARED: &str = "extern int count;\nint is_empty(int n);\n";
+    let main = |start: &str| format!("{start}{MAIN}");
+    let own = |text: &str| text.to_string();
+    for (at, files) in [
+        (
+            "left",
+            vec![
+                ("left.h", own(DECLARED)),
+                ("left.c", format!("#include \"left.h\"\n{LEFT}")),
+                ("all.h", own("#include \"left.h\"\n")),
+                ("main.c", main("#include \"all.h\"\n")),
+            ],
+        ),
+        (
+            "defs",
+            vec![
+                ("all.h", own(DECLARED)),
+                ("defs.c", format!("#include \"all.h\"\n{LEFT}")),
+                ("main.c", main("#include \"all.h\"\n")),
+            ],
+        ),
+        (
+            "defs",
+            vec![("defs.c", own(LEFT)), ("main.c", main(DECLARED))],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, source) in &files {
+            fs::write(dir.path().join(name), source).unwrap();
+        }
+        let program = extract_c(dir.path(), None).unwrap();
+        let skeleton = skeleton::generate(&program, "declared");
+        let rendered = skeleton.render_alone().files;
+        for (file, wants) in [
+            (
+                format!("src/{at}.rs"),
+                [
+                    "    /// `count`, which functions change. Read it with `COUNT_STATE.with_borrow(",
+                    "pub fn is_empty(mut n: i32) -> i32 {",
+                ],
+            ),
+            (
+                "src/main_c.rs".to_string(),
+                [
+                    "    /// `Count`, which functions change. Read it with `COUNT2_STATE.with_borrow(",
+                    "fn is_empty2(mut n: i32) -> i32 {",
+                ],
+            ),
+        ] {
+            for want in wants {
+                let code = &rendered[&file];
+                assert!(code.contains(want), "{file}: {want}\n---\n{code}");
+            }
+        }
+        let outline = skeleton.outline(&skeleton::Filled::default());
+        let want = "fn is_empty2(mut n: i32) -> i32 { ... } // C `isEmpty`\n";
+        assert!(outline.contains(want), "{want}\n---\n{outline}");
+    }
+}
+
+/// Issue #316: a variable of a typedef read through another header starts as
+/// `PointS { .. }`, the struct behind it, which the module did not import
+/// (E0422). So do a struct in a struct, and an enum.
+#[test]
+fn the_structs_of_a_first_value_are_imported() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "common.h",
+            "enum kind { NONE, SOME };
+struct inner { enum kind kind; int n[2]; };
+typedef struct outer_s { struct inner inner; int x; } outer;
+typedef outer again;
+",
+        ),
+        (
+            "draw.h",
+            "#include \"common.h\"\nint draw(const outer *o);\n",
+        ),
+        (
+            "draw.c",
+            "#include \"draw.h\"\nint draw(const outer *o) { return o->x; }\n",
+        ),
+        (
+            "main.c",
+            "#include \"draw.h\"
+static again o = {{SOME, {1, 2}}, 3};
+int main(void) { o.x++; return draw(&o); }
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let files = skeleton::generate(&program, "values").render_alone().files;
+    let main = &files["src/main_c.rs"];
+    for want in [
+        "use crate::common::{Again, Inner, Kind, OuterS};\n",
+        "    OuterS { inner: Inner { kind: Kind::Some, n: [1, 2] }, x: 3 }\n",
+    ] {
+        assert!(main.contains(want), "{want}\n---\n{main}");
+    }
+}
+
+/// Issue #316: an `extern` declaration with a comment above it, or with an
+/// attribute, was read as the definition: the variable came twice, once
+/// zero, and the `use` of one of them did not build (E0252).
+#[test]
+fn a_documented_extern_declaration_defines_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "limits_of.h",
+            "/** The most rows. */
+extern const int MAX_ROWS;
+/** The rows read. */
+extern int rows __attribute__((aligned(16)));
+",
+        ),
+        (
+            "rows.c",
+            "#include \"limits_of.h\"\nconst int MAX_ROWS = 40;\nint rows = 2;\n",
+        ),
+        (
+            "main.c",
+            "#include \"limits_of.h\"\nint main(void) { return ++rows > MAX_ROWS; }\n",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let variables: Vec<(&str, &str)> = program
+        .modules
+        .iter()
+        .flat_map(|m| m.items.iter().map(|i| (m.file.as_str(), i)))
+        .filter(|(_, i)| matches!(i, Item::Const(_)))
+        .map(|(file, i)| (file, i.name()))
+        .collect();
+    assert_eq!(variables, [("rows.c", "MAX_ROWS"), ("rows.c", "rows")]);
+}
+
 /// Issue #181: an enum whose values the program combines as bits, or that
 /// has two names for one value, is the integer it is in C, with its
 /// constants; any other stays a Rust enum.
@@ -2167,6 +3061,107 @@ fn an_enum_whose_values_are_combined_is_an_integer() {
     }
     assert!(!code.contains("pub const R13:"), "{code}");
     assert_eq!(skeleton.notes, Vec::<String>::new());
+}
+
+/// Issue #316: `typedef int bool;` makes `bool` an `int`, which keeps a 2,
+/// and C puts any number in an enum of that name (`return n;`). Rust's
+/// `bool` holds neither: it is for C's own `_Bool`.
+#[test]
+fn a_bool_of_the_programs_own_is_the_type_it_names() {
+    let used = "struct lamp { bool on; bool dim : 1; };
+static bool level = 2;
+static bool next(bool b) { level = b + 1; return level; }
+int main(void) { struct lamp l = {next(1), 1}; return l.on + l.dim; }
+";
+    // What names `bool`, what the skeleton declares for it, how its types
+    // are written and the first value of `level`.
+    let cases = [
+        ("typedef int bool;", "pub type Bool = i32;\n", "Bool", "2"),
+        (
+            "typedef unsigned char bool;",
+            "pub type Bool = u8;\n",
+            "Bool",
+            "2",
+        ),
+        (
+            "typedef enum { false, true } bool;",
+            "/// C `enum bool`, an integer as in C: a comparison or any other number may be put in it.\npub type Bool = u32;\n",
+            "Bool",
+            "2",
+        ),
+        // The enum has the name `Bool` already.
+        (
+            "typedef enum Bool { no, yes } bool;",
+            "pub type Bool2 = Bool;\n",
+            "Bool2",
+            "2",
+        ),
+        ("#include <stdbool.h>", "", "bool", "true"),
+        (
+            "typedef _Bool bool;",
+            "pub type Bool = bool;\n",
+            "bool",
+            "true",
+        ),
+        ("#define bool _Bool", "", "bool", "true"),
+    ];
+    for (named, declared, ty, first) in cases {
+        let program = program_of(&format!("{named}\n{used}"));
+        let skeleton = skeleton::generate(&program, "own");
+        let code = &skeleton.render_alone().files["src/main_c.rs"];
+        for want in [
+            declared.to_string(),
+            format!("    pub on: {ty},\n    pub dim: {ty},\n"),
+            format!("fn next(mut b: {ty}) -> {ty} {{"),
+            format!("pub static LEVEL_STATE: std::cell::RefCell<{ty}>"),
+        ] {
+            assert!(code.contains(&want), "{named}: {want}\n---\n{code}");
+        }
+        let level = skeleton.slots.iter().find(|s| s.ts_name == "level");
+        let body = level.and_then(|s| s.rule_body.as_deref()).unwrap_or("");
+        assert!(
+            body.starts_with(&format!("{{\n    {first}")),
+            "{named}: {body}"
+        );
+        assert!(!code.contains("pub enum Bool"), "{named}\n---\n{code}");
+    }
+}
+
+/// Issue #316: the `bool` of one `.c` file is not that of the file beside
+/// it, which reads `<stdbool.h>`; that of a header is.
+#[test]
+fn a_bool_of_the_programs_own_reaches_the_files_that_read_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        ("own.h", "typedef int bool;\nbool twice(bool b);\n"),
+        (
+            "own.c",
+            "#include \"own.h\"\nbool twice(bool b) { return b * 2; }\n",
+        ),
+        ("run.h", "int run(int n);\n"),
+        (
+            "run.c",
+            "#include \"own.h\"\n#include \"run.h\"\nstatic bool more(bool b) { return b + 1; }\nint run(int n) { return twice(more(n)); }\n",
+        ),
+        (
+            "main.c",
+            "#include <stdbool.h>\n#include \"run.h\"\nstatic bool some(bool b) { return !b; }\nint main(void) { return run(some(false)); }\n",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let files = skeleton::generate(&program, "both").render_alone().files;
+    for (file, want) in [
+        ("src/own.rs", "pub type Bool = i32;\n"),
+        ("src/own.rs", "pub fn twice(mut b: Bool) -> Bool {"),
+        ("src/run.rs", "use crate::own::{Bool, twice};\n"),
+        ("src/run.rs", "fn more(mut b: Bool) -> Bool {"),
+        ("src/main_c.rs", "fn some(mut b: bool) -> bool {"),
+    ] {
+        let code = &files[file];
+        assert!(code.contains(want), "{file}: {want}\n---\n{code}");
+    }
 }
 
 /// Issue #181: clang lists the elements of a partly filled initializer

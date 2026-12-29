@@ -1,0 +1,12 @@
+skipped tabs.txt:1: quantity must be positive: 0
+skipped tabs.txt:2: For input string: "99999999999"
+skipped tabs.txt:3: For input string: "free"
+skipped tabs.txt:4: bad price: -2.0
+skipped tabs.txt:5: bad price: NaN
+skipped tabs.txt:6: unknown entry: refund
+skipped tabs.txt:7: no tab for mina
+skipped tabs.txt:8: expected order PERSON ITEM QUANTITY PRICE, got 4 words
+skipped tabs.txt:10: mina already has a tab
+skipped tabs.txt:11: bad payment: -1.0
+skipped tabs.txt:12: unknown entry: late
+skipped tabs.txt:13: no tab for theo

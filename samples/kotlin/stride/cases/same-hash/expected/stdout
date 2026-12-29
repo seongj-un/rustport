@@ -1,0 +1,16 @@
+day  what    km  time  pace  note
+  1  run   1.00  5:00  5:00  BBBB
+  1  run   1.00  5:00  5:00  Q
+  1  run   1.00  5:00  5:00  AaAa
+  1  run   1.00  5:00  5:00  BBAa
+  1  run   1.00  5:00  5:00  a
+  1  run   1.00  5:00  5:00  AaBB
+  1  run   1.00  5:00  5:00  Aa
+  1  run   1.00  5:00  5:00  BB
+week  1 |==== 8.0
+         0
+kinds: {run=8}
+places: {BB=1.0, Aa=1.0, a=1.0, Q=1.0, AaBB=1.0, BBAa=1.0, AaAa=1.0, BBBB=1.0}
+best pace over 0-5 km: 5:00/km
+longest: 1.0 km on day 1, BBBB
+km in all: 8.0

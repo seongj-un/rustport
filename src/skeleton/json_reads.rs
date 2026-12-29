@@ -6,6 +6,7 @@
 //! the types derive `serde::Deserialize`, only in a program that reads JSON
 //! into an object type: every other skeleton stays as it was.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{Item, Program, Type};
@@ -24,16 +25,30 @@ pub struct JsonReads {
 }
 
 /// The declared types JSON cannot give, by (file, name): classes, and types
-/// that hold a `Map`, a `Date`, a function or another such type.
+/// that hold a `Map`, a `Date`, a function, a union with an [`OtherTag`] or
+/// another such type.
 pub(super) struct JsonTypes<'p> {
-    refused: BTreeSet<Key<'p>>,
+    refused: BTreeMap<Key<'p>, Refused>,
     pub(super) reads: JsonReads,
 }
+
+/// Why JSON cannot give a type: the [`OtherTag`] in it, `None` for the rest.
+type Refused = Option<String>;
+
+/// The field that tells the members of a union apart when its values are
+/// booleans or numbers (issue #162): the enum's JSON is written by hand, for
+/// serde knows only a tag that is a string, and nothing reads it.
+pub(super) type OtherTag<'a, 't> = &'a dyn Fn(&'t [Type]) -> Option<String>;
 
 impl<'p> JsonTypes<'p> {
     /// `None` when no value of unknown type becomes an object type JSON can
     /// give (or a type parameter: the caller of a generic reader names it).
-    pub(super) fn of(program: &'p Program) -> Option<JsonTypes<'p>> {
+    /// Each read that is left out for an [`OtherTag`] goes to `notes`.
+    pub(super) fn of(
+        program: &'p Program,
+        tag: OtherTag<'_, 'p>,
+        notes: &mut Vec<String>,
+    ) -> Option<JsonTypes<'p>> {
         if program.json_reads.is_empty() {
             return None;
         }
@@ -43,24 +58,30 @@ impl<'p> JsonTypes<'p> {
         let mut pending = Vec::new();
         for (key, (_, item)) in &items {
             let mut named = Vec::new();
-            let fits = match item {
+            let fits = match *item {
                 // A trait object; its methods are not among the fields.
-                Item::Interface(i) if i.objects.is_some() => false,
-                Item::Interface(i) => i.fields.iter().all(|f| parts(&f.ty, &mut named)),
-                Item::TypeAlias(a) => parts(&a.ty, &mut named),
-                _ => false,
+                Item::Interface(i) if i.objects.is_some() => Err(None),
+                Item::Interface(i) => {
+                    (i.fields.iter()).try_for_each(|f| parts(&f.ty, &mut named, tag))
+                }
+                Item::TypeAlias(a) => parts(&a.ty, &mut named, tag),
+                _ => Err(None),
             };
-            if !fits || named.iter().any(|n| !items.contains_key(n)) {
-                pending.push(*key);
+            if let Err(why) = fits {
+                pending.push((*key, why));
+            } else if named.iter().any(|n| !items.contains_key(n)) {
+                pending.push((*key, None));
             }
             for n in named {
                 holders.entry(n).or_default().push(*key);
             }
         }
-        let mut refused = BTreeSet::new();
-        while let Some(key) = pending.pop() {
-            if refused.insert(key) {
-                pending.extend(holders.get(&key).into_iter().flatten());
+        let mut refused = BTreeMap::new();
+        while let Some((key, why)) = pending.pop() {
+            if let Entry::Vacant(new) = refused.entry(key) {
+                let holders = holders.get(&key).into_iter().flatten();
+                pending.extend(holders.map(|holder| (*holder, why.clone())));
+                new.insert(why);
             }
         }
         let mut types = JsonTypes {
@@ -69,13 +90,21 @@ impl<'p> JsonTypes<'p> {
         };
         let mut reads = JsonReads::default();
         for read in &program.json_reads {
-            if types.holds(&read.ty) && has_object(&read.ty, &items) {
-                let kind = if read.keys_unseen {
-                    &mut reads.declared
-                } else {
-                    &mut reads.whole
-                };
-                kind.insert(on_a_line(&written(&read.ty)));
+            let ty = on_a_line(&written(&read.ty));
+            match types.check(&read.ty, tag) {
+                Ok(()) if has_object(&read.ty, &items) => {
+                    let kind = if read.keys_unseen {
+                        &mut reads.declared
+                    } else {
+                        &mut reads.whole
+                    };
+                    kind.insert(ty);
+                }
+                Err(Some(tag)) => notes.push(format!(
+                    "{}:{}: JSON에서 읽는 타입 {ty}: 판별 필드 {tag}의 값이 문자열이 아닌 유니언이 있어 js::json_as로 만들 수 없음",
+                    read.file, read.line
+                )),
+                _ => {}
             }
         }
         // Two types of one name in two files: the check that loses nothing.
@@ -85,15 +114,23 @@ impl<'p> JsonTypes<'p> {
     }
 
     /// Whether JSON can give every part of `ty`.
-    pub(super) fn holds(&self, ty: &Type) -> bool {
+    pub(super) fn holds<'t>(&self, ty: &'t Type, tag: OtherTag<'_, 't>) -> bool {
+        self.check(ty, tag).is_ok()
+    }
+
+    fn check<'t>(&self, ty: &'t Type, tag: OtherTag<'_, 't>) -> Result<(), Refused> {
         let mut named = Vec::new();
-        parts(ty, &mut named) && !named.iter().any(|n| self.refused.contains(n))
+        parts(ty, &mut named, tag)?;
+        match named.iter().find_map(|n| self.refused.get(n)) {
+            Some(why) => Err(why.clone()),
+            None => Ok(()),
+        }
     }
 }
 
 /// Whether JSON can give `ty`, apart from the declared types in it, which
 /// go to `named`.
-fn parts<'t>(ty: &'t Type, named: &mut Vec<Key<'t>>) -> bool {
+fn parts<'t>(ty: &'t Type, named: &mut Vec<Key<'t>>, tag: OtherTag<'_, 't>) -> Result<(), Refused> {
     match ty {
         Type::Number
         | Type::String
@@ -103,28 +140,35 @@ fn parts<'t>(ty: &'t Type, named: &mut Vec<Key<'t>>) -> bool {
         | Type::Unknown
         | Type::Any
         | Type::Literal { .. }
-        | Type::TypeParam { .. } => true,
-        Type::Array { element } => parts(element, named),
+        | Type::TypeParam { .. } => Ok(()),
+        Type::Array { element } => parts(element, named, tag),
         // The rules have no Rust type for a record with number keys.
+        Type::Record { key, .. } if matches!(**key, Type::Number) => Err(None),
         Type::Record { key, value } => {
-            !matches!(**key, Type::Number) && parts(key, named) && parts(value, named)
+            parts(key, named, tag)?;
+            parts(value, named, tag)
         }
         Type::Tuple { elements: types } | Type::Union { types } | Type::Intersection { types } => {
-            types.iter().all(|t| parts(t, named))
+            if let Type::Union { types } = ty
+                && let Some(tag) = tag(types)
+            {
+                return Err(Some(tag));
+            }
+            types.iter().try_for_each(|t| parts(t, named, tag))
         }
-        Type::Object { fields } => fields.iter().all(|f| parts(&f.ty, named)),
+        Type::Object { fields } => (fields.iter()).try_for_each(|f| parts(&f.ty, named, tag)),
         Type::Named { name, file, args } => {
             named.push((file, name));
-            args.iter().all(|a| parts(a, named))
+            args.iter().try_for_each(|a| parts(a, named, tag))
         }
-        _ => false,
+        _ => Err(None),
     }
 }
 
 /// The text of a type for the line of the prompt that names it between
 /// backticks: a text type of the program may hold a backtick, or characters
 /// that end or turn the line.
-fn on_a_line(text: &str) -> String {
+pub(super) fn on_a_line(text: &str) -> String {
     escape_controls(text).replace('`', "\\u{60}")
 }
 
@@ -218,7 +262,9 @@ mod tests {
                 "json_reads": [{"file": "a.ts", "line": 1, "ty": named("Task")}]
             });
             let program = Program::from_json(&program.to_string()).unwrap();
-            let types = JsonTypes::of(&program)?;
+            let mut notes = Vec::new();
+            let types = JsonTypes::of(&program, &|_| None, &mut notes)?;
+            assert!(notes.is_empty(), "{notes:?}");
             assert!(types.refused.is_empty(), "{:?}", types.refused);
             Some(types.reads.whole.into_iter().collect::<Vec<_>>())
         };

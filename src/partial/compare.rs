@@ -141,6 +141,7 @@ fn validate(plan: &Plan) -> Result<(), Error> {
             )));
         }
     }
+    let extensions = bind_py::extensions(plan.functions.iter().map(|f| f.file.as_str()));
     for f in &plan.functions {
         let types_ok = f
             .params
@@ -189,7 +190,7 @@ fn validate(plan: &Plan) -> Result<(), Error> {
             || !types_ok
             || !kinds_ok
             || !method_ok
-            || f.extension != bind_py::extension_of(&f.file)
+            || f.extension != extensions[f.file.as_str()]
         {
             return Err(Error::usage(format!(
                 "{PLAN_FILE}의 함수 항목이 규칙이 쓰는 모양이 아닙니다: {}",
@@ -786,13 +787,11 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     link(&linked, &plan)?;
     for module in plan.link_modules() {
         // A file that only defines records imports no extension.
-        if module.functions.is_empty() {
+        let Some(extension) = &module.extension else {
             continue;
-        }
+        };
         let dir = Path::new(&module.file).parent().unwrap_or(Path::new(""));
-        let to = linked
-            .join(dir)
-            .join(format!("{}.abi3.so", module.extension));
+        let to = linked.join(dir).join(format!("{extension}.abi3.so"));
         fs::copy(&built.library, &to).map_err(|e| {
             Error::failed(format!(
                 "확장 모듈을 놓지 못했습니다: {}: {e}",
@@ -1945,6 +1944,67 @@ mod tests {
                 err.to_string()
                     .contains("함수 항목이 규칙이 쓰는 모양이 아닙니다"),
                 "{what}: {err}"
+            );
+        }
+    }
+
+    /// Issue #233: each file's extension module is the one the rules give
+    /// it among the files of the plan. One module for two files, or a
+    /// number where none is needed, is refused, and the linking code takes
+    /// the names of the plan: none for a file that only defines records.
+    #[test]
+    fn a_plan_gives_each_file_the_extension_of_the_rules() {
+        let function = |file: &str, extension: &str| {
+            json!({
+                "id": format!("{file}:rate"), "file": file, "name": "rate",
+                "extension": extension, "rust_path": "partial_core::m::rate",
+                "params": [], "returns": "i64", "throws": false,
+            })
+        };
+        let plan = |functions: &[(&str, &str)]| -> Plan {
+            let functions: Vec<Value> = functions.iter().map(|(f, e)| function(f, e)).collect();
+            serde_json::from_value(json!({
+                "schema_version": 3, "lang": "python", "selected": [], "bundle": [],
+                "functions": functions,
+                "records": [{
+                    "id": "geom.py:Point", "file": "geom.py", "name": "Point",
+                    "python_type": "geom.Point", "rust_path": "partial_core::geom::Point",
+                    "kind": "dataclass",
+                    "fields": [{"name": "x", "rust_name": "x", "owned": "f64"}],
+                }],
+            }))
+            .unwrap()
+        };
+        let good = plan(&[("a_b.py", "_rustport_a_b2"), ("a/b.py", "_rustport_a_b")]);
+        assert!(validate(&good).is_ok(), "{:?}", validate(&good).err());
+        let linked: Vec<(String, Option<String>)> = good
+            .link_modules()
+            .into_iter()
+            .map(|m| (m.file, m.extension))
+            .collect();
+        assert_eq!(
+            linked,
+            [
+                ("a_b.py".to_string(), Some("_rustport_a_b2".to_string())),
+                ("a/b.py".to_string(), Some("_rustport_a_b".to_string())),
+                ("geom.py".to_string(), None),
+            ]
+        );
+        for (functions, id) in [
+            (
+                vec![("a_b.py", "_rustport_a_b"), ("a/b.py", "_rustport_a_b")],
+                "a_b.py:rate",
+            ),
+            (
+                vec![("a_b.py", "_rustport_a_b"), ("a/b.py", "_rustport_a_b2")],
+                "a_b.py:rate",
+            ),
+            (vec![("a_b.py", "_rustport_a_b2")], "a_b.py:rate"),
+        ] {
+            let err = validate(&plan(&functions)).expect_err(id).to_string();
+            assert!(
+                err.ends_with(&format!("함수 항목이 규칙이 쓰는 모양이 아닙니다: {id}")),
+                "{functions:?}: {err}"
             );
         }
     }

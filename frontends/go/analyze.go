@@ -5,6 +5,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 )
 
@@ -41,6 +42,10 @@ type useFlags struct {
 	// (keptAs); keptWritten: in one that a method of such a value may
 	// write into.
 	kept, keptWritten bool
+	// behind: a slice or map it has, which a copy of it shares, is written
+	// into, also through a variable that has a part of it (`m :=
+	// groups[k]; m[a]++`). Only what is said of kept values reads it.
+	behind bool
 }
 
 // owned: the function needs its own value (a Vec or map by value): it
@@ -61,6 +66,15 @@ func (f *useFlags) merge(o useFlags) {
 	f.nilCheck = f.nilCheck || o.nilCheck
 	f.kept = f.kept || o.kept
 	f.keptWritten = f.keptWritten || o.keptWritten
+	f.behind = f.behind || o.behind
+}
+
+// mergeKept takes over what is done with a slice or map that is in a part
+// of a value, or in another variable, for what is said of kept values only.
+func (f *useFlags) mergeKept(o useFlags) {
+	f.kept = f.kept || o.kept
+	f.keptWritten = f.keptWritten || o.keptWritten
+	f.behind = f.behind || o.behind || o.addressed || o.passed
 }
 
 // mutatingStd are the standard functions that change their first
@@ -120,6 +134,9 @@ func (x *extractor) analyzeParams() {
 			}
 		}
 		if x.readImplementers() {
+			changed = true
+		}
+		if x.readLiterals() {
 			changed = true
 		}
 		if !changed {
@@ -204,9 +221,98 @@ func (x *extractor) readImplementers() (changed bool) {
 	return changed
 }
 
-// usesOf walks root for the uses of obj.
+// maxAliasDepth: an alias of an alias is followed this far.
+const maxAliasDepth = 4
+
+// aliasAt is an alias met at a depth in root.
+type aliasAt struct {
+	root  ast.Node
+	v     types.Object
+	depth int
+}
+
+// bodyUses is the code of a function to look aliases up in: its nodes in
+// order, the index of the node around each (-1 for the function's body),
+// and the uses of each variable. It has no list of the nodes around every
+// use: `x + x + ..` has as many levels as uses.
+type bodyUses struct {
+	nodes  []ast.Node
+	around []int
+	uses   map[types.Object][]int
+}
+
+func usesIn(root ast.Node, info *types.Info) *bodyUses {
+	b := &bodyUses{uses: map[types.Object][]int{}}
+	at := -1
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			at = b.around[at]
+			return true
+		}
+		b.nodes, b.around = append(b.nodes, n), append(b.around, at)
+		at = len(b.nodes) - 1
+		if id, ok := n.(*ast.Ident); ok {
+			if v, ok := info.Uses[id].(*types.Var); ok && !v.IsField() && !isPkgVar(v) {
+				b.uses[v] = append(b.uses[v], at)
+			}
+		}
+		return true
+	})
+	return b
+}
+
+// each calls read with every use of v, in order: the nodes from the root
+// down to it. The ones two uses have in common are kept from one to the
+// next.
+func (b *bodyUses) each(v types.Object, read func(id *ast.Ident, stack []ast.Node)) {
+	var stack []ast.Node
+	var at, below []int // the indexes of the nodes in stack, and of those to add
+	for _, use := range b.uses[v] {
+		below = below[:0]
+		for i := use; ; i = b.around[i] {
+			for len(at) > 0 && at[len(at)-1] > i { // not around i
+				at, stack = at[:len(at)-1], stack[:len(stack)-1]
+			}
+			if i < 0 || len(at) > 0 && at[len(at)-1] == i {
+				break
+			}
+			below = append(below, i)
+		}
+		for _, i := range slices.Backward(below) {
+			at, stack = append(at, i), append(stack, b.nodes[i])
+		}
+		read(b.nodes[use].(*ast.Ident), stack)
+	}
+}
+
+// usesOf walks root for the uses of obj. An alias is looked up in an index
+// of all of root's, once for each depth, for a function may have many
+// (`p = p.next`).
 func (x *extractor) usesOf(obj types.Object, root ast.Node, info *types.Info, depth int) useFlags {
 	var f useFlags
+	if depth > 0 {
+		at := aliasAt{root, obj, depth}
+		if read, ok := x.aliasFlags[at]; ok {
+			return read
+		}
+		body := x.bodies[root]
+		if body == nil {
+			body = usesIn(root, info)
+			if x.bodies == nil {
+				x.bodies = map[ast.Node]*bodyUses{}
+			}
+			x.bodies[root] = body
+		}
+		body.each(obj, func(id *ast.Ident, stack []ast.Node) {
+			x.classify(id, stack, info, root, depth, &f)
+		})
+		if x.aliasFlags == nil {
+			x.aliasFlags = map[aliasAt]useFlags{}
+		}
+		x.aliasFlags[at] = f
+		return f
+	}
+	x.aliasFlags = nil // what the functions do may be known better now
 	var stack []ast.Node
 	ast.Inspect(root, func(n ast.Node) bool {
 		if n == nil {
@@ -220,6 +326,15 @@ func (x *extractor) usesOf(obj types.Object, root ast.Node, info *types.Info, de
 		return true
 	})
 	return f
+}
+
+// typeOf is the type of e, an invalid one when the type checker gave it
+// none: a value of a package from outside the module, which is not read.
+func typeOf(info *types.Info, e ast.Expr) types.Type {
+	if t := info.TypeOf(e); t != nil {
+		return t
+	}
+	return types.Typ[types.Invalid]
 }
 
 func unparen(e ast.Expr) ast.Expr {
@@ -236,6 +351,8 @@ func unparen(e ast.Expr) ast.Expr {
 func (x *extractor) classify(id *ast.Ident, stack []ast.Node, info *types.Info, root ast.Node, depth int, f *useFlags) {
 	var cur ast.Expr = id
 	inside := false
+	// behind: cur is in what a copy of the variable shares.
+	behind := false
 	i := len(stack) - 2
 climb:
 	for ; i >= 0; i-- {
@@ -247,6 +364,10 @@ climb:
 				break climb
 			}
 			inside = true
+			if t := info.TypeOf(cur); t != nil {
+				_, arr := t.Underlying().(*types.Array)
+				behind = behind || !arr
+			}
 			cur = p
 		case *ast.SliceExpr:
 			if p.X != cur {
@@ -268,7 +389,7 @@ climb:
 			if p.X != cur {
 				break climb
 			}
-			inside = true
+			inside, behind = true, true
 			cur = p
 		case *ast.SelectorExpr:
 			// `conf.Base`: the package-qualified name is the variable
@@ -292,6 +413,7 @@ climb:
 			}
 			if sel.Kind() == types.FieldVal {
 				inside = true
+				behind = behind || sel.Indirect()
 				cur = p
 				continue
 			}
@@ -302,6 +424,7 @@ climb:
 			// r[k] = v }`, issue #104). A struct whose field holds the
 			// map counts as changed only as a package variable.
 			if fn, ok := sel.Obj().(*types.Func); ok {
+				f.behind = f.behind || x.facts.writes[fn.Origin()]
 				if recv := fn.Type().(*types.Signature).Recv(); recv != nil {
 					if _, ptr := recv.Type().(*types.Pointer); ptr {
 						if !x.byEffect(fn.Origin()) || x.facts.writes[fn.Origin()] {
@@ -324,6 +447,11 @@ climb:
 	if i < 0 {
 		return
 	}
+	if len(stack) > 1 { // from a file down
+		if fd, ok := stack[1].(*ast.FuncDecl); ok {
+			root = fd.Body // where a local variable is used
+		}
+	}
 	switch p := stack[i].(type) {
 	case *ast.AssignStmt:
 		for j, lhs := range p.Lhs {
@@ -332,6 +460,7 @@ climb:
 			}
 			if inside {
 				f.mutated = true
+				f.behind = f.behind || behind
 				continue
 			}
 			if len(p.Rhs) == len(p.Lhs) {
@@ -343,23 +472,32 @@ climb:
 			f.rebound = true
 		}
 		for j, rhs := range p.Rhs {
-			if rhs != cur || len(p.Lhs) != len(p.Rhs) {
+			// `m, ok := groups[k]` has one of these too; `m = groups, k`
+			// is in a program whose type errors were passed over.
+			if rhs != cur || j >= len(p.Lhs) {
 				continue
 			}
 			x.keptInPlace(p.Lhs[j], cur, info, f)
-			if !inside {
+			if inside {
+				x.partInto(p.Lhs[j], info, root, depth, f)
+			} else {
 				x.aliasedInto(p.Lhs[j], info, root, depth, f)
 			}
 		}
 	case *ast.ValueSpec:
 		for j, v := range p.Values {
-			if v == cur && !inside && j < len(p.Names) {
+			switch {
+			case v != cur || j >= len(p.Names):
+			case inside:
+				x.partInto(p.Names[j], info, root, depth, f)
+			default:
 				x.aliasedInto(p.Names[j], info, root, depth, f)
 			}
 		}
 	case *ast.IncDecStmt:
 		if inside {
 			f.mutated = true
+			f.behind = f.behind || behind
 		} else {
 			f.rebound = true
 		}
@@ -368,9 +506,13 @@ climb:
 		if p.Tok == token.ASSIGN && (p.Key == cur || p.Value == cur) {
 			if inside {
 				f.mutated = true
+				f.behind = f.behind || behind
 			} else {
 				f.rebound = true
 			}
+		}
+		if p.X == cur && p.Value != nil {
+			x.partInto(p.Value, info, root, depth, f)
 		}
 	case *ast.UnaryExpr:
 		if p.Op == token.AND {
@@ -441,7 +583,7 @@ func (x *extractor) aliasedInto(lhs ast.Expr, info *types.Info, root ast.Node, d
 		f.stored = true
 		return
 	}
-	if depth >= 4 {
+	if depth >= maxAliasDepth {
 		f.stored = true
 		return
 	}
@@ -464,7 +606,7 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 				}
 			case "delete", "clear", "copy":
 				if k == 0 {
-					f.mutated = true
+					f.mutated, f.behind = true, true
 				}
 			}
 			return
@@ -494,6 +636,7 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 	callee := calleeOf(call, info)
 	if callee == nil {
 		f.passed = f.passed || shared
+		x.keptByValue(call, k, info, f)
 		return
 	}
 	// An interface method: the analysis does not know which body runs.
@@ -503,7 +646,7 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 	if x.stdPkg(callee.Pkg()) {
 		key := stdKey(callee)
 		if k == 0 && mutatingStd[key] || scanWrites(key, k) {
-			f.mutated = true
+			f.mutated, f.behind = true, true
 		}
 		if keepsArgs[key] {
 			f.passed = f.passed || shared
@@ -514,13 +657,9 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 	if !ok || sig.Params().Len() == 0 {
 		return
 	}
-	idx := k
-	if idx >= sig.Params().Len() {
-		idx = sig.Params().Len() - 1
-	}
-	pv := sig.Params().At(idx)
+	pv := paramOf(sig, k)
 	if origin := callee.Origin(); origin != callee {
-		pv = origin.Type().(*types.Signature).Params().At(idx)
+		pv = paramOf(origin.Type().(*types.Signature), k)
 	}
 	pf := x.paramFlags[pv]
 	if pf.mutated || pf.addressed {
@@ -530,13 +669,22 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 	if pf.owned() && !inside {
 		f.stored = true
 	}
-	if len(x.keepers) > 0 {
-		x.keptBy(pv.Type(), info.TypeOf(call.Args[k]), f)
+	t := info.TypeOf(call.Args[k])
+	if len(x.keepers) == 0 || t == nil {
+		return
+	}
+	if _, basic := t.Underlying().(*types.Basic); !basic {
+		x.keptBy(pv.Type(), t, f)
 		if all, ok := x.ifaceFlags[pv]; ok {
 			pf = all
 		}
-		f.kept, f.keptWritten = f.kept || pf.kept, f.keptWritten || pf.keptWritten
+		f.mergeKept(pf)
 	}
+}
+
+// paramOf is the parameter that argument k of a call goes to.
+func paramOf(sig *types.Signature, k int) *types.Var {
+	return sig.Params().At(min(k, sig.Params().Len()-1))
 }
 
 // stdPkg: a standard library package (a module path may have no dot
@@ -632,6 +780,12 @@ type pkgVarUse struct {
 	info  *types.Info
 }
 
+// initial is the initial value of a package variable.
+type initial struct {
+	value ast.Expr
+	info  *types.Info
+}
+
 // pkgVarFlags reads the uses of package variable v file by file, as
 // usesOf over each file would, from an index of every package variable's
 // uses built in one walk (indexPkgVarUses). Walking every file once per
@@ -652,10 +806,22 @@ func (x *extractor) pkgVarFlags(v *types.Var) []useFlags {
 	return out
 }
 
+// funcUse is where a function is named first and how many times it is: in
+// is the function around that, nil outside of one, and called tells that it
+// is a call that runs at most once each time in does.
+type funcUse struct {
+	in     *ast.FuncDecl
+	info   *types.Info
+	called bool
+	times  int
+}
+
 // indexPkgVarUses notes every use of a package variable in the program,
-// in file order.
+// in file order, the initial values, and where the functions are named.
 func (x *extractor) indexPkgVarUses() {
 	x.pkgUses = map[*types.Var][]pkgVarUse{}
+	x.initials = map[*types.Var]initial{}
+	x.funcUses = map[*types.Func]*funcUse{}
 	for _, p := range x.m.order {
 		for _, f := range p.files {
 			var stack []ast.Node
@@ -665,8 +831,24 @@ func (x *extractor) indexPkgVarUses() {
 					return true
 				}
 				stack = append(stack, n)
+				if spec, ok := n.(*ast.ValueSpec); ok && len(stack) == 3 {
+					for i, name := range spec.Names {
+						if v, ok := p.info.Defs[name].(*types.Var); ok && len(spec.Values) > 0 {
+							x.initials[v] = initial{spec.Values[min(i, len(spec.Values)-1)], p.info}
+						}
+					}
+				}
 				id, ok := n.(*ast.Ident)
 				if !ok {
+					return true
+				}
+				if fn, ok := p.info.Uses[id].(*types.Func); ok {
+					if u := x.funcUses[fn.Origin()]; u != nil {
+						u.times++
+					} else if _, own := x.declOf[fn.Origin()]; own {
+						in, called := calledOnce(stack)
+						x.funcUses[fn.Origin()] = &funcUse{in, p.info, called, 1}
+					}
 					return true
 				}
 				v, ok := p.info.Uses[id].(*types.Var)

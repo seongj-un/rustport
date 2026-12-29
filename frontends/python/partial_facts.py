@@ -27,6 +27,10 @@ import os
 import re
 import sys
 
+# `python3 -I` leaves the folder of the script out.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from source_dirs import is_source_dir, shown_dir
+
 MAX_FILE_BYTES = 1 << 20
 MAX_FILES = 5000
 # A surrogate code point (`"\ud800"`): a Python str may hold one, no Rust
@@ -349,12 +353,10 @@ class Project:
         def unreadable(error):
             # Passed over, its modules would be missing from every fact
             # (issue #145).
-            rel = os.path.relpath(error.filename, self.src).replace(os.sep, "/")
-            sys.exit(f"partial_facts.py: cannot read the folder {'src' if rel == '.' else rel}: {error.strerror}")
+            sys.exit(f"partial_facts.py: cannot read the folder {shown_dir(error.filename, self.src)}: {error.strerror}")
 
         for root, dirs, files in os.walk(self.src, onerror=unreadable, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__"
-                             and not os.path.islink(os.path.join(root, d)))
+            dirs[:] = sorted(d for d in dirs if is_source_dir(d) and not os.path.islink(os.path.join(root, d)))
             for name in sorted(files):
                 if not name.endswith(".py"):
                     continue
@@ -2303,7 +2305,9 @@ class Facts:
     def changes(self, module, node, local):
         """`change_targets(node)`, plus the first argument of a standard
         function that changes it in place (`heapq.heappush(h, x)`,
-        `from bisect import insort; insort(xs, x)`), as a receiver."""
+        `from bisect import insort; insort(xs, x)`), as a receiver. One
+        that comes through a module of the project counts too
+        (`util.heapq.heappush(h, x)`)."""
         out = change_targets(node)
         if not (isinstance(node, ast.Call) and node.args):
             return out
@@ -2316,9 +2320,22 @@ class Facts:
             base = module.imported.get(func.value.id)
             if base is not None and base[1] is None:
                 found = (base[0], func.attr)
-        if found and found[1] in MUTATING_FUNCTIONS.get(found[0], ()):
+        if found and found[1] in MUTATING_FUNCTIONS.get(found[0], ()) or self.changes_through(module, func, local):
             out = out + [(node.args[0], True)]
         return out
+
+    def changes_through(self, module, func, local):
+        """Whether `func` may name one of MUTATING_FUNCTIONS by way of a
+        module of the project."""
+        chain = dotted_chain(func)
+        if chain is None or chain[0] in local:
+            return False
+        for way, used in self.all_ways(module, *chain):
+            if way is not None and way[0] == "external":
+                names = [*([way[2]] if way[2] else ()), *chain[1][used:]]
+                if len(names) == 1 and names[0] in MUTATING_FUNCTIONS.get(way[1], ()):
+                    return True
+        return False
 
     # ---- what a module runs when it is imported
 

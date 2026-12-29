@@ -285,7 +285,7 @@
               "rest": false,
               "default": null,
               "pattern": null,
-              "mutated": false
+              "mutated": true
             }
           ],
           "returns": {

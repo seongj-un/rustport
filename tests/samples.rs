@@ -12,13 +12,16 @@ use common::{parse_report, repo, rustport, shared_target, stderr_text, stdout_te
 
 /// Samples without a hand-written reference crate (`<lang>/<name>`): the
 /// Go sample's own conversion is compared with it in stage 4B
-/// (docs/convert-go.md). The partial conversion samples have a reference
-/// core instead (`reference-partial/`, tests/partial_py.rs,
-/// tests/partial_ts.rs and tests/partial_c.rs). Every other sample must
-/// have one.
+/// (docs/convert-go.md), and the Java and Kotlin samples' will be (issues
+/// #344 and #345). The
+/// partial conversion samples have a reference core instead
+/// (`reference-partial/`, tests/partial_py.rs, tests/partial_ts.rs and
+/// tests/partial_c.rs). Every other sample must have one.
 const WITHOUT_REFERENCE: &[&str] = &[
     "c/blockpack",
     "go/invstock",
+    "java/tabbook",
+    "kotlin/stride",
     "python/depots",
     "python/dupfind",
     "ts/namematch",
@@ -99,7 +102,9 @@ fn there_is_one_sample_per_language() {
     // partial conversion (docs/partial.md, docs/partial-ts.md).
     assert_eq!(
         langs,
-        ["c", "c", "go", "python", "python", "python", "ts", "ts"]
+        [
+            "c", "c", "go", "java", "kotlin", "python", "python", "python", "ts", "ts"
+        ]
     );
 }
 

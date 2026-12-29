@@ -2534,25 +2534,55 @@ fn a_typescript_constant_of_another_file_is_shown_and_asked_for_before_its_reade
     );
 }
 
-/// The runtime's outline in a TypeScript fill lists the Node functions
-/// (`js::cwd`, `js::homedir`, those of `node:path`) by what the whole
-/// program uses, as a full conversion's does (issue #266). A request shows
-/// the functions to write, not the file around them, so here it is
-/// `main.ts`, which no request shows, that names `process.cwd()`: `js::cwd`
-/// is listed, and the others, which no file names, are not. The sources
-/// are read as text, so a comment is enough.
+/// The runtime's outline in a TypeScript fill lists the functions of
+/// `node:path` by what the whole program uses, as a full conversion's does
+/// (issue #266), and none that a core may not name (issue #353).
+///
+/// `consts.ts` sets a constant with `join` of `node:path` and `isDataFile`
+/// compares a name with it, so the constant is a value of the core that
+/// the model writes, with `js::path_join`. A request shows the
+/// declarations to write, not the file around them: the import that says
+/// where `join` is from stands in no request, and the outline lists
+/// `js::path_join` all the same.
+///
+/// `main.ts`, which no request shows, names `process.cwd()` and
+/// `os.homedir()` (the sources are read as text, so a comment is enough).
+/// A whole conversion lists `js::cwd` and `js::homedir` for that, and a
+/// partial request did too, under a system prompt that forbids both: the
+/// check refuses an answer that follows such an outline. They are not
+/// listed now, nor are `js::path_resolve` and `js::path_relative`, which
+/// read the current folder, nor what prints, reads or ends for a whole
+/// program.
 #[test]
-fn a_typescript_fill_lists_the_node_functions_the_program_uses() {
-    const COMMENT: &str = "// Run in the folder of the data: process.cwd().\n";
+fn a_typescript_fill_lists_the_node_functions_a_core_can_call() {
+    const COMMENT: &str = "// Run in the folder of the data: process.cwd(), or os.homedir().\n";
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let project = ages_project(dir.path());
-    let main = project.join("src/main.ts");
-    let source = fs::read_to_string(&main).unwrap();
-    write(&main, &format!("{source}{COMMENT}"));
+    let src = project.join("src");
+    let consts = fs::read_to_string(src.join("consts.ts")).unwrap();
+    write(
+        &src.join("consts.ts"),
+        &format!(
+            "import {{ join }} from \"node:path\";\n\n{consts}export const dataFile = join(\"data\", \"names.txt\");\n"
+        ),
+    );
+    let ages = with(
+        &fs::read_to_string(src.join("ages.ts")).unwrap(),
+        "import { daysInYear, ",
+        "import { dataFile, daysInYear, ",
+    );
+    write(
+        &src.join("ages.ts"),
+        &format!(
+            "{ages}\nexport function isDataFile(name: string): boolean {{\n  return name === dataFile;\n}}\n"
+        ),
+    );
+    let main = fs::read_to_string(src.join("main.ts")).unwrap();
+    write(&src.join("main.ts"), &format!("{main}{COMMENT}"));
     // A script without an answer: the run stops at its first request.
     let run = fill_of(
-        "ages.ts:age",
+        "ages.ts:isDataFile",
         &project,
         &dir.path().join("out"),
         Vec::new(),
@@ -2562,16 +2592,53 @@ fn a_typescript_fill_lists_the_node_functions_the_program_uses() {
     assert!(!run.accepted());
     assert_eq!(run.requests.len(), 1);
     let prompt = &run.requests[0].prompt;
-    assert!(prompt.contains("pub fn cwd("), "{prompt}");
-    for hidden in [
-        // `main.ts` itself.
-        "the folder of the data",
-        "pub fn homedir(",
+    for shown in [
+        // The constant, which the model writes: its file is asked first.
+        "Write these functions of src/consts.rs, converted from `consts.ts`:",
+        "export const dataFile = join(\"data\", \"names.txt\");",
+        "TypeScript `dataFile`",
+        // What it is written with.
         "pub fn path_join(",
+        "pub fn path_basename(",
         "pub struct PathParts",
+    ] {
+        assert!(prompt.contains(shown), "{shown}:\n{prompt}");
+    }
+    for hidden in [
+        // The import of `consts.ts` and `main.ts` itself.
+        "from \"node:path\"",
+        "the folder of the data",
+        // What the system prompt forbids a core.
+        "pub fn cwd(",
+        "pub fn homedir(",
+        "pub fn path_resolve(",
+        "pub fn path_relative(",
+        "pub fn console_log(",
+        "pub fn read_file_utf8(",
+        "pub fn argv(",
+        "pub fn exit(",
+        "pub fn exists(",
+        "pub fn rt_",
     ] {
         assert!(!prompt.contains(hidden), "{hidden}:\n{prompt}");
     }
+    // The system prompt of the same request forbids each of those names.
+    let system = &run.requests[0].system;
+    for name in [
+        "`cwd`",
+        "`homedir`",
+        "`path_resolve`",
+        "`path_relative`",
+        "`console_log`",
+        "`read_file_utf8`",
+        "`argv`",
+        "`exit`",
+        "`exists`",
+        "`rt_`",
+    ] {
+        assert!(system.contains(name), "{name}:\n{system}");
+    }
+    assert!(!system.contains("`path_join`"), "{system}");
 }
 
 /// A TypeScript difference: a `distance` that is wrong compiles, the

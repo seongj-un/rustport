@@ -1,0 +1,57 @@
+tab              orders    charged       owed stamps
+ann                   1       2.00       2.00      0
+bob                   1       4.50       4.50      0
+cho                   1       7.50       7.50      1
+dan                   1      11.00      11.00      2
+eve                   1       3.00       3.00      0
+fay                   1       6.50       6.50      1
+gus                   1      10.50      10.50      2
+hal                   1      15.00      15.00      3
+ivy                   1       4.00       4.00      0
+jin                   1       8.50       8.50      1
+kai                   1      13.50      13.50      2
+lee                   1      19.00      19.00      3
+moe                   1       5.00       5.00      1
+nari                  1      10.50      10.50      2
+oh                    1      16.50      16.50      3
+park                  1      23.00      23.00      4
+quinn                 1       6.00       6.00      1
+rosa                  1      12.50      12.50      2
+seo                   1      19.50      19.50      3
+tom                   1      27.00      27.00      5
+uma                   1       7.00       7.00      1
+vic                   1      14.50      14.50      2
+wes                   1      22.50      22.50      4
+xia                   1      31.00      31.00      6
+yun                   1       8.00       8.00      1
+zed                   1      16.50      16.50      3
+people:
+  moe -> moe
+  gus -> gus
+  uma -> uma
+  lee -> lee
+  jin -> jin
+  dan -> dan
+  vic -> vic
+  xia -> xia
+  hal -> hal
+  kai -> kai
+  tom -> tom
+  yun -> yun
+  eve -> eve
+  zed -> zed
+  nari -> nari
+  oh -> oh
+  seo -> seo
+  park -> park
+  fay -> fay
+  ann -> ann
+  wes -> wes
+  quinn -> quinn
+  cho -> cho
+  ivy -> ivy
+  bob -> bob
+  rosa -> rosa
+sold: {latte=21, tea=42}
+over 20.0: park, tom, wes, xia
+owed in all: 324.5

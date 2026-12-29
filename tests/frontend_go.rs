@@ -572,6 +572,203 @@ fn a_large_file_of_one_construct_reads_in_little_memory() {
     );
 }
 
+/// Issue #231: an alias (`ys := xs`) makes the frontend look up what is
+/// done with it. It kept the nodes around every use of a variable for that,
+/// which is the square of a long expression: 855 MB for this one.
+#[test]
+fn a_long_expression_beside_an_alias_reads_in_little_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("go.mod"), "module big\n\ngo 1.27\n").unwrap();
+    let text = format!(
+        "package main\n\nimport \"fmt\"\n\nfunc sum(xs []int, x int) int {{\n\tys := xs\n\tys[0] = 1\n\treturn ys[0]{}\n}}\n\nfunc main() {{ fmt.Println(sum([]int{{1}}, 2)) }}\n",
+        " + x".repeat(10_000)
+    );
+    fs::write(src.join("main.go"), text).unwrap();
+    let program = rustport::frontend_go::extract_go_within(&src, 256 * 1024 * 1024)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let sum = function(&program, "main.go", "sum");
+    assert!(sum.params[0].mutated, "the alias writes into xs");
+}
+
+/// Issue #231: so does a map element that is taken out in a loop, and so do
+/// the names of many functions: neither keeps the nodes around every one.
+#[test]
+fn a_long_expression_beside_a_map_element_reads_in_little_memory() {
+    const HEAD: &str = "package main
+
+import \"fmt\"
+
+type Command interface{ Run() }
+
+type add struct{ m map[string]int }
+
+func (c add) Run() { c.m[\"x\"]++ }
+
+var commands = map[string]Command{}
+
+";
+    let element = "\tg := map[string]map[string]int{\"a\": {}}
+\tfor k := range g {
+\t\tm := g[k]
+\t\tcommands[k] = add{m}
+\t}
+";
+    let functions: String = (0..10_000)
+        .map(|n| format!("func f{n}() int {{ return {n} }}\n"))
+        .collect();
+    let calls: String = (0..10_000).map(|n| format!(" + f{n}()")).collect();
+    for text in [
+        format!(
+            "{HEAD}func main() {{\n\tx := 1\n{element}\tfmt.Println(x{})\n}}\n",
+            " + x".repeat(10_000)
+        ),
+        format!("{HEAD}{functions}\nfunc main() {{\n{element}\tfmt.Println(1{calls})\n}}\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("go.mod"), "module big\n\ngo 1.27\n").unwrap();
+        fs::write(src.join("main.go"), text).unwrap();
+        let program = rustport::frontend_go::extract_go_within(&src, 256 * 1024 * 1024)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    }
+}
+
+/// Issue #231: type errors do not stop the reading of a module that uses
+/// cgo, which is listed with its reason. An assignment with more values
+/// than names there ended the frontend with a panic instead.
+#[test]
+fn too_many_values_in_a_module_with_cgo_leave_its_reason() {
+    let text = "package main
+
+import \"C\"
+
+type Command interface{ Run() }
+
+type add struct{ m map[string]int }
+
+func (c *add) Run() { c.m[\"x\"]++ }
+
+var commands = map[string]Command{}
+
+BODY
+
+func main() {}
+";
+    for body in [
+        "func f(m, n map[string]int) {\n\tvar a map[string]int\n\ta = n, m\n\tcommands[\"a\"] = &add{a}\n}",
+        "func f(m, n map[string]int) {\n\tvar a = n, m\n\tcommands[\"a\"] = &add{a}\n}",
+        "func (c *add) Set() {\n\tvar d *add\n\td = nil, c\n\td.m[\"y\"]++\n}",
+        "func (c *add) Set() {\n\tvar d = nil, c\n\td.Run()\n}",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("go.mod"), "module probe\n\ngo 1.27\n").unwrap();
+        fs::write(src.join("main.go"), text.replace("BODY", body)).unwrap();
+        let program = extract_go(&src).unwrap_or_else(|e| panic!("{body}\n{e}"));
+        let found: Vec<&str> = program
+            .unsupported
+            .iter()
+            .map(|u| u.construct.as_str())
+            .collect();
+        assert_eq!(found, ["cgo (import \"C\")"], "{body}");
+    }
+}
+
+/// Issue #231: a value of an outside package has no type here. Wherever it
+/// is next to a pointer that is followed, the reason is the import; a method
+/// that gave one to a standard function ended the frontend with a panic.
+#[test]
+fn values_of_an_outside_package_leave_their_reason() {
+    let text = "package main
+
+import (
+	\"errors\"
+	\"fmt\"
+	\"os\"
+	\"slices\"
+
+	\"example.com/style\"
+)
+
+type Command interface{ Run() }
+
+type Registry struct{ cmds []Command }
+
+type line struct {
+	r    *Registry
+	hook func(*Registry)
+	any  any
+}
+
+func (l line) Error() string { return \"line\" }
+
+type App struct{ commands Registry }
+
+var app = &App{}
+
+var lines []line
+
+func (r *Registry) Show() {
+	l := line{r: r}
+	BODY
+}
+
+func made() *Registry {
+	r := &Registry{}
+	l := line{r: r}
+	BODY
+	return r
+}
+
+func main() { app.commands.Show(); fmt.Println(made(), len(lines), errors.New(\"\"), os.Args, slices.Max([]int{1})) }
+";
+    for body in [
+        "fmt.Println(l, style.Bold(\"x\"))",
+        "fmt.Println(style.Bold(\"x\"), l)",
+        "fmt.Fprintln(style.Out, l)",
+        "fmt.Println(fmt.Sprint(style.Bold, l))",
+        "slices.SortFunc([]line{l}, style.Less)",
+        "_ = errors.Join(style.Err, l)",
+        "_ = slices.Index(style.Lines, l)",
+        "lines = append(lines, style.Lines...)",
+        "xs := append(style.Lines, l); fmt.Println(xs)",
+        "t := style.Theme{Of: r}; fmt.Println(t)",
+        "t := style.New(l); t.Of = r; fmt.Println(t, l)",
+        "l.any = style.Default; l.hook = style.Hook; l.hook(r)",
+        "for _, x := range style.Lines { x.r = r; fmt.Println(x, l) }",
+        "switch x := style.Default.(type) { case *Registry: x = r; default: fmt.Println(x, l) }",
+        "f := style.Default.(func(line, int)); f(l, style.N)",
+        "copy(style.Lines, []line{l})",
+        "x, ok := style.Table[r]; fmt.Println(x, ok, l)",
+        "defer style.Close(l); defer fmt.Println(style.N, l)",
+        "func(a any, b ...any) { fmt.Println(a, l) }(style.N, l)",
+        "fmt.Println(l, style.Pair[int, string]{}, [style.N]int{}, map[style.Key]*Registry{style.K: r})",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("go.mod"),
+            "module probe\n\ngo 1.27\n\nrequire example.com/style v1.0.0\n",
+        )
+        .unwrap();
+        fs::write(src.join("main.go"), text.replace("BODY", body)).unwrap();
+        let program = extract_go(&src).unwrap_or_else(|e| panic!("{body}\n{e}"));
+        let reason = "import from outside the module and the standard library (example.com/style)";
+        assert!(
+            program.unsupported.iter().any(|u| u.construct == reason),
+            "{body}\n{:?}",
+            program.unsupported
+        );
+    }
+}
+
 /// Issue #71: the most bits each call can give, for the runtime's cap.
 /// Constants and conversions, every value a local gets, what every call
 /// of a function passes for its parameter, os.Create's 0666; none for a
@@ -1009,6 +1206,22 @@ func main() {
     );
 }
 
+/// Where a program stops at a scanning function, and why.
+fn scan_stops(program: &Program) -> Vec<String> {
+    program
+        .unsupported
+        .iter()
+        .map(|u| {
+            let why = u
+                .construct
+                .strip_prefix("standard library function outside the v1 runtime (")
+                .and_then(|c| c.strip_suffix(')'))
+                .unwrap_or(&u.construct);
+            format!("{}:{} {why}", u.line, u.column)
+        })
+        .collect()
+}
+
 /// What the runtime's scanner cannot stand in for stops, with what it is:
 /// another reader (what is put back there is up to the reader), a target
 /// that is not the address of a bool, number, string or `[]byte`, targets
@@ -1054,20 +1267,8 @@ func main() {
 }
 "#,
     );
-    let stops: Vec<String> = program
-        .unsupported
-        .iter()
-        .map(|u| {
-            let why = u
-                .construct
-                .strip_prefix("standard library function outside the v1 runtime (")
-                .and_then(|c| c.strip_suffix(')'))
-                .unwrap_or(&u.construct);
-            format!("{}:{} {why}", u.line, u.column)
-        })
-        .collect();
     assert_eq!(
-        stops,
+        scan_stops(&program),
         [
             "14:12 fmt.Fscan from io.Reader",
             "15:14 fmt.Fscanln from *os.File",
@@ -1082,6 +1283,87 @@ func main() {
             "34:14 fmt.Sscan as a value",
         ]
     );
+}
+
+/// The reason names a long type by its outer part only: each call of a
+/// function that returns a struct of two of its argument's type makes the
+/// text of the type twice as long, 4 MB after 18 calls (issue #326).
+#[test]
+fn a_long_type_of_a_scan_target_is_cut() {
+    let nested = |calls: usize| format!("{}0{}", "twice(".repeat(calls), ")".repeat(calls));
+    let program = program_of(&format!(
+        r#"import "fmt"
+
+type pair[A, B any] struct {{
+	a A
+	b B
+}}
+
+func twice[T any](v T) struct{{ x, y T }} {{ return struct{{ x, y T }}{{v, v}} }}
+
+func both[T any](v T) pair[T, T] {{ return pair[T, T]{{v, v}} }}
+
+func main() {{
+	short, long := {}, {}
+	fmt.Scan(&short)
+	fmt.Scan(&long)
+	named, list := both(long), []struct{{ x, y int }}{{}}
+	fmt.Scan(&named)
+	fmt.Scan(&list)
+	fmt.Println(short, long, named, list)
+}}
+"#,
+        nested(2),
+        nested(18)
+    ));
+    assert_eq!(
+        scan_stops(&program),
+        [
+            "16:11 fmt.Scan into *struct{x struct{x int; y int}; y struct{x int; y int}}",
+            "17:11 fmt.Scan into *struct{...}",
+            "19:11 fmt.Scan into *main.pair[...]",
+            "20:11 fmt.Scan into *[]struct{x int; y int}",
+        ]
+    );
+}
+
+/// Go reads into a type over a float with any verb and refuses one that is
+/// no float's for `float64` itself; the runtime knows both as an `f64` and
+/// refuses it (issue #326). The verb is the one of that target.
+#[test]
+fn a_verb_that_go_reads_a_defined_float_with_stops() {
+    let stops = |call: &str| {
+        scan_stops(&program_of(&format!(
+            "import \"fmt\"\n\ntype temp float64\n\ntype level int\n\ntype alias = float64\n\nfunc three() (string, string, *temp) {{ return \"1\", \"%d\", new(temp) }}\n\nfunc main() {{\n\tvar t, u temp\n\tvar l level\n\tvar a alias\n\tvar f float64\n\tvar n int\n\tform := \"%d\"\n\t{call}\n\tfmt.Println(t, u, l, a, f, n, form)\n}}\n"
+        )))
+    };
+    for (call, want) in [
+        (
+            "fmt.Scanf(\"%d\", &t)",
+            r#"20:18 fmt.Scanf "%d" into *main.temp"#,
+        ),
+        (
+            "fmt.Sscanf(\"1 2 3\", \"%d %%d %5g %3s\", &n, &t, &u)",
+            r#"20:48 fmt.Sscanf "%s" into *main.temp"#,
+        ),
+    ] {
+        assert_eq!(stops(call), [want], "{call}");
+    }
+    for call in [
+        "fmt.Scanf(\"%f %5g\", &t, &u)",
+        "fmt.Scanf(\"%v\", &t)",
+        "fmt.Scanf(\"%d %d\", &l, &n)",
+        // The same error as Go's.
+        "fmt.Scanf(\"%d %d\", &a, &f)",
+        "fmt.Scanf(\"%5%%v\", &t)",
+        "fmt.Scanf(\"%v\", &t, &u)",
+        "fmt.Scan(&t)",
+        // Not known: a limit the documentation names.
+        "fmt.Scanf(form, &t)",
+        "fmt.Sscanf(three())",
+    ] {
+        assert!(stops(call).is_empty(), "{call}: {:?}", stops(call));
+    }
 }
 
 /// `%x` and `%q` can make a string that is not UTF-8, which the runtime's
@@ -1106,6 +1388,7 @@ fn scanning_text_from_hex_or_quotes_is_noted() {
     for call in [
         "fmt.Sscanf(\"4a\", \"%x\", &n)",
         "fmt.Sscanf(\"4a\", \"%5s%%x\", &s)",
+        "fmt.Sscanf(\"4a\", \"%5s%3%x\", &s)",
         "fmt.Sscanf(\"4a\", f, &n)",
         "fmt.Sscan(\"4a\", &s, &b)",
     ] {

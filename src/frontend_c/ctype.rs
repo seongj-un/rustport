@@ -36,7 +36,9 @@ pub enum Base {
     Struct(String),
     Union(String),
     Enum(String),
-    /// A typedef name (`size_t`, `FILE`, a project typedef).
+    /// A typedef name (`size_t`, `FILE`, a project typedef), and `bool`:
+    /// clang writes it for `_Bool` in C23 and where a macro makes it that,
+    /// and for a type the program gives the name to.
     Typedef(String),
     /// `struct (unnamed struct at main.c:3:9)` and the like: the text in
     /// the parentheses.
@@ -195,7 +197,6 @@ impl Parser<'_> {
                     | "double"
                     | "void"
                     | "_Bool"
-                    | "bool"
             );
             if !builtin_word && (tag.is_some() || !words.is_empty()) {
                 break;
@@ -395,7 +396,7 @@ fn builtin(words: &[String]) -> Option<&'static str> {
         (Some("char"), false, 0, false) => "char",
         (Some("char"), true, 0, false) => "unsigned char",
         (Some("void"), false, 0, false) if !signed => "void",
-        (Some("_Bool" | "bool"), false, 0, false) if !signed => "_Bool",
+        (Some("_Bool"), false, 0, false) if !signed => "_Bool",
         (Some("float"), false, 0, false) if !signed => "float",
         (Some("double"), false, 0, false) if !signed => "double",
         (Some("double"), false, 1, false) if !signed => "long double",

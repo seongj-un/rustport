@@ -11,13 +11,16 @@
 //! A frontend only reads: it gets the source folder (and the observed
 //! types) and nothing else, runs confined when the kernel offers Landlock
 //! (read access to the source folder, the frontend and its runtime; write
-//! access to an empty temporary folder), with the build resource limits and
-//! a clean environment.
+//! access to an empty temporary folder), with the frontends' resource limits
+//! ([`Limits::FRONTEND`]; for `node` [`node_limits`], and it is told the
+//! heap it has under them, [`node_memory_flags`]) and a clean environment.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
@@ -42,6 +45,48 @@ const RECORD_CAP: usize = 4 * 1024 * 1024;
 /// Type names kept per parameter, return or attribute after merging cases
 /// (the observer keeps 16 per case).
 const MAX_MERGED_NAMES: usize = 32;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+/// One half ("semi-space") of what V8 keeps for young objects, in MiB, as
+/// `node` is told for a frontend. Left alone V8 picks it from the machine's
+/// memory (64 MiB where this was measured, Node 24) and keeps both halves
+/// mapped even for a small source. A power of two: V8 rounds any other
+/// size up to one (`Heap::ConfigureHeap`), and the young objects would then
+/// take more than the three of these that [`node_old_space_mib`] counts.
+const NODE_SEMI_SPACE_MIB: u64 = 16;
+const _: () = assert!(NODE_SEMI_SPACE_MIB.is_power_of_two());
+/// The smallest old space `node` is told, in MiB: 0 would mean no limit.
+const NODE_MIN_OLD_SPACE_MIB: u64 = 64;
+/// The region V8 maps for compiled code when `node` starts, in bytes: 512
+/// MiB on x86-64 and 256 MiB on arm64 (`kMaximalCodeRangeSize` in V8's
+/// `src/common/globals.h`, for a build without pointer compression as
+/// Node's is). V8 makes the whole region writable and executable at once
+/// and hands its pages back to the kernel unused (`CodeRange::
+/// InitReservation` in `src/heap/code-range.cc`, V8 13.6 of Node 24); only
+/// what is compiled is ever filled, and a frontend runs rustport's own
+/// scripts. `RLIMIT_DATA` counts the mapping whether it is used or not:
+/// where the tests run (x86-64, Node 24.24.0) a `node` that had done
+/// nothing had 602 MiB of data, 511 MiB of it this region (issue #364).
+/// No option of `node` makes the region smaller but `--jitless`, which
+/// took a frontend 2.8 times the instructions.
+///
+/// The size on arm64 is read off V8's source and was not measured on
+/// Linux. Node 22 (V8 12.4) maps the region as it compiles, not at start,
+/// so under it this much of the data limit is room `node` can fill
+/// outside its heap (the versions between 12.4 and 13.6 were not looked
+/// at). `ts_facts_run_node_inside_the_data_limit` (`tests/partial_ts.rs`)
+/// checks that the region `node` maps at start is no larger than this
+/// and, from Node 24 on, no smaller.
+///
+/// 0 on any other architecture: what `node` maps there was not looked up,
+/// and its limit stays the one of every frontend.
+const NODE_CODE_RANGE: u64 = if cfg!(target_arch = "x86_64") {
+    512 * MIB
+} else if cfg!(target_arch = "aarch64") {
+    256 * MIB
+} else {
+    0
+};
 
 /// Where the TypeScript frontend lives: `RUSTPORT_TS_FRONTEND` when set (an
 /// absolute path), else `frontends/ts` of this source tree.
@@ -196,7 +241,9 @@ fn run_frontend(
 /// Runs one of rustport's own scripts on `src` as [`run_frontend`] does
 /// (confined, reading `frontend` and `src`, writing its work folder and
 /// `write`), and returns its stdout. The partial conversion's facts and
-/// linking scripts go through here (`docs/partial.md`).
+/// linking scripts go through here (`docs/partial.md`). A `node` script
+/// starts with [`node_memory_flags`] and runs under [`node_limits`]
+/// ([`under_limits`]).
 pub(crate) fn run_tool(
     language: &str,
     program: &str,
@@ -235,30 +282,167 @@ pub(crate) fn run_tool(
     let confine = Jail::new(isolation, policy)
         .confine(&writable)
         .map_err(|e| Error::failed(e.to_string()))?;
+    // 1 GiB of data as for Go (issue #60): the server is small and shared,
+    // and a frontend reads source, it builds nothing. `node` has the region
+    // it maps for compiled code on top, and is told its heap.
+    let (command, limits, heap) = under_limits(argv(&src, work.path()));
     let spec = Spec {
-        argv: argv(&src, work.path()),
+        argv: command,
         cwd: work.path().to_path_buf(),
         env: Env::Clean(exec::case_env(&home, &tmp, &BTreeMap::new())),
         stdin: Stdin::Null,
         timeout: FRONTEND_TIMEOUT,
         output_cap: FRONTEND_OUTPUT_CAP,
-        // 1 GiB of data as for Go (issue #60): the server is small and
-        // shared, and a frontend reads source, it builds nothing.
-        limits: Some(Limits::FRONTEND),
+        limits: Some(limits),
         confine,
     };
     let output = exec::run(&spec)
         .map_err(|e| Error::failed(format!("{language} 프런트엔드가 끝나지 않았습니다: {e}")))?;
     if !output.status.success() {
-        return Err(Error::failed(format!(
-            "{language} 프런트엔드가 소스를 읽지 못했습니다(종료 코드 {}): {}",
-            exec::describe_status(&output.status),
-            show_path(&src)
-        ))
-        .with_log(tail_lines(&output.stderr, FRONTEND_LOG_LINES)));
+        return Err(failure(
+            language,
+            &output.status,
+            &output.stderr,
+            &src,
+            limits.data,
+            heap,
+        ));
     }
     String::from_utf8(output.stdout)
         .map_err(|_| Error::failed(format!("{language} 프런트엔드의 출력이 UTF-8이 아닙니다")))
+}
+
+/// The limits a `node` frontend runs under: the frontends'
+/// ([`Limits::FRONTEND`]) with [`NODE_CODE_RANGE`] on top of the data
+/// limit. The limit counts that region and `node` does not use it, so
+/// under the 1 GiB of the other frontends a `node` on x86-64 started with
+/// 422 MiB left, and the largest input of the tests came within 6 MiB of
+/// the limit: the `std::bad_alloc` of issue #364, once in a while. What
+/// `node` can fill is what every frontend can, 1 GiB, and the code it
+/// compiles; its heap is held to half of that ([`node_memory_flags`]).
+/// Under Node 22, which does not map the region at start, the addition is
+/// room outside the heap ([`NODE_CODE_RANGE`]).
+pub fn node_limits() -> Limits {
+    Limits {
+        data: Limits::FRONTEND.data + NODE_CODE_RANGE,
+        ..Limits::FRONTEND
+    }
+}
+
+/// A frontend's command as it is run, the limits it runs under and, for
+/// `node`, the heap limit it is told in bytes. A command that starts `node`
+/// gets [`node_memory_flags`] right after the program, where `node` takes
+/// its own options, and [`node_limits`]; any other is left as it is, under
+/// [`Limits::FRONTEND`]. What starts `node` is the file name of the
+/// command's program, the thing that runs, not the name its caller has for
+/// it: were the two to differ, the options would be the first arguments of
+/// another program.
+fn under_limits(mut argv: Vec<OsString>) -> (Vec<OsString>, Limits, Option<u64>) {
+    let node = argv
+        .first()
+        .and_then(|program| Path::new(program).file_name())
+        .is_some_and(|name| name == "node");
+    if !node {
+        return (argv, Limits::FRONTEND, None);
+    }
+    let budget = Limits::FRONTEND.data;
+    argv.splice(1..1, node_memory_flags(budget).map(OsString::from));
+    (argv, node_limits(), Some(node_heap_limit(budget)))
+}
+
+/// What tells `node` how much memory a frontend has of `data` bytes, the
+/// frontends' data limit (`RLIMIT_DATA`), as `GOMEMLIMIT` tells the Go
+/// frontend (issue #364). V8 sizes its heap from the memory of the machine
+/// and does not see the limit, so a frontend near it ended with
+/// `std::bad_alloc` once in a while: the kernel refused an allocation of
+/// the C++ side, where a heap that knew its size would have been collected.
+///
+/// The heap gets half of `data`: three semi-spaces of
+/// [`NODE_SEMI_SPACE_MIB`] for young objects (the two halves and the large
+/// young objects), the rest for old ones. The other half stays for what
+/// `node` maps outside its heap and the limit counts: the stacks of its
+/// threads and what its C++ side allocates. The region V8 maps for compiled
+/// code is not in `data`: [`node_limits`] puts it on top.
+/// `ts_facts_run_node_inside_the_data_limit` (`tests/partial_ts.rs`) shows
+/// how much each is where the tests run.
+pub fn node_memory_flags(data: u64) -> [String; 2] {
+    [
+        format!("--max-semi-space-size={NODE_SEMI_SPACE_MIB}"),
+        format!("--max-old-space-size={}", node_old_space_mib(data)),
+    ]
+}
+
+/// The old space of [`node_memory_flags`] in MiB: half of `data` without
+/// the three semi-spaces, and never under [`NODE_MIN_OLD_SPACE_MIB`].
+fn node_old_space_mib(data: u64) -> u64 {
+    (data / 2 / MIB)
+        .saturating_sub(3 * NODE_SEMI_SPACE_MIB)
+        .max(NODE_MIN_OLD_SPACE_MIB)
+}
+
+/// The heap limit of a `node` started with [`node_memory_flags`], in bytes:
+/// the three semi-spaces and the old space, which is what V8 reports as its
+/// `heap_size_limit`.
+fn node_heap_limit(data: u64) -> u64 {
+    (3 * NODE_SEMI_SPACE_MIB + node_old_space_mib(data)) * MIB
+}
+
+/// The error of a frontend that ended with `status`. One a signal ended
+/// after the C++ runtime, Node or V8 wrote that memory ran out
+/// ([`memory_sign`]) says so and names the limits it ran under, and its log
+/// starts at that line: Node's report is longer than the lines shown and
+/// ends in a native stack trace (issue #364). `data` is the data limit and
+/// `heap` the heap limit `node` was told, which is the one a `node` that
+/// fills its heap ends by.
+fn failure(
+    language: &str,
+    status: &ExitStatus,
+    stderr: &[u8],
+    src: &Path,
+    data: u64,
+    heap: Option<u64>,
+) -> Error {
+    let code = exec::describe_status(status);
+    let text = String::from_utf8_lossy(stderr);
+    let Some(at) = status.signal().and_then(|_| memory_sign(&text)) else {
+        return Error::failed(format!(
+            "{language} 프런트엔드가 소스를 읽지 못했습니다(종료 코드 {code}): {}",
+            show_path(src)
+        ))
+        .with_log(tail_lines(stderr, FRONTEND_LOG_LINES));
+    };
+    let log: Vec<&str> = text.lines().skip(at).take(FRONTEND_LOG_LINES).collect();
+    let heap = match heap {
+        Some(heap) => format!("힙 상한 {}, ", show_limit(heap)),
+        None => String::new(),
+    };
+    Error::failed(format!(
+        "{language} 프런트엔드가 메모리 부족으로 소스를 읽지 못했습니다({heap}데이터 메모리 한도 {}, 종료 코드 {code}): {}",
+        show_limit(data),
+        show_path(src)
+    ))
+    .with_log(log.join("\n"))
+}
+
+/// The first line of a frontend's stderr that says memory ran out: the C++
+/// runtime's for an allocation nobody caught (`operator new` under the data
+/// limit), Node's for V8's out-of-memory callback, and V8's own where no
+/// callback is set (a thread outside an isolate).
+fn memory_sign(stderr: &str) -> Option<usize> {
+    stderr.lines().position(|line| {
+        line.starts_with("terminate called after throwing an instance of 'std::bad_alloc'")
+            || ((line.starts_with("FATAL ERROR: ") || line.starts_with("# Fatal "))
+                && line.contains("out of memory"))
+    })
+}
+
+/// A limit as `docs/sandbox.md` writes it: `1GiB`, `768MiB`.
+fn show_limit(bytes: u64) -> String {
+    if bytes >= GIB && bytes.is_multiple_of(GIB) {
+        format!("{}GiB", bytes / GIB)
+    } else {
+        format!("{}MiB", bytes / MIB)
+    }
 }
 
 /// The types a Python sample's cases showed (`observe.py`), merged over
@@ -327,7 +511,8 @@ pub fn observe_py(sample: &Sample, isolation: Isolation) -> Result<Observations,
                     match serde_json::from_slice::<Value>(bytes) {
                         Ok(one) => {
                             if python.is_none() {
-                                python = one["python"].as_str().map(str::to_string);
+                                // The original can change `sys.version_info`.
+                                python = one["python"].as_str().map(escape_controls);
                             }
                             merge_record(&mut merged, &one);
                             cases += 1;
@@ -500,5 +685,321 @@ mod tests {
         // No script inside src: nothing to observe.
         let other: Vec<OsString> = vec!["python3".into(), "-c".into(), "print(1)".into()];
         assert!(observer_argv(&other, &src, Path::new("/f/observe.py"), "r.json").is_none());
+    }
+
+    /// Issue #364: the heap `node` is told is half of the data limit, three
+    /// semi-spaces of it for young objects, and its old space is never 0
+    /// (no limit to V8).
+    #[test]
+    fn node_is_told_half_of_the_data_limit_as_its_heap() {
+        assert_eq!(
+            node_memory_flags(GIB),
+            ["--max-semi-space-size=16", "--max-old-space-size=464"]
+        );
+        assert_eq!(
+            node_memory_flags(Limits::FRONTEND.data),
+            node_memory_flags(GIB)
+        );
+        assert_eq!(node_memory_flags(2 * GIB)[1], "--max-old-space-size=976");
+        // Half of 224 MiB is the three semi-spaces and the smallest old
+        // space: below it the old space stays there.
+        assert_eq!(node_memory_flags(226 * MIB)[1], "--max-old-space-size=65");
+        assert_eq!(node_memory_flags(224 * MIB)[1], "--max-old-space-size=64");
+        assert_eq!(
+            node_memory_flags(224 * MIB - 1)[1],
+            "--max-old-space-size=64"
+        );
+        assert_eq!(node_memory_flags(0)[1], "--max-old-space-size=64");
+        assert_eq!(
+            node_memory_flags(u64::MAX)[1],
+            "--max-old-space-size=8796093022159"
+        );
+        for mib in 0..=4096u64 {
+            let [semi, old] = node_memory_flags(mib * MIB);
+            assert_eq!(semi, "--max-semi-space-size=16");
+            let old: u64 = old
+                .strip_prefix("--max-old-space-size=")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("{mib}: {old}"));
+            assert!(old >= 64, "{mib}: {old}");
+            if mib >= 224 {
+                assert_eq!(old + 3 * 16, mib / 2, "{mib}");
+            }
+        }
+        // The heap limit `node` reports for them: the three semi-spaces and
+        // the old space.
+        assert_eq!(node_heap_limit(GIB), 512 * MIB);
+        assert_eq!(node_heap_limit(2 * GIB), GIB);
+        assert_eq!(node_heap_limit(0), (3 * 16 + 64) * MIB);
+    }
+
+    /// The options go right after `node`, and with them come the limits of
+    /// a `node` frontend and the heap limit its errors name. Whether a
+    /// command starts `node` is read off the file name of its program (the
+    /// security review of PR #380): another program and an empty command
+    /// are left as they are, under the frontends' limits.
+    #[test]
+    fn a_command_that_starts_node_gets_the_options_and_the_limits() {
+        let command =
+            |args: &[&str]| -> Vec<OsString> { args.iter().map(OsString::from).collect() };
+        let (argv, limits, heap) = under_limits(command(&[
+            "node",
+            "--disable-warning=ExperimentalWarning",
+            "/f/extract.mjs",
+            "/p/src",
+        ]));
+        assert_eq!(
+            argv,
+            command(&[
+                "node",
+                "--max-semi-space-size=16",
+                "--max-old-space-size=464",
+                "--disable-warning=ExperimentalWarning",
+                "/f/extract.mjs",
+                "/p/src",
+            ])
+        );
+        assert_eq!((limits, heap), (node_limits(), Some(512 * MIB)));
+
+        let (argv, limits, heap) = under_limits(command(&["/usr/local/bin/node", "/f/x.mjs"]));
+        assert_eq!(
+            argv,
+            command(&[
+                "/usr/local/bin/node",
+                "--max-semi-space-size=16",
+                "--max-old-space-size=464",
+                "/f/x.mjs",
+            ])
+        );
+        assert_eq!((limits, heap), (node_limits(), Some(512 * MIB)));
+
+        let others: [&[&str]; 6] = [
+            &["python3", "/f/extract.py", "/p/src"],
+            &["nodejs", "/f/x.mjs"],
+            &["node.exe", "/f/x.mjs"],
+            &["/opt/node/bin/python3", "/f/extract.py"],
+            &["env", "node", "/f/x.mjs"],
+            &[],
+        ];
+        for other in others {
+            let (argv, limits, heap) = under_limits(command(other));
+            assert_eq!(argv, command(other), "{other:?}");
+            assert_eq!((limits, heap), (Limits::FRONTEND, None), "{other:?}");
+        }
+    }
+
+    /// Issue #364: a `node` frontend has the region V8 maps for compiled
+    /// code on top of the frontends' data limit, 512 MiB on x86-64 and 256
+    /// MiB on arm64, and nothing on an architecture where its size was not
+    /// looked up. Nothing else of the limits is another.
+    #[test]
+    fn node_frontends_have_the_code_region_on_top_of_the_data_limit() {
+        let limits = node_limits();
+        let shown = if cfg!(target_arch = "x86_64") {
+            "1536MiB"
+        } else if cfg!(target_arch = "aarch64") {
+            "1280MiB"
+        } else {
+            "1GiB"
+        };
+        assert_eq!(show_limit(limits.data), shown);
+        assert_eq!(limits.data - Limits::FRONTEND.data, NODE_CODE_RANGE);
+        assert_eq!(
+            limits,
+            Limits {
+                data: limits.data,
+                ..Limits::FRONTEND
+            }
+        );
+        // The heap is half of what every frontend has, not of this limit.
+        assert_eq!(node_heap_limit(Limits::FRONTEND.data), GIB / 2);
+    }
+
+    /// Issue #364: what a frontend out of memory left in CI
+    /// (`std::bad_alloc`, signal 6), what Node writes when its heap is full
+    /// and what V8 writes itself name the cause and the limit, and the log
+    /// starts at that line. A `node` frontend names its heap limit too,
+    /// before the data limit: it is the one a full heap ends by.
+    #[test]
+    fn a_frontend_out_of_memory_names_the_cause_and_the_limit() {
+        let src = Path::new("/p/src");
+        let aborted = ExitStatus::from_raw(6);
+        let err = failure(
+            "TypeScript 부분 변환 분석",
+            &aborted,
+            b"terminate called after throwing an instance of 'std::bad_alloc'\n  what():  std::bad_alloc\n",
+            src,
+            GIB,
+            None,
+        );
+        assert_eq!(
+            err.message(),
+            "TypeScript 부분 변환 분석 프런트엔드가 메모리 부족으로 소스를 읽지 못했습니다(데이터 메모리 한도 1GiB, 종료 코드 signal 6): /p/src"
+        );
+        assert_eq!(
+            err.log(),
+            Some(
+                "terminate called after throwing an instance of 'std::bad_alloc'\n  what():  std::bad_alloc"
+            )
+        );
+
+        // Node's report: the line, then a native stack trace longer than
+        // the lines shown.
+        let mut report = String::from(
+            "\n<--- Last few GCs --->\n\n[7:0x1]      288 ms: Mark-Compact 494.6 (515.5) -> 494.6 (515.5) MB, pooled: 0 MB, 9.71 / 0.00 ms  (average mu = 0.083, current mu = 0.017) allocation failure; scavenge might not succeed\n\nFATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory\n----- Native stack trace -----\n\n",
+        );
+        for i in 1..=60 {
+            report.push_str(&format!("{i:2}: 0x10044c83c node::Frame{i}() [node]\n"));
+        }
+        let err = failure(
+            "TypeScript",
+            &aborted,
+            report.as_bytes(),
+            src,
+            3 * GIB / 2,
+            Some(512 * MIB),
+        );
+        assert_eq!(
+            err.message(),
+            "TypeScript 프런트엔드가 메모리 부족으로 소스를 읽지 못했습니다(힙 상한 512MiB, 데이터 메모리 한도 1536MiB, 종료 코드 signal 6): /p/src"
+        );
+        let log: Vec<&str> = err.log().unwrap().lines().collect();
+        assert_eq!(log.len(), FRONTEND_LOG_LINES);
+        assert_eq!(
+            log[0],
+            "FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory"
+        );
+        assert_eq!(log[39], "37: 0x10044c83c node::Frame37() [node]");
+
+        // V8 itself, on a thread without Node's callback, by another signal.
+        let err = failure(
+            "TypeScript",
+            &ExitStatus::from_raw(5),
+            b"\n\n#\n# Fatal process out of memory: Zone\n#\n",
+            src,
+            2 * GIB,
+            Some(GIB),
+        );
+        assert_eq!(
+            err.message(),
+            "TypeScript 프런트엔드가 메모리 부족으로 소스를 읽지 못했습니다(힙 상한 1GiB, 데이터 메모리 한도 2GiB, 종료 코드 signal 5): /p/src"
+        );
+        assert_eq!(err.log(), Some("# Fatal process out of memory: Zone\n#"));
+        assert_eq!(show_limit(768 * MIB), "768MiB");
+        assert_eq!(show_limit(GIB - 1), "1023MiB");
+    }
+
+    /// Every other end keeps its message and its last lines: an exit code
+    /// with the same words (a script wrote them), a signal without them,
+    /// and the words in the middle of a line.
+    #[test]
+    fn other_frontend_failures_keep_their_message() {
+        let src = Path::new("/p/src");
+        let said = b"FATAL ERROR: x Allocation failed - JavaScript heap out of memory\n";
+        let exited = ExitStatus::from_raw(1 << 8);
+        let err = failure("TypeScript", &exited, said, src, 3 * GIB / 2, Some(GIB / 2));
+        assert_eq!(
+            err.message(),
+            "TypeScript 프런트엔드가 소스를 읽지 못했습니다(종료 코드 1): /p/src"
+        );
+        assert_eq!(
+            err.log(),
+            Some("FATAL ERROR: x Allocation failed - JavaScript heap out of memory")
+        );
+        for stderr in [
+            "FATAL ERROR: v8::ToLocalChecked Empty MaybeLocal\n",
+            "main.ts(3,1): \"FATAL ERROR: x out of memory\"\n",
+            "  what():  std::bad_alloc\n",
+            "",
+        ] {
+            let err = failure(
+                "TypeScript",
+                &ExitStatus::from_raw(6),
+                stderr.as_bytes(),
+                src,
+                3 * GIB / 2,
+                Some(GIB / 2),
+            );
+            assert_eq!(
+                err.message(),
+                "TypeScript 프런트엔드가 소스를 읽지 못했습니다(종료 코드 signal 6): /p/src",
+                "{stderr}"
+            );
+        }
+        let long: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+        let err = failure("Python", &exited, long.as_bytes(), src, GIB, None);
+        assert_eq!(
+            err.message(),
+            "Python 프런트엔드가 소스를 읽지 못했습니다(종료 코드 1): /p/src"
+        );
+        let log: Vec<&str> = err.log().unwrap().lines().collect();
+        assert_eq!((log.len(), log[0], log[39]), (40, "line 11", "line 50"));
+    }
+
+    /// `body` as the `node` frontends run: a script of a frontend folder,
+    /// through `run_tool`, on an empty source folder. With that folder as
+    /// messages show it.
+    fn run_node(body: &str) -> (Result<String, Error>, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let frontend = dir.path().join("frontend");
+        let src = dir.path().join("src");
+        for folder in [&frontend, &src] {
+            fs::create_dir(folder).unwrap();
+        }
+        let script = frontend.join("script.mjs");
+        fs::write(&script, body).unwrap();
+        let out = run_tool(
+            "시험",
+            "node",
+            &frontend,
+            &src,
+            |src, _| vec!["node".into(), script.clone().into(), src.into()],
+            None,
+            &[],
+        );
+        (out, src.canonicalize().unwrap())
+    }
+
+    /// Issue #364: a `node` frontend starts with the options for the
+    /// frontends' data limit and Node takes them. Its heap limit is half of
+    /// 1 GiB, not what V8 picks from the machine's memory (4288 MiB where
+    /// this was written).
+    #[test]
+    fn node_frontends_run_with_half_of_their_data_limit_as_heap() {
+        let (out, _) = run_node(
+            "import { getHeapStatistics } from 'node:v8';\nconsole.log(getHeapStatistics().heap_size_limit, process.execArgv.join(' '));\n",
+        );
+        assert_eq!(
+            out.unwrap_or_else(|e| panic!("{e:?}")).trim_end(),
+            "536870912 --max-semi-space-size=16 --max-old-space-size=464"
+        );
+    }
+
+    /// Issue #364: a `node` frontend that fills its heap ends by Node's own
+    /// report, and the error names the cause and the limits. Before, it
+    /// grew to the data limit and the message was the one of any failure.
+    /// How far the heap grows before that, and how much of the data limit
+    /// is then left, `ts_facts_run_node_inside_the_data_limit`
+    /// (`tests/partial_ts.rs`) reads from `/proc`.
+    #[test]
+    fn a_node_frontend_with_a_full_heap_names_the_memory_and_the_limit() {
+        let (out, src) = run_node(
+            "const kept = [];\nfor (;;) kept.push(new Array(1 << 16).fill(kept.length));\n",
+        );
+        let err = out.unwrap_err();
+        assert_eq!(
+            err.message(),
+            format!(
+                "시험 프런트엔드가 메모리 부족으로 소스를 읽지 못했습니다(힙 상한 512MiB, 데이터 메모리 한도 {}, 종료 코드 signal 6): {}",
+                show_limit(node_limits().data),
+                show_path(&src)
+            )
+        );
+        let log = err.log().unwrap_or_default();
+        let first = log.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("FATAL ERROR: ") && first.ends_with("JavaScript heap out of memory"),
+            "{log}"
+        );
     }
 }

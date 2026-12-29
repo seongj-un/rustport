@@ -1325,5 +1325,32 @@
       },
       "keys_unseen": true
     }
+  ],
+  "prints": [
+    {
+      "file": "main.ts",
+      "line": 105,
+      "shapes": []
+    },
+    {
+      "file": "main.ts",
+      "line": 106,
+      "shapes": []
+    },
+    {
+      "file": "main.ts",
+      "line": 107,
+      "shapes": []
+    },
+    {
+      "file": "main.ts",
+      "line": 108,
+      "shapes": []
+    },
+    {
+      "file": "main.ts",
+      "line": 109,
+      "shapes": []
+    }
   ]
 }

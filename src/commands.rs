@@ -1,9 +1,10 @@
 //! The `record`, `compare` and `convert` commands.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -100,21 +101,42 @@ fn is_own_reference(sample_dir: &Path, krate: &Path) -> bool {
     }
 }
 
+/// The options of `node` whose next word is a file that is not the script.
+const NODE_FILE_OPTIONS: [&str; 7] = [
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+    "--env-file",
+    "--env-file-if-exists",
+];
+
+/// The script `[original] run` hands its interpreter, with `{src}` at
+/// `src`: the first word below `{src}/` that is not the file of an option
+/// (`node --import {src}/hook.mjs {src}/main.ts`). `None` when `run` starts
+/// what the build made: a source file it is given then is an argument.
+pub(crate) fn run_script(run: &[String], src: &Path) -> Option<PathBuf> {
+    let program = run.first()?;
+    if program == "{bin}" {
+        return None;
+    }
+    let node = Path::new(program).file_name() == Some(OsStr::new("node"));
+    let mut words = run.iter();
+    while let Some(word) = words.next() {
+        if node && NODE_FILE_OPTIONS.contains(&word.as_str()) {
+            words.next();
+        } else if let Some(script) = word.strip_prefix("{src}/") {
+            return Some(src.join(script));
+        }
+    }
+    None
+}
+
 /// How the original's cases run: the system folders, its program and
 /// installation, the sample `src/`, and the built binary's folder. The
 /// Python type observer runs the same way and also reads its own folder
 /// (`extra_read`).
-/// The script `[original] run` hands its interpreter, with `{src}` at
-/// `src`: the first word below `{src}/`. `None` when `run` starts what the
-/// build made: a source file it is given then is an argument.
-pub(crate) fn run_script(run: &[String], src: &Path) -> Option<PathBuf> {
-    if run.first().is_some_and(|word| word == "{bin}") {
-        return None;
-    }
-    let script = run.iter().find_map(|word| word.strip_prefix("{src}/"))?;
-    Some(src.join(script))
-}
-
 pub(crate) fn original_jail(
     isolation: Isolation,
     argv: &[OsString],
@@ -122,12 +144,7 @@ pub(crate) fn original_jail(
     bin_dir: Option<&Path>,
     extra_read: Option<&Path>,
 ) -> Jail {
-    let path = sandbox::host_path();
-    let mut policy = Policy::base(Some(&path));
-    policy.read(src);
-    if let Some(program) = argv.first() {
-        policy.program(Some(&path), program);
-    }
+    let mut policy = original_policy(&sandbox::host_path(), argv, src);
     if let Some(dir) = bin_dir {
         policy.read_exec(dir);
     }
@@ -135,6 +152,30 @@ pub(crate) fn original_jail(
         policy.read(dir);
     }
     Jail::new(isolation, policy)
+}
+
+/// What every command of an original may read: the system folders, the
+/// folders of `path` (its `PATH`), the sample's `src`, and the installation
+/// of the program the command starts with.
+fn original_policy(path: &OsStr, argv: &[OsString], src: &Path) -> Policy {
+    let mut policy = Policy::base(Some(path));
+    policy.read(src);
+    if let Some(program) = argv.first() {
+        policy.program(Some(path), program);
+    }
+    policy
+}
+
+/// What an original's build command may read. A Kotlin build may also read
+/// and run the installation of the `java` on `path`: `kotlinc` is a script
+/// that starts it, and only the first word's installation is open otherwise
+/// (docs/sandbox.md "JVM"). No other build and no case gets it.
+fn build_policy(lang: Lang, path: &OsStr, argv: &[OsString], src: &Path) -> Policy {
+    let mut policy = original_policy(path, argv, src);
+    if lang == Lang::Kotlin {
+        policy.program(Some(path), OsStr::new("java"));
+    }
+    policy
 }
 
 /// The words of a build command as rustport runs it: a C compiler gets
@@ -194,7 +235,8 @@ pub fn build_original(
     }
     let mut argv = sample::expand(words.as_deref().unwrap_or(build), &src, Some(&bin));
     argv.extend(extra.iter().cloned());
-    let confine = original_jail(isolation, &argv, &src, None, None)
+    let policy = build_policy(sample.lang, &sandbox::host_path(), &argv, &src);
+    let confine = Jail::new(isolation, policy)
         .confine(&[dir.path()])
         .map_err(|e| Error::failed(e.to_string()))?;
     // A Go build gets the Go settings of every Go toolchain run, its caches
@@ -899,13 +941,15 @@ pub fn record(sample_dir: &Path, check: bool, no_sandbox: bool) -> Result<bool, 
         }
     );
     say!("격리: {isolation}");
+    let src = sample.src_dir();
     let mut good = 0;
     let mut suspects = Vec::new();
+    let mut local = Vec::new();
     for case in &sample.cases {
         let ok = if check {
             check_case(case, &original, &mut suspects)
         } else {
-            record_case(case, &original, &mut suspects)?
+            record_case(case, &original, &src, &mut suspects, &mut local)?
         };
         if ok {
             good += 1;
@@ -923,7 +967,23 @@ pub fn record(sample_dir: &Path, check: bool, no_sandbox: bool) -> Result<bool, 
             suspects.join(", ")
         );
     }
+    if !local.is_empty() {
+        note!(
+            "rustport: 경고: 기록한 결과에 이 컴퓨터의 소스 폴더 경로가 있습니다. 다른 컴퓨터에서는 다르게 나오니 기대 결과를 확인하세요: {}",
+            local.join(", ")
+        );
+    }
     Ok(good == total)
+}
+
+/// Whether what a case shows has the path of `folder` in it, another one on
+/// every machine (issue #225).
+fn names_folder(observed: &outcome::Observed, folder: &Path) -> bool {
+    let folder = folder.as_os_str().as_bytes();
+    [&observed.stdout, &observed.stderr]
+        .into_iter()
+        .chain(observed.files.values())
+        .any(|text| text.windows(folder.len()).any(|part| part == folder))
 }
 
 /// Whether a run's result looks like the sandbox or a resource limit got in
@@ -1021,7 +1081,9 @@ fn requested_modes_differ(case: &Case, original: &Original) -> Option<String> {
 fn record_case(
     case: &Case,
     original: &Original,
+    src: &Path,
     suspects: &mut Vec<String>,
+    local: &mut Vec<String>,
 ) -> Result<bool, Error> {
     let run = || exec::run_case(&original.argv, case, &original.jail);
     let runs = run().and_then(|first| Ok((first, run()?)));
@@ -1057,6 +1119,9 @@ fn record_case(
         }
     };
     outcome::write_expected(case, &first, Some(&requested))?;
+    if names_folder(&first, src) {
+        local.push(case.name.clone());
+    }
     say!("기록  {:<24} 원본 {}", case.name, format_millis(time));
     Ok(true)
 }
@@ -1434,6 +1499,43 @@ mod tests {
     use super::*;
     use crate::error::ErrorKind;
 
+    /// Issue #225: a module that `node` loads first took the place of the
+    /// script, whose path then stayed in what the cases show.
+    #[test]
+    fn the_script_is_the_file_no_option_takes() {
+        for (run, script) in [
+            ("python3 -B {src}/main.py", Some("main.py")),
+            ("python3 {src}/a/main.py {src}/data.txt", Some("a/main.py")),
+            ("node {src}/main.ts", Some("main.ts")),
+            (
+                "node --import {src}/hook.mjs {src}/main.ts",
+                Some("main.ts"),
+            ),
+            (
+                "/usr/bin/node --env-file {src}/dev.env -r {src}/a.cjs --disable-warning=X {src}/main.ts --import {src}/b.mjs",
+                Some("main.ts"),
+            ),
+            (
+                "node --import={src}/hook.mjs {src}/main.ts",
+                Some("main.ts"),
+            ),
+            // `-r` of another program is not node's.
+            ("bash -r {src}/main.sh", Some("main.sh")),
+            ("node --import {src}/hook.mjs", None),
+            ("node --import", None),
+            ("{bin} {src}/main.c", None),
+            ("java -cp {bin} Main", None),
+        ] {
+            let words: Vec<String> = run.split(' ').map(str::to_string).collect();
+            assert_eq!(
+                run_script(&words, Path::new("/p/src")),
+                script.map(|s| Path::new("/p/src").join(s)),
+                "{run}"
+            );
+        }
+        assert_eq!(run_script(&[], Path::new("/p/src")), None);
+    }
+
     #[test]
     fn a_c_compiler_gets_signed_char_before_the_builds_own_flags() {
         let run = |lang, build: &[&str]| {
@@ -1459,6 +1561,53 @@ mod tests {
         assert_eq!(run(Lang::C, &["sh", "build.sh"]), None);
         assert_eq!(run(Lang::Python, &["cc", "a.c"]).as_deref(), Some("cc a.c"));
         assert_eq!(run(Lang::Go, &["go", "build"]).as_deref(), Some("go build"));
+    }
+
+    /// Issue #345: `kotlinc` starts the `java` on `PATH`, so a Kotlin build,
+    /// and no other, may read and run that JDK. Nothing else is opened.
+    #[test]
+    fn only_a_kotlin_build_opens_the_java_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = tempfile::tempdir().unwrap();
+        let root = tools.path().canonicalize().unwrap();
+        let mut folders = Vec::new();
+        for (home, program) in [
+            ("kotlinc", "kotlinc"),
+            ("jdk-25", "java"),
+            ("jdk-8", "java"),
+        ] {
+            let bin = root.join(home).join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(bin.join(program), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(bin.join(program), fs::Permissions::from_mode(0o755)).unwrap();
+            folders.push(bin);
+        }
+        let path = std::env::join_paths(&folders).unwrap();
+        let (src, argv) = (root.join("src"), [OsString::from("kotlinc")]);
+
+        let plain = original_policy(&path, &argv, &src);
+        for lang in Lang::ALL {
+            let opened = build_policy(lang, &path, &argv, &src);
+            if lang != Lang::Kotlin {
+                assert_eq!(opened, plain, "{lang}");
+                continue;
+            }
+            // The first `java` of `PATH` and its JDK, read and run only: as
+            // found, then with links resolved (the same here).
+            let mut want = plain.clone();
+            for _ in 0..2 {
+                want.read_exec(&root.join("jdk-25/bin/java"));
+                want.read_exec(&root.join("jdk-25"));
+            }
+            assert_eq!(opened, want);
+        }
+
+        // Without a `java` on `PATH` there is nothing to open.
+        let path = std::env::join_paths(&folders[..1]).unwrap();
+        assert_eq!(
+            build_policy(Lang::Kotlin, &path, &argv, &src),
+            original_policy(&path, &argv, &src)
+        );
     }
 
     /// `--target-dir` may sit in a tree someone else made: a `CACHEDIR.TAG`

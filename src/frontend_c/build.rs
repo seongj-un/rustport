@@ -32,9 +32,10 @@ use super::ctype::{self, Base, CType};
 // stops on it before any model call, as for Python and TypeScript.
 // `STD_FUNCTION_OUTSIDE_V1`, a standard function the runtime lacks, too.
 use crate::ir::{
-    DECLARATION_NOT_READ, EnumDecl, EnumMember, FILE_OPERATION_OUTSIDE_V1, Field, Function, Import,
-    ImportedName, Interface, Item, Module, Param, Program, SCHEMA_VERSION, STD_FUNCTION_OUTSIDE_V1,
-    Snippet, Span, Type, TypeAlias, Unsupported,
+    DECLARATION_NOT_READ, EnumDecl, EnumMember, FILE_OPERATION_OUTSIDE_V1, Field, Function,
+    FunctionName, Import, ImportedName, Interface, Item, Module, Param, Program,
+    RUN_BY_ITSELF_OUTSIDE_V1, SCHEMA_VERSION, STD_FUNCTION_OUTSIDE_V1, Snippet, Span, Type,
+    TypeAlias, Unsupported,
 };
 use crate::skeleton::RUNTIME_C_ON_USE;
 use crate::text::cut;
@@ -259,7 +260,7 @@ struct Builder<'a> {
     enum_notes: BTreeSet<String>,
     /// What [`reached_from_main`] gives.
     reached: Option<BTreeSet<String>>,
-    /// Calls of [`PROCESS_OUTSIDE_V1`] in functions `main` does not reach,
+    /// Uses of [`PROCESS_OUTSIDE_V1`] in functions `main` does not reach,
     /// as `function: call`: a note.
     unreached_calls: BTreeSet<String>,
     /// Functions the project defines: a call of one is never a standard
@@ -437,23 +438,120 @@ fn scanf_format(fmt: &[u8]) -> Result<bool, String> {
     Ok(no_width)
 }
 
-/// The functions `main` reaches: those its body names (a call, or a
-/// function handed on), those their bodies name, and those the first values
-/// of the global variables name. By name alone: two static functions of one
-/// name are reached together. `None` without a `main`: any may be called.
-fn reached_from_main(decls: &[Decl]) -> Option<BTreeSet<String>> {
+/// Whether C runs a function by itself, before `main` or after it
+/// (`__attribute__((constructor))`, `destructor`).
+fn runs_by_itself(function: &Value) -> bool {
+    clang::children(function)
+        .iter()
+        .any(|c| matches!(clang::kind(c), "ConstructorAttr" | "DestructorAttr"))
+}
+
+/// The text of the attribute `name`, which clang's tree gives no values of:
+/// where it is written in the file `text`, else in any file of the program.
+/// It is in another one, which the tree does not name here, when a macro
+/// writes it (`#define AUTO __attribute__((cleanup(drop)))`) or an earlier
+/// declaration of the function does.
+fn attribute_texts<'a>(
+    attribute: &Value,
+    name: &str,
+    text: &'a str,
+    sources: &'a BTreeMap<String, String>,
+) -> Vec<&'a str> {
+    let is = |t: &&str| {
+        let word = t.split('(').next().unwrap_or("");
+        let word = word.rsplit(':').next().unwrap_or("");
+        word.trim().trim_matches('_') == name
+    };
+    let places = [
+        clang::byte_range(attribute),
+        clang::spelled_range(attribute),
+    ];
+    let inherited = attribute.get("inherited").is_some();
+    let own = places[0].and_then(|(start, end)| text.get(start..end));
+    if let Some(own) = own.filter(|t| !inherited && is(t)) {
+        return vec![own];
+    }
+    let places = places.into_iter().flatten();
+    places
+        .flat_map(|(start, end)| sources.values().filter_map(move |t| t.get(start..end)))
+        .filter(is)
+        .collect()
+}
+
+/// The function C calls at the end of a variable's scope, for a `cleanup`
+/// attribute of it in the file `text`. A clang whose tree does not name it
+/// leaves the words of the attribute.
+fn cleanup_names<'a>(
+    attribute: &'a Value,
+    text: &'a str,
+    sources: &'a BTreeMap<String, String>,
+) -> Vec<&'a str> {
+    if let Some(function) = attribute.get("cleanup_function").and_then(clang::name) {
+        return vec![function];
+    }
+    attribute_texts(attribute, "cleanup", text, sources)
+        .into_iter()
+        .flat_map(|t| t.split(|c: char| !c.is_alphanumeric() && c != '_'))
+        .collect()
+}
+
+/// The functions the size of an array calls (`char row[wait(0) + 2]`):
+/// clang gives a size that is no constant only in the text of the type.
+fn called_in_a_size(variable: &Value) -> impl Iterator<Item = &str> {
+    let text = clang::qual_type(variable).map_or("", |(text, _)| text);
+    let sizes = text.split_once('[').map_or("", |(_, sizes)| sizes);
+    sizes.match_indices('(').filter_map(|(at, _)| {
+        let before = sizes[..at].trim_end();
+        let name = before.rsplit(|c: char| !c.is_alphanumeric() && c != '_');
+        name.into_iter().next().filter(|name| !name.is_empty())
+    })
+}
+
+/// The priority in the text of a `constructor` or `destructor` attribute:
+/// without a number it is 65535 (gcc's "Common Attributes").
+/// `None` when it is not a plain number (`constructor(FIRST)`; `0101` is 65
+/// in C).
+fn priority(text: &str) -> Option<u16> {
+    let Some((_, rest)) = text.split_once('(') else {
+        return Some(u16::MAX);
+    };
+    let number = rest.trim_end().strip_suffix(')')?.trim();
+    let plain = !number.starts_with(['0', '+']) || number == "0";
+    number.parse().ok().filter(|_| plain)
+}
+
+/// The functions `main` reaches: those its body names (a call, a function
+/// handed on, or one a variable's `cleanup` attribute or the size of an
+/// array calls), those their bodies name, and those the first values of the
+/// global variables name.
+/// So are the functions C runs by itself and what they name. By name alone:
+/// two static functions of one name are reached together. `None` without a
+/// `main`: any may be called.
+fn reached_from_main(
+    decls: &[Decl],
+    sources: &BTreeMap<String, String>,
+) -> Option<BTreeSet<String>> {
     let mut names: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut next = vec!["main"];
     for decl in decls {
+        let text = sources.get(&decl.file).map_or("", String::as_str);
         let mut named = BTreeSet::new();
         let mut stack = vec![decl.node];
         while let Some(node) = stack.pop() {
             named.extend(callee_name(node));
+            match clang::kind(node) {
+                "CleanupAttr" => named.extend(cleanup_names(node, text, sources)),
+                "VarDecl" => named.extend(called_in_a_size(node)),
+                _ => {}
+            }
             stack.extend(clang::children(node));
         }
         match clang::name(decl.node) {
             Some(name) if clang::kind(decl.node) == "FunctionDecl" => {
                 names.entry(name).or_default().extend(named);
+                if runs_by_itself(decl.node) {
+                    next.push(name);
+                }
             }
             _ => next.extend(named),
         }
@@ -908,9 +1006,10 @@ fn points_to_char(node: &Value) -> bool {
 
 /// The enums, by tag, typedef or constant, whose values the program
 /// combines as bits: an operand of `|`, `&`, `^`, `~` or their assignments
-/// is one of its constants or has its type. By name over all files, so one
-/// of the same name elsewhere counts too: an integer type is right for any
-/// enum.
+/// is one of its constants or has its type; and the enum a typedef calls
+/// `bool`, which C gives the result of any comparison and any other number
+/// (`return n;`). By name over all files, so one of the same name elsewhere
+/// counts too: an integer type is right for any enum.
 fn combined_enums(units: &[Unit]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let mut todo: Vec<&Value> = units
@@ -930,6 +1029,9 @@ fn combined_enums(units: &[Unit]) -> BTreeSet<String> {
             for operand in children {
                 enum_names(operand, &mut found);
             }
+        }
+        if clang::kind(node) == "TypedefDecl" && clang::name(node) == Some("bool") {
+            enum_names(node, &mut found);
         }
         todo.extend(children);
     }
@@ -1190,7 +1292,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         uses_srand: !project_functions.contains("srand")
             && decls.iter().any(|d| calls(d.node, "srand")),
         scanf_no_width: false,
-        reached: reached_from_main(&decls),
+        reached: reached_from_main(&decls, sources),
         unreached_calls: BTreeSet::new(),
         library_calls: BTreeSet::new(),
         project_functions,
@@ -1266,6 +1368,10 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
                 .extend(found);
         }
     }
+    let before_main = b.run_by_itself(&decls, "constructor");
+    let mut at_exit = b.run_by_itself(&decls, "destructor");
+    // "The opposite relationship holds for destructors" (gcc).
+    at_exit.reverse();
     let mut modules = Vec::new();
     let exported: BTreeMap<String, Vec<(String, bool)>> = items
         .iter()
@@ -1392,12 +1498,17 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         enum_values: Vec::new(),
         json_reads: Vec::new(),
         library_calls: b.library_calls.into_iter().collect(),
+        library_uses: Vec::new(),
+        before_main,
+        at_exit,
         regex_patterns: Vec::new(),
         float_sums: Vec::new(),
         waits: Vec::new(),
         inputs: Vec::new(),
         copy_changes: Vec::new(),
+        prints: Vec::new(),
         python: None,
+        main_class: None,
     }
 }
 
@@ -1621,6 +1732,7 @@ impl Builder<'_> {
                     snippet: self.snippet(file, node),
                     defined: false,
                     methods: Vec::new(),
+                    by_effect: false,
                 }))
             }
             "FunctionDecl" => {
@@ -1670,15 +1782,20 @@ impl Builder<'_> {
                         param
                     })
                     .collect();
-                self.scan_body(file, &name, body);
+                self.scan_body(file, Some(&name), body);
                 let is_static = node.get("storageClass").and_then(Value::as_str) == Some("static");
                 // A static function in a header is a copy in every file that
                 // includes it: one item, visible in the crate (issue #28).
-                let decorators = if is_static && file.ends_with(".h") {
-                    vec!["static".to_string()]
-                } else {
-                    Vec::new()
-                };
+                let copied = is_static && file.ends_with(".h");
+                let has = |kind: &str| clang::children(node).iter().any(|c| clang::kind(c) == kind);
+                let decorators = [
+                    (copied, "static"),
+                    // `src/main.rs` calls it (issue #316).
+                    (has("ConstructorAttr"), "constructor"),
+                    (has("DestructorAttr"), "destructor"),
+                ];
+                let decorators = decorators.into_iter().filter(|(is, _)| *is);
+                let decorators = decorators.map(|(_, name)| name.to_string()).collect();
                 Some(Item::Function(Function {
                     name,
                     exported: !is_static,
@@ -1700,16 +1817,21 @@ impl Builder<'_> {
                     returns_kept: false,
                     may_be_nil: false,
                     reentrant: false,
+                    jvm: None,
                 }))
             }
             "VarDecl" => {
+                // Its children may be a comment or an attribute.
                 if node.get("storageClass").and_then(Value::as_str) == Some("extern")
-                    && clang::children(node).is_empty()
+                    && node.get("init").is_none()
                 {
                     return None;
                 }
                 let name = clang::name(node)?.to_string();
                 let initial = node.get("init").and_then(|_| clang::children(node).first());
+                if let Some(value) = initial {
+                    self.scan_body(file, None, value);
+                }
                 if initial.is_none()
                     && self
                         .initialized
@@ -1860,6 +1982,7 @@ impl Builder<'_> {
                 snippet: self.snippet(file, node),
                 defined: false,
                 methods: Vec::new(),
+                by_effect: false,
             }));
         }
         for (at, (member, value)) in members.into_iter().enumerate() {
@@ -1940,7 +2063,10 @@ impl Builder<'_> {
                 None if fits_int(value) => INT,
                 None => ty,
             });
-            next = (value + 1, ty.and_then(|ty| counted_on(value + 1, ty)));
+            next = match value.checked_add(1) {
+                Some(next) => (next, ty.and_then(|ty| counted_on(next, ty))),
+                None => (value, None),
+            };
             if let Some(name) = clang::name(member) {
                 self.enum_values.insert(name.to_string(), (value, ty));
             }
@@ -1983,7 +2109,12 @@ impl Builder<'_> {
                     // A `_Bool`.
                     "true" => 1,
                     "false" => 0,
-                    value => value.parse().ok()?,
+                    // Past the largest `__int128`: not known, and not left
+                    // out (one more than the constant before).
+                    value => match value.parse() {
+                        Ok(value) => value,
+                        Err(_) => return Some((0, None)),
+                    },
                 };
                 let ty = int_type(node).or_else(|| self.enum_type(node));
                 let ty = if fits_int(value) { Some(INT) } else { ty };
@@ -2076,6 +2207,7 @@ impl Builder<'_> {
             methods: Vec::new(),
             objects: None,
             shared: false,
+            jvm: None,
         })
     }
 
@@ -2138,8 +2270,18 @@ impl Builder<'_> {
                     .map(|(i, p)| param(format!("arg{i}"), self.ty(p), false))
                     .collect(),
                 returns: Box::new(self.ty(returns)),
+                throws: false,
             },
         }
+    }
+
+    /// Whether `bool` is a type of the program in the files of the module
+    /// being read (`typedef int bool;`): not C's own, nor another name for
+    /// it (`typedef _Bool bool;`).
+    fn has_own_bool(&self) -> bool {
+        let read = self.read_with(&self.typedefs, "bool", &self.module);
+        read.iter()
+            .any(|p| p.kind != Kind::Alias || !matches!(p.means.as_str(), "_Bool" | "bool"))
     }
 
     fn typedef_type(&self, name: &str) -> Type {
@@ -2156,7 +2298,7 @@ impl Builder<'_> {
                 args: Vec::new(),
             };
         }
-        if name == "bool" {
+        if name == "bool" && !self.has_own_bool() {
             return Type::Boolean;
         }
         // Two headers may name one type twice (`typedef struct node node;`):
@@ -2186,47 +2328,62 @@ impl Builder<'_> {
         }
     }
 
+    /// The definitions of `name` in `module` itself, else in the files read
+    /// together with it (a header's).
+    fn read_with<'p>(&self, places: &'p Places, name: &str, module: &str) -> Vec<&'p Place> {
+        if let Some(own) = places.own(name, module) {
+            return vec![own];
+        }
+        let nobody = BTreeSet::new();
+        let own = self.readers.get(module).unwrap_or(&nobody);
+        self.defined_near(places, name, &[own])
+    }
+
+    /// The definitions of `name` in files read together with one of `these`.
+    fn defined_near<'p>(
+        &self,
+        places: &'p Places,
+        name: &str,
+        these: &[&BTreeSet<&str>],
+    ) -> Vec<&'p Place> {
+        let together = |p: &&Place| {
+            let theirs = p.defined.as_deref().and_then(|file| self.readers.get(file));
+            theirs.is_some_and(|theirs| these.iter().any(|t| !t.is_disjoint(theirs)))
+        };
+        let places = places.0.get(name).into_iter().flatten();
+        places.filter(together).collect()
+    }
+
     /// What `name` is in the files of `module`: its own definition, else
     /// the one it reads (a header's), else the one of a file that reads the
     /// same header, which only names the type (`struct node;`), else any of
     /// the program. More than one when two files have such a definition each.
     fn seen_from<'p>(&self, places: &'p Places, name: &str, module: &str) -> Vec<&'p Place> {
-        let Some(places) = places.0.get(name) else {
-            return Vec::new();
-        };
-        let defined: Vec<&Place> = places.iter().filter(|p| p.defined.is_some()).collect();
-        if let Some(own) = defined.iter().find(|p| p.module == module) {
-            return vec![*own];
-        }
-        let with = |file: &str| self.readers.get(file);
-        let nobody = BTreeSet::new();
-        let own = with(module).unwrap_or(&nobody);
-        // The definitions of files read together with one of `these`.
-        let near = |these: &[&BTreeSet<&str>]| -> Vec<&'p Place> {
-            let theirs = |p: &Place| p.defined.as_deref().and_then(with);
-            let together = |p: &&Place| {
-                theirs(p).is_some_and(|theirs| these.iter().any(|t| !t.is_disjoint(theirs)))
-            };
-            defined.iter().copied().filter(together).collect()
-        };
-        let read = near(&[own]);
+        let read = self.read_with(places, name, module);
         if !read.is_empty() {
             return read;
         }
+        let Some(declared) = places.0.get(name) else {
+            return Vec::new();
+        };
+        let nobody = BTreeSet::new();
+        let own = self.readers.get(module).unwrap_or(&nobody);
         // `list.c` and `main.c` read `list.h`; `tree.c`, with a type of that
         // name to itself, does not.
-        let headers = places.iter().flat_map(|p| &p.headers);
+        let headers = declared.iter().flat_map(|p| &p.headers);
         let shared: Vec<&BTreeSet<&str>> = headers
-            .filter_map(|header| with(header))
+            .filter_map(|header| self.readers.get(header.as_str()))
             .filter(|readers| !readers.is_disjoint(own))
             .collect();
-        let named = near(&shared);
+        let named = self.defined_near(places, name, &shared);
         if !named.is_empty() {
-            named
-        } else if !defined.is_empty() {
+            return named;
+        }
+        let defined: Vec<&Place> = declared.iter().filter(|p| p.defined.is_some()).collect();
+        if !defined.is_empty() {
             defined
         } else {
-            places.iter().take(1).collect()
+            declared.iter().take(1).collect()
         }
     }
 
@@ -2263,11 +2420,154 @@ impl Builder<'_> {
         })
     }
 
-    /// Calls in a function body that v1 does not convert, and the facts
-    /// the notes need (`qsort`). `function` is the one the body is of.
-    fn scan_body(&mut self, file: &str, function: &str, node: &Value) {
+    /// The functions with the attribute `attribute` (`constructor`,
+    /// `destructor`), which C runs without a call, the lowest priority first
+    /// (issue #316). One that `src/main.rs` cannot call as C does is marked
+    /// instead.
+    ///
+    /// Only the priority gives an order: gcc keeps the order of a file at
+    /// `-O0` alone (`-fno-toplevel-reorder`), LLVM leaves that of equal
+    /// priorities open (`llvm.global_ctors`), and between files it is the
+    /// linker's.
+    fn run_by_itself(&mut self, decls: &[Decl], attribute: &str) -> Vec<FunctionName> {
+        let kind = match attribute {
+            "constructor" => "ConstructorAttr",
+            _ => "DestructorAttr",
+        };
+        let mut found: Vec<(u16, &Decl, &str)> = Vec::new();
+        let mut why: Vec<(&Decl, &str, String)> = Vec::new();
+        for decl in decls {
+            let Some(name) = clang::name(decl.node) else {
+                continue;
+            };
+            let inner = clang::children(decl.node);
+            let has = |kind: &str| inner.iter().any(|c| clang::kind(c) == kind);
+            let attributes = inner.iter().filter(|c| clang::kind(c) == kind);
+            // A prototype alone runs nothing.
+            let defined = has("CompoundStmt") || has("AliasAttr") || has("IFuncAttr");
+            if clang::kind(decl.node) != "FunctionDecl"
+                || attributes.clone().count() == 0
+                || !defined
+            {
+                continue;
+            }
+            let text = self.sources.get(&decl.file).map_or("", String::as_str);
+            let priorities: BTreeSet<Option<u16>> = attributes
+                .flat_map(|a| {
+                    let texts = attribute_texts(a, attribute, text, self.sources);
+                    let none = texts.is_empty().then_some(None);
+                    texts.into_iter().map(priority).chain(none)
+                })
+                .collect();
+            let returns = clang::qual_type(decl.node).and_then(|(q, _)| ctype::parse(q));
+            let returns = match returns {
+                Some(CType::Function { returns, .. }) => self.ty(&returns),
+                _ => Type::Other { text: "?".into() },
+            };
+            let plain = matches!(
+                returns,
+                Type::Void | Type::CInt { .. } | Type::CFloat { .. } | Type::Boolean
+            );
+            let readers = self
+                .readers
+                .get(decl.file.as_str())
+                .map_or(1, BTreeSet::len);
+            let problem = if !has("CompoundStmt") {
+                Some("another name of a function".to_string())
+            } else if name == "main" {
+                Some("main runs twice".to_string())
+            } else if has("ParmVarDecl") {
+                Some("it takes arguments".to_string())
+            } else if !plain {
+                Some("it returns something other than a number".to_string())
+            } else if readers > 1 {
+                Some(format!(
+                    "it runs once for each of the {readers} files that include it"
+                ))
+            } else {
+                None
+            };
+            match (problem, priorities.first(), priorities.len()) {
+                (Some(problem), ..) => why.push((decl, name, problem)),
+                (None, Some(Some(priority)), 1) => found.push((*priority, decl, name)),
+                _ => why.push((
+                    decl,
+                    name,
+                    "a priority that is not one plain number".to_string(),
+                )),
+            }
+        }
+        found.sort_by_key(|(priority, ..)| *priority);
+        let mut alone = Vec::new();
+        for same in found.chunk_by(|a, b| a.0 == b.0) {
+            let names: Vec<&str> = same.iter().map(|(.., name)| *name).collect();
+            match same {
+                [(_, decl, name)] => alone.push(FunctionName {
+                    file: module_of(&decl.file, self.c_files),
+                    name: name.to_string(),
+                }),
+                _ => why.extend(same.iter().map(|(_, decl, name)| {
+                    let order = format!("C leaves the order of {} open", names.join(", "));
+                    (*decl, *name, order)
+                })),
+            }
+        }
+        for (decl, name, why) in why {
+            let construct = format!("{RUN_BY_ITSELF_OUTSIDE_V1} ({attribute} {name}: {why})");
+            self.mark(&decl.file, decl.node, construct);
+        }
+        alone
+    }
+
+    /// Marks a use of the library function `name` that the runtime cannot
+    /// imitate: a call, or its name handed on (`set = signal`). `function` is
+    /// the one whose body has it, `None` for a global variable's first value.
+    fn stop_at(&mut self, file: &str, function: Option<&str>, node: &Value, name: &str) {
+        if self.project_functions.contains(name) {
+            return;
+        }
+        let process = PROCESS_OUTSIDE_V1.contains(&name);
+        let seed = self.uses_srand && SEED_SOURCES.contains(&name);
+        if !process && !seed && !STD_OUTSIDE_V1.contains(&name) {
+            return;
+        }
+        let shown = if process {
+            name.trim_start_matches('_')
+        } else {
+            name
+        };
+        if process
+            && let (Some(function), Some(reached)) = (function, &self.reached)
+            && !reached.contains(function)
+        {
+            self.unreached_calls.insert(format!("{function}: {shown}"));
+            return;
+        }
+        self.mark(file, node, format!("{STD_FUNCTION_OUTSIDE_V1} ({shown})"));
+    }
+
+    /// What a function body (or a global variable's first value, `function`
+    /// is then `None`) uses that v1 does not convert, and the facts the
+    /// notes need (`qsort`). `function` is the one the body is of.
+    fn scan_body(&mut self, file: &str, function: Option<&str>, node: &Value) {
         match clang::kind(node) {
             "GCCAsmStmt" | "MSAsmStmt" => self.mark(file, node, "inline assembly".into()),
+            "DeclRefExpr" => {
+                if let Some(name) = callee_name(node) {
+                    self.stop_at(file, function, node, name);
+                }
+            }
+            "CleanupAttr" => {
+                let text = self.sources.get(file).map_or("", String::as_str);
+                for name in cleanup_names(node, text, self.sources) {
+                    self.stop_at(file, function, node, name);
+                }
+            }
+            "VarDecl" => {
+                for name in called_in_a_size(node) {
+                    self.stop_at(file, function, node, name);
+                }
+            }
             "CallExpr" => {
                 let inner = clang::children(node);
                 if let Some(callee) = inner.first().and_then(callee_name) {
@@ -2322,28 +2622,6 @@ impl Builder<'_> {
                                     node,
                                     format!("{STD_FUNCTION_OUTSIDE_V1} ({callee} with {why})"),
                                 );
-                            }
-                        }
-                        name if library
-                            && (STD_OUTSIDE_V1.contains(&name)
-                                || (self.uses_srand && SEED_SOURCES.contains(&name))) =>
-                        {
-                            self.mark(
-                                file,
-                                node,
-                                format!("{STD_FUNCTION_OUTSIDE_V1} ({name})"),
-                            );
-                        }
-                        name if library && PROCESS_OUTSIDE_V1.contains(&name) => {
-                            let name = name.trim_start_matches('_');
-                            if self.reached.as_ref().is_none_or(|r| r.contains(function)) {
-                                self.mark(
-                                    file,
-                                    node,
-                                    format!("{STD_FUNCTION_OUTSIDE_V1} ({name})"),
-                                );
-                            } else {
-                                self.unreached_calls.insert(format!("{function}: {name}"));
                             }
                         }
                         _ => {}
