@@ -112,9 +112,21 @@ impl Types<'_> {
                 }
             }
         }
+        // An error class is without the field of a class above it whose type
+        // is refused, not refused with it (issue #388): the next time around.
+        let above = |user: &(&str, &str), field: Option<&str>| {
+            let fields = self.class_fields.get(&(user.0.into(), user.1.into()));
+            let mut fields = fields.into_iter().flatten();
+            fields.any(|f| f.above && Some(f.ts_name.as_str()) == field)
+        };
+        let mut again = self.left_behind;
         while let Some(held) = open.pop_front() {
             for (user, field) in users.remove(&held).unwrap_or_default() {
                 if reasons.contains_key(&user) {
+                    continue;
+                }
+                if above(&user, field) {
+                    again = true;
                     continue;
                 }
                 let step = match (field, items.get(&user)) {
@@ -127,7 +139,7 @@ impl Types<'_> {
                 open.push_back(user);
             }
         }
-        if reasons.len() == refused && !self.left_behind {
+        if reasons.len() == refused && !again {
             return None;
         }
 
@@ -148,6 +160,7 @@ impl Types<'_> {
         self.error_classes.clear();
         self.class_fields.clear();
         self.runtime_bases.clear();
+        self.left_out.clear();
         self.phantoms.clear();
         self.left_behind = false;
         self.taken.clear();

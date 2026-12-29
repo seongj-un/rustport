@@ -2870,6 +2870,64 @@ class HeldError(Held):
     );
 }
 
+/// Review of PR #393: one field of a base exception whose type nothing says
+/// (`details or {}`, `len(message)`, a `dict` hint without its values) took
+/// every class below it out of the program, where each had been there
+/// without the field. They are there again, and say what they are without.
+#[test]
+fn the_classes_below_an_exception_stay_without_a_field_that_has_no_type() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "class AppError(Exception):
+    def __init__(self, message: str, code: int, details=None, extra: dict = None):
+        super().__init__(message)
+        self.code = code
+        self.details = details or {}
+        self.size = len(message)
+        self.extra = extra
+
+
+class NotFound(AppError):
+    pass
+
+
+class Invalid(AppError):
+    def __init__(self, name: str):
+        super().__init__(name, 400)
+        self.name = name
+",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let code = &skeleton.modules[0].header;
+    for expect in [
+        "pub struct NotFound {\n    pub message: String,\n    pub code: i64,\n}",
+        "pub struct Invalid {\n    pub message: String,\n    pub code: i64,\n    pub name: String,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let new = skeleton.slot("main_py::Invalid::new").unwrap();
+    assert_eq!(
+        new.signature.as_deref(),
+        Some("pub fn new(name: &str) -> Self")
+    );
+    let unknown = "타입 힌트도 실행 중 관찰한 타입도 없음";
+    for name in ["NotFound", "Invalid"] {
+        let note = format!(
+            "main.py: {name}: 상위 클래스의 필드를 struct에 넣지 못했습니다: details({unknown}), size({unknown}), extra({unknown})"
+        );
+        assert!(skeleton.notes.contains(&note), "{:?}", skeleton.notes);
+        let slot = skeleton.slot(&format!("main_py::{name}::new")).unwrap();
+        let hints = slot.hints.join("\n");
+        assert!(
+            hints.ends_with("The struct has no place for `details`, `size`, `extra`."),
+            "{hints}"
+        );
+    }
+}
+
 /// Issue #280: `rate = 0` in a class body stays the constant `0` that the
 /// rules write, also when an object got a float of that name. The report
 /// says so, where it said that the attribute took the number type.

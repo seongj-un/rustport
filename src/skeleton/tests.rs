@@ -4912,6 +4912,7 @@ fn an_error_class_has_the_fields_and_the_constructor_of_those_above_it() {
         ("Gone", "    pub code: f64,\n"),
         ("Again", "    pub code: f64,\n"),
         ("Moved", "    pub place: MovedPlace,\n"),
+        ("HidesToo", "    #[serde(skip)]\n    pub seen: f64,\n"),
     ] {
         let expect = format!("pub struct {name} {{\n{builtin}{own}}}");
         assert!(code.contains(&expect), "{expect}\n{code}");
@@ -4990,7 +4991,7 @@ fn an_error_class_has_the_fields_and_the_constructor_of_those_above_it() {
     assert_eq!(
         s.notes,
         [
-            "a.ts: HidesToo: 클래스 HidesToo: 상위 클래스 Hides에도 있는 비공개 필드 seen는 지원하지 않습니다"
+            "a.ts: HidesToo: 상위 클래스의 필드를 struct에 넣지 못했습니다: seen(HidesToo에도 같은 이름이 있고 한쪽이 비공개임)"
         ]
     );
     let (passed, report) = cargo_check(&s);
@@ -5000,7 +5001,7 @@ fn an_error_class_has_the_fields_and_the_constructor_of_those_above_it() {
 /// Issue #388, Python: the same rules, but a field is there once `__init__`
 /// has run, so a class whose own does not call the one above has only the
 /// class attributes of those above it. The `__init__` made for a dataclass
-/// takes the fields of the dataclasses above it too, which is refused.
+/// takes the fields of the dataclasses above it too: the model writes it.
 #[test]
 fn a_python_exception_has_the_fields_its_init_gives_it() {
     let (text, int) = (|| ir_kind("string"), || ir_kind("int"));
@@ -5115,6 +5116,7 @@ fn a_python_exception_has_the_fields_its_init_gives_it() {
         ("Below", "    pub path: String,\n"),
         ("Keeps", "    pub code: i64,\n    pub path: String,\n"),
         ("Same", "    pub code: i64,\n"),
+        ("More", "    pub code: i64,\n    pub line: i64,\n"),
     ] {
         let expect = format!("pub struct {name} {{\n    pub message: String,\n{own}}}");
         assert!(code.contains(&expect), "{expect}\n{code}");
@@ -5155,28 +5157,115 @@ fn a_python_exception_has_the_fields_its_init_gives_it() {
     assert_eq!(
         s.notes,
         [
-            "a.py: More: 클래스 More: dataclass인 오류 클래스 Data을(를) 상속한 dataclass는 지원하지 않습니다"
+            "a.py: More의 생성자의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: dataclass More의 __init__은 상위 dataclass Data의 필드도 받음"
         ]
     );
+    assert_eq!(s.slot("a::More::new").unwrap().signature, None);
     let (passed, report) = cargo_check(&s);
     assert!(passed, "{report}");
 }
 
 /// Issue #388: the core of a partial conversion may leave out the module of
-/// the class above. What that one has is not known then.
+/// the class above. What that one has is not known then: the notes say so,
+/// and the model writes the constructor.
 #[test]
-fn an_error_class_whose_parent_is_not_there_is_refused() {
+fn an_error_class_whose_parent_is_not_there_says_what_it_is_without() {
     let class = ir_error("NotFound", 1, ("gone.ts", &["AppError", "Error"]), vec![]);
     let s = generate(
         &ir_program_unchecked("typescript", "a.ts", vec![class]),
         "demo",
     );
+    assert!(
+        declarations(&s)
+            .contains("pub struct NotFound {\n    pub name: String,\n    pub message: String,\n}")
+    );
+    let slot = s.slot("a::NotFound::new").unwrap();
+    assert_eq!((&slot.signature, &slot.rule_body), (&None, &None));
     assert_eq!(
         s.notes,
         [
-            "a.ts: NotFound: 클래스 NotFound: 상위 클래스 AppError을(를) 찾지 못해 물려받는 필드를 알 수 없습니다"
+            "a.ts: NotFound: 상위 클래스 AppError을(를) 찾지 못해 그 필드를 struct에 넣지 못했습니다",
+            "a.ts: NotFound의 생성자의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 상위 클래스 AppError을(를) 찾지 못함"
         ]
     );
+}
+
+/// Issue #388: a field of an error class whose type is not known
+/// (`self.details = details or {}`) refused every class below, which had a
+/// struct before they had its fields. They have one without that field, and
+/// the notes and the request say so. The same when the type is refused only
+/// later, and when a class of the program is what holds the exception.
+#[test]
+fn an_error_class_is_there_without_a_field_above_it_that_has_no_type() {
+    let error =
+        |name: &str, line, above: &[&str], fields| ir_error(name, line, ("a.py", above), fields);
+    let list = |name: &str| ir_array(ir_named("a.py", name));
+    let app = with_constructor(
+        error(
+            "AppError",
+            1,
+            &["Exception"],
+            vec![
+                ir_class_field("code", ir_kind("int"), None),
+                ir_class_field("details", ir_kind("unknown"), None),
+                ir_class_field("batch", ir_named("a.py", "Batch"), None),
+            ],
+        ),
+        &[("message", ir_kind("string")), ("code", ir_kind("int"))],
+        "def __init__(self, message: str, code: int):\n    super().__init__(message)\n    self.code = code\n    self.details = {}",
+    );
+    let items = vec![
+        app,
+        error("Late", 2, &["AppError", "Exception"], vec![]),
+        with_constructor(
+            error("Missing", 3, &["Late", "AppError", "Exception"], vec![]),
+            &[("name", ir_kind("string"))],
+            "def __init__(self, name: str):\n    super().__init__(name, 404)",
+        ),
+        ir_class(
+            "Batch",
+            4,
+            vec![
+                ir_class_field("errors", list("Late"), None),
+                ir_class_field("raw", ir_kind("unknown"), None),
+            ],
+        ),
+    ];
+    let s = generate(&ir_program("python", "a.py", items), "demo");
+    let code = declarations(&s);
+    for name in ["Late", "Missing"] {
+        let expect =
+            format!("pub struct {name} {{\n    pub message: String,\n    pub code: i64,\n}}");
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+    assert!(!code.contains("pub struct AppError"), "{code}");
+    let app = "pub fn new(message: &str, code: i64) -> Self";
+    assert_eq!(constructor(&s, "a::Late::new"), (app, None));
+    let unknown = "타입 힌트도 실행 중 관찰한 타입도 없음";
+    let of_batch = format!("필드 raw: {unknown}");
+    let left_out = |name: &str| {
+        format!(
+            "a.py: {name}: 상위 클래스의 필드를 struct에 넣지 못했습니다: details({unknown}), batch({of_batch})"
+        )
+    };
+    assert_eq!(
+        s.notes,
+        [
+            format!("a.py: AppError: 필드 details: {unknown}"),
+            format!("a.py: Batch: {of_batch}"),
+            left_out("Late"),
+            left_out("Missing"),
+        ]
+    );
+    for name in ["Late", "Missing"] {
+        let hints = s.slot(&format!("a::{name}::new")).unwrap().hints.join("\n");
+        assert!(
+            hints.ends_with("The struct has no place for `details`, `batch`."),
+            "{hints}"
+        );
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
 }
 
 /// Review of PR #393: the class between two others that has only a method

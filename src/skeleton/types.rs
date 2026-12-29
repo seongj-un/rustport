@@ -9,7 +9,7 @@
 //! that needs it is then written whole by the model.
 
 use std::cell::{RefCell, RefMut};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -420,6 +420,10 @@ pub struct Types<'p> {
     anon: BTreeMap<(String, String), (RTy, Met)>,
     /// What they and the refused ones took of [`UNNAMED_BYTES`].
     unnamed_bytes: usize,
+    /// What the struct of an error class is without, by (module, Rust
+    /// name): one field above it that the rules cannot type does not refuse
+    /// the class (issue #388).
+    pub left_out: BTreeMap<(String, String), LeftOut>,
     /// A refused declaration named an unnamed type of its own first
     /// ([`Types::refused_to_take_back`]).
     left_behind: bool,
@@ -589,6 +593,8 @@ pub struct ClassField {
     pub first: FirstValue,
     /// One of the `name` and `message` fields an error class inherits.
     pub builtin: bool,
+    /// Only a project class above says it ([`Types::left_out`]).
+    pub above: bool,
 }
 
 /// What gives a field its first value in a class without a constructor.
@@ -624,11 +630,47 @@ pub(super) fn classes_above<'a>(
     above
 }
 
+fn is_dataclass(class: &ir::Class) -> bool {
+    class.decorators.iter().any(|d| d == "dataclass")
+}
+
 /// Python: whether `@dataclass` made the constructor of `class` (the
 /// frontend gives it the class's own snippet).
 pub(super) fn made_by_dataclass(class: &ir::Class) -> bool {
-    class.decorators.iter().any(|d| d == "dataclass")
+    is_dataclass(class)
         && (class.constructor.as_ref()).is_some_and(|c| c.snippet.source == class.snippet.source)
+}
+
+/// The class above the error class `class` that the program does not have,
+/// when its line ends in one after the `found` ones: the core of a partial
+/// conversion may leave out the module.
+pub(super) fn missing_above(class: &ir::Class, found: usize) -> Option<&str> {
+    // The class itself and the language's own are not among the found.
+    let missing = class.error_chain.get(found + 1)?;
+    (found + 2 < class.error_chain.len()).then_some(missing)
+}
+
+/// Why nobody has read what the constructor of `class` takes, one of its
+/// own or the one it inherits from the classes `above` it, the nearest
+/// first.
+pub(super) fn constructor_unknown(
+    class: &ir::Class,
+    above: &[(&str, &ir::Class)],
+) -> Option<String> {
+    let mut line = std::iter::once(class).chain(above.iter().map(|(_, c)| *c));
+    let Some(by) = line.find(|c| c.constructor.is_some()) else {
+        let missing = cut(missing_above(class, above.len())?, CAUSE);
+        return Some(format!("상위 클래스 {missing}을(를) 찾지 못함"));
+    };
+    // The generated `__init__` takes the fields of the dataclasses above it
+    // first, and the IR has only its own.
+    let takes = |c: &&ir::Class| is_dataclass(c) && c.fields.iter().any(|f| !f.is_static);
+    let more = made_by_dataclass(by).then(|| line.find(takes)).flatten()?;
+    Some(format!(
+        "dataclass {}의 __init__은 상위 dataclass {}의 필드도 받음",
+        cut(&by.name, CAUSE),
+        cut(&more.name, CAUSE)
+    ))
 }
 
 /// Python: whether the constructor `init` of an error class calls the one
@@ -649,6 +691,37 @@ fn of_one_class(class: &ir::Class, field: &ir::ClassField, python: bool) -> bool
             true => field.name.starts_with("__"),
             false => (class.snippet.source).contains(&format!("#{}", field.name)),
         }
+}
+
+/// The fields of the classes above it that the struct of an error class is
+/// without.
+#[derive(Debug, Default)]
+pub struct LeftOut {
+    /// The first 20, each with the reason.
+    pub first: Vec<(String, String)>,
+    pub count: usize,
+}
+
+impl LeftOut {
+    fn add(&mut self, name: &str, reason: String) {
+        self.count += 1;
+        if self.first.len() < 20 {
+            (self.first).push((cut(name, CAUSE), cut(&reason, CAUSE)));
+        }
+    }
+}
+
+/// A field of the struct of a class, with what the classes of its line say
+/// of it ([`Pass::fields_of`]).
+struct Given<'c> {
+    /// The place in the line of the class that says it last: 0 is the class
+    /// itself.
+    at: usize,
+    field: &'c ir::ClassField,
+    /// A class below that one has another field of the name.
+    hidden: bool,
+    /// A class above that one has a field of the name too.
+    again: bool,
 }
 
 /// Type names a declaration may not take: Rust's prelude (types, variants
@@ -767,6 +840,7 @@ impl<'p> Types<'p> {
             numbers: names::Numbers::default(),
             anon: BTreeMap::new(),
             unnamed_bytes: 0,
+            left_out: BTreeMap::new(),
             left_behind: false,
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
@@ -1924,7 +1998,18 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 ));
             }
         }
-        let given = self.fields_of(&line)?;
+        let mut left_out = LeftOut::default();
+        let mut held = Vec::new();
+        for given in self.fields_of(&line, &mut left_out) {
+            let f = given.field;
+            match given.at {
+                0 => held.push(given),
+                _ => match self.holds_above(f, file, module, rust_name).await {
+                    Ok(()) => held.push(given),
+                    Err(reason) => left_out.add(&f.name, reason),
+                },
+            }
+        }
         let params = self.params(module, file, &class.name, &class.type_params);
         let (bounded, generics) = (generics(&params.bounded), generics(&params.names));
         let mut flat = Vec::new();
@@ -1940,7 +2025,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             class.constructor.is_none() && line[1..].iter().any(|c| c.constructor.is_some());
         if !class.error_chain.is_empty() {
             for &name in inherited {
-                if !given.iter().any(|(_, f)| f.name == name) {
+                if !held.iter().any(|given| given.field.name == name) {
                     flat.push(FlatField {
                         name: name.into(),
                         ty: &Type::String,
@@ -1953,23 +2038,22 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 }
             }
         }
-        for &(at, f) in &given {
+        for given in &held {
+            let (at, f) = (given.at, given.field);
             flat.push(FlatField {
                 name: f.name.clone(),
                 ty: &f.ty,
                 optional: f.optional,
             });
-            let says = |c: &&ir::Class| c.fields.iter().any(|other| other.name == f.name);
             let init = &f.initializer;
             // A class attribute of Python hides the one above it, but not
             // what an `__init__` sets. In TypeScript the value written last
             // counts, and `code: number` without one may clear the field,
             // as the program is compiled. An inherited constructor sets
             // `name` and `message` without a word of them.
-            let again =
-                line[at + 1..].iter().any(says) || inherits && inherited.contains(&f.name.as_str());
+            let again = given.again || inherits && inherited.contains(&f.name.as_str());
             let again = again && (init.is_none() || self.python && inherits);
-            firsts.push(if line[..at].iter().any(says) {
+            firsts.push(if given.hidden {
                 FirstValue::Unclear
             } else if at > 0 && inherits {
                 FirstValue::Above
@@ -1983,13 +2067,14 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         // Only `#name` fields are private at run time; TypeScript's
         // `private` keyword is erased, and JSON.stringify prints those.
         // The IR marks both as private; the class source tells them apart.
-        for field in fields.iter_mut() {
-            field.skip = given.iter().any(|(at, f)| {
-                f.name == field.ts_name
-                    && f.private
-                    && (line[*at].snippet.source).contains(&format!("#{}", f.name))
-            });
+        let builtins = fields.len() - held.len();
+        for (field, given) in fields[builtins..].iter_mut().zip(&held) {
+            let f = given.field;
+            field.skip =
+                f.private && (line[given.at].snippet.source).contains(&format!("#{}", f.name));
         }
+        let mut above: Vec<bool> = vec![false; builtins];
+        above.extend(held.iter().map(|given| given.at > 0));
         if let Some(base) = &runtime_base {
             let rust_name = names::unique("base".to_string(), |n| {
                 fields.iter().any(|f| f.rust_name == n)
@@ -2005,6 +2090,10 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 },
             );
             firsts.insert(0, FirstValue::Written(None));
+            above.insert(0, false);
+        }
+        if left_out.count > 0 {
+            (self.t().left_out).insert((module.to_string(), rust_name.to_string()), left_out);
         }
         let plain = fields.iter().all(|f| f.ty.is_plain());
         self.t().class_fields.insert(
@@ -2012,12 +2101,14 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             fields
                 .iter()
                 .zip(firsts)
-                .map(|(f, first)| ClassField {
+                .zip(above)
+                .map(|((f, first), above)| ClassField {
                     ts_name: f.ts_name.clone(),
                     rust_name: f.rust_name.clone(),
                     ty: f.ty.clone(),
                     first,
                     builtin: inherited.contains(&f.ts_name.as_str()),
+                    above,
                 })
                 .collect(),
         );
@@ -2063,73 +2154,79 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     }
 
     /// The fields of the first class of `line`, which holds an error class
-    /// and the project classes above it, or one other class: each with the
-    /// place in `line` of the class that says it last (issue #388). Those of
-    /// the classes above come first, and one that is said again keeps its
-    /// place, as in the original.
-    fn fields_of(
-        &self,
-        line: &[&'c ir::Class],
-    ) -> Result<Vec<(usize, &'c ir::ClassField)>, String> {
-        let class = line[0];
-        // The class itself and the language's own have no place in `line`.
-        if let Some(missing) = class.error_chain.get(line.len())
-            && line.len() + 1 < class.error_chain.len()
-        {
-            return Err(format!(
-                "클래스 {}: 상위 클래스 {missing}을(를) 찾지 못해 물려받는 필드를 알 수 없습니다",
-                class.name
-            ));
-        }
+    /// and the project classes above it, or one other class (issue #388).
+    /// Those of the classes above come first, and one that is said again
+    /// keeps its place, as in the original. `left_out`: those no struct can
+    /// hold beside another of the name, with the reasons.
+    fn fields_of(&self, line: &[&'c ir::Class], left_out: &mut LeftOut) -> Vec<Given<'c>> {
         // In Python an attribute that `__init__` sets is there once that has
         // run: above a class whose own does not call it, only class
-        // attributes are left.
-        let runs = |init: &ir::Function| {
-            calls_init_above(init, class.error_chain.last().map_or("", String::as_str))
-        };
+        // attributes are left. The one of a dataclass sets the fields of the
+        // dataclasses above it.
+        let root = line[0].error_chain.last().map_or("", String::as_str);
         let ends = line
             .iter()
-            .position(|c| self.python && c.constructor.as_ref().is_some_and(|init| !runs(init)))
+            .position(|c| {
+                let init = c.constructor.as_ref().filter(|_| self.python);
+                init.is_some_and(|init| !calls_init_above(init, root))
+            })
             .unwrap_or(line.len());
-        let mut given: Vec<(usize, &ir::ClassField)> = Vec::new();
+        let generated = line.get(ends).is_some_and(|c| made_by_dataclass(c));
+        let mut given: Vec<Given> = Vec::new();
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        let mut said: HashSet<&str> = HashSet::new();
         for (at, by) in line.iter().enumerate().rev() {
-            // The generated `__init__` takes the fields of the dataclasses
-            // above it first, and the IR has only its own.
-            let takes = |c: &&ir::Class| {
-                c.decorators.iter().any(|d| d == "dataclass")
-                    && c.fields.iter().any(|f| !f.is_static)
-            };
-            if made_by_dataclass(by)
-                && let Some(above) = line[at + 1..].iter().find(|c| takes(c))
-            {
-                return Err(format!(
-                    "클래스 {}: dataclass인 오류 클래스 {}을(를) 상속한 dataclass는 지원하지 않습니다",
-                    by.name, above.name
-                ));
-            }
-            for field in by.fields.iter().filter(|f| !f.is_static) {
-                if at > ends && field.initializer.is_none() {
+            let set = at <= ends || generated && is_dataclass(by);
+            for field in &by.fields {
+                let place = places.get(field.name.as_str()).copied();
+                if field.is_static || !set && field.initializer.is_none() {
+                    if let Some(place) = place {
+                        given[place].hidden = true;
+                    }
                     continue;
                 }
-                let same = |(other, f): &&mut (usize, &ir::ClassField)| {
-                    *other != at && f.name == field.name
+                let new = Given {
+                    at,
+                    field,
+                    hidden: false,
+                    again: said.contains(field.name.as_str()),
                 };
-                let Some(above) = given.iter_mut().find(same) else {
-                    given.push((at, field));
-                    continue;
-                };
-                if of_one_class(line[above.0], above.1, self.python)
-                    || of_one_class(by, field, self.python)
-                {
-                    return Err(format!(
-                        "클래스 {}: 상위 클래스 {}에도 있는 비공개 필드 {}는 지원하지 않습니다",
-                        by.name, line[above.0].name, field.name
-                    ));
+                match place {
+                    Some(place) if given[place].at != at => {
+                        let above = &given[place];
+                        if of_one_class(line[above.at], above.field, self.python)
+                            || of_one_class(by, field, self.python)
+                        {
+                            let name = cut(&by.name, CAUSE / 2);
+                            left_out.add(
+                                &field.name,
+                                format!("{name}에도 같은 이름이 있고 한쪽이 비공개임"),
+                            );
+                        }
+                        given[place] = new;
+                    }
+                    _ => {
+                        places.entry(&field.name).or_insert(given.len());
+                        given.push(new);
+                    }
                 }
-                *above = (at, field);
             }
+            said.extend(by.fields.iter().map(|field| field.name.as_str()));
         }
-        Ok(given)
+        given
+    }
+
+    /// Whether the struct `owner` can have the field `f` of a class above
+    /// it: a type the rules know.
+    async fn holds_above(
+        &self,
+        f: &'c ir::ClassField,
+        file: &str,
+        module: &str,
+        owner: &str,
+    ) -> Result<(), String> {
+        let hint = format!("{owner}{}", names::pascal(&f.name));
+        self.value(&f.ty, file, module, &hint).await.map(|_| ())
     }
 
     /// A Python `Enum` as a `Copy` enum (`Color.RED` is `Color::Red`).
@@ -2687,7 +2784,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
 /// the cause is whole in what [`on_the_way`] keeps of a long way (issue
 /// #151: of a union with 250 members only the last ones were left, not
 /// that it was a union).
-const CAUSE: usize = 300;
+pub(super) const CAUSE: usize = 300;
 
 /// The members of a union the rules cannot move: the first ones that fit
 /// in [`CAUSE`], and how many more there are.

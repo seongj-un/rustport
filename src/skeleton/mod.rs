@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ir::{self, Item, Program, Type};
-use crate::text::escape_controls;
+use crate::text::{cut, escape_controls};
 
 mod c_rules;
 mod go_rules;
@@ -2601,9 +2601,14 @@ impl Gen<'_> {
                 .methods
                 .iter()
                 .any(|m| m.function.name == "__post_init__");
+        let program = self.program;
+        let above = types::classes_above(class, |file, name| program.item(file, name));
+        let unknown = types::constructor_unknown(class, &above);
+        self.note_left_out(module, rust_mod, &owner, class, above.len());
         match &class.constructor {
             Some(ctor)
                 if dataclass
+                    && unknown.is_none()
                     && self.dataclass_constructor(module, rust_mod, &owner, class, ctor) => {}
             Some(ctor) => {
                 let mut slot = self.function_slot(
@@ -2620,7 +2625,12 @@ impl Gen<'_> {
                     // class's, whose methods are slots of their own.
                     slot.regex_helper = self.class_body_regex_helper(&module.file, class);
                 }
-                slot.hints.extend(self.show_above(&slot.id, &owner, class));
+                if let Some(reason) = unknown {
+                    self.notes.push(constructor_note(module, class, &reason));
+                    (slot.signature, slot.unmapped) = (None, Some(reason));
+                }
+                slot.hints
+                    .extend(self.show_above(&slot.id, rust_mod, &owner, class));
                 self.slots.push(slot);
             }
             None => self.default_constructor(module, rust_mod, &owner, class),
@@ -2749,6 +2759,9 @@ impl Gen<'_> {
     ) -> Option<Result<FunctionForm, String>> {
         let program = self.program;
         let above = types::classes_above(class, |file, name| program.item(file, name));
+        if let Some(reason) = types::constructor_unknown(class, &above) {
+            return Some(Err(reason));
+        }
         let (file, ctor) =
             (above.iter()).find_map(|(file, c)| Some((*file, c.constructor.as_ref()?)))?;
         Some((self.types).function_form(ctor, file, rust_mod, false))
@@ -2794,7 +2807,13 @@ impl Gen<'_> {
     /// `class`: where its values come from. The prompt shows the classes
     /// above it once, however many constructors need them
     /// ([`ClassesAbove`]).
-    fn show_above(&mut self, slot: &str, owner: &str, class: &ir::Class) -> Option<String> {
+    fn show_above(
+        &mut self,
+        slot: &str,
+        rust_mod: &str,
+        owner: &str,
+        class: &ir::Class,
+    ) -> Option<String> {
         let program = self.program;
         let above = types::classes_above(class, |file, name| program.item(file, name));
         let mut nearest = None;
@@ -2812,9 +2831,52 @@ impl Gen<'_> {
             nearest = Some(*place);
         }
         self.above.nearest.insert(slot.to_string(), nearest?);
+        let key = (rust_mod.to_string(), owner.to_string());
+        let left_out = self.types.left_out.get(&key).into_iter();
+        let names: Vec<String> = (left_out.flat_map(|fields| &fields.first))
+            .map(|(field, _)| format!("`{}`", escape_controls(field)))
+            .collect();
+        let left_out = match names.is_empty() {
+            true => String::new(),
+            false => format!(" The struct has no place for {}.", names.join(", ")),
+        };
         Some(format!(
-            "`{owner}` has the fields of the classes it extends, shown above, with the values they get there, and their constructor when it has none of its own."
+            "`{owner}` has the fields of the classes it extends, shown above, with the values they get there, and their constructor when it has none of its own.{left_out}"
         ))
+    }
+
+    /// Says which fields of the classes above it the struct of the error
+    /// class `class` is without. `found`: how many of those the program has.
+    fn note_left_out(
+        &mut self,
+        module: &ir::Module,
+        rust_mod: &str,
+        owner: &str,
+        class: &ir::Class,
+        found: usize,
+    ) {
+        let (file, name) = (&module.file, cut(&class.name, types::CAUSE));
+        if let Some(missing) = types::missing_above(class, found) {
+            self.notes.push(format!(
+                "{file}: {name}: 상위 클래스 {}을(를) 찾지 못해 그 필드를 struct에 넣지 못했습니다",
+                cut(missing, types::CAUSE)
+            ));
+        }
+        let key = (rust_mod.to_string(), owner.to_string());
+        let Some(fields) = self.types.left_out.get(&key) else {
+            return;
+        };
+        let shown: Vec<String> = (fields.first.iter().take(5))
+            .map(|(field, reason)| format!("{field}({reason})"))
+            .collect();
+        let more = match fields.count - shown.len() {
+            0 => String::new(),
+            more => format!(" 외 {more}개"),
+        };
+        self.notes.push(format!(
+            "{file}: {name}: 상위 클래스의 필드를 struct에 넣지 못했습니다: {}{more}",
+            shown.join(", ")
+        ));
     }
 
     /// `new()` for a class without a constructor: the field initializers,
@@ -2842,10 +2904,7 @@ impl Gen<'_> {
         let (form, unmapped) = match self.inherited_form(rust_mod, class) {
             Some(Ok(form)) => (Some(form), None),
             Some(Err(reason)) => {
-                self.notes.push(format!(
-                    "{}: {}이(가) 물려받은 생성자의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: {reason}",
-                    module.file, class.name
-                ));
+                self.notes.push(constructor_note(module, class, &reason));
                 (None, Some(reason))
             }
             None => (None, None),
@@ -2927,7 +2986,7 @@ impl Gen<'_> {
         });
         let id = format!("{rust_mod}::{owner}::new");
         if rule_body.is_none() {
-            hints.extend(self.show_above(&id, owner, class));
+            hints.extend(self.show_above(&id, rust_mod, owner, class));
         }
         self.slots.push(Slot {
             state: None,
@@ -3278,6 +3337,15 @@ fn is_plain_value(ty: &RTy) -> bool {
         RTy::Vec(inner) | RTy::Option(inner, _) => is_plain_value(inner),
         _ => false,
     }
+}
+
+/// Why the model writes the constructor of `class` whole.
+fn constructor_note(module: &ir::Module, class: &ir::Class, reason: &str) -> String {
+    format!(
+        "{}: {}의 생성자의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: {reason}",
+        module.file,
+        cut(&class.name, types::CAUSE)
+    )
 }
 
 /// Whether making a class that extends `class` gives the fields of `class`
