@@ -30,7 +30,7 @@ fn text(x: &impl Object) -> String {
     call(|| Ok(x.to_jstring()))
 }
 
-fn sweep((start, runs, want): (u64, u32, u64), run: impl Fn(&mut Rng, &mut Digest)) {
+pub(super) fn sweep((start, runs, want): (u64, u32, u64), run: impl Fn(&mut Rng, &mut Digest)) {
     let (mut r, mut d) = (Rng(start), Digest::new());
     for _ in 0..runs {
         run(&mut r, &mut d);

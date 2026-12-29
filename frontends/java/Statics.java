@@ -1,3 +1,5 @@
+import com.sun.source.tree.AnnotatedTypeTree;
+import com.sun.source.tree.ArrayTypeTree;
 import com.sun.source.tree.AssignmentTree;
 import com.sun.source.tree.BinaryTree;
 import com.sun.source.tree.BlockTree;
@@ -12,6 +14,7 @@ import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.NewArrayTree;
 import com.sun.source.tree.NewClassTree;
+import com.sun.source.tree.ParameterizedTypeTree;
 import com.sun.source.tree.ParenthesizedTree;
 import com.sun.source.tree.StatementTree;
 import com.sun.source.tree.Tree;
@@ -21,11 +24,13 @@ import com.sun.source.tree.VariableTree;
 import com.sun.source.util.TreeScanner;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
@@ -48,6 +53,8 @@ final class Statics {
     private final Map<Project.TypeInfo, Boolean> plain = new HashMap<>();
     private final Map<Asked, Boolean> answers = new HashMap<>();
     private final Map<Project.TypeInfo, Map<VariableElement, Long>> setAt = new HashMap<>();
+    /** The static fields that have an object, and no null, from their own step; there once {@link #setAt} was asked. */
+    private final Set<Element> filled = new HashSet<>();
 
     Statics(Project project, Construction construction) {
         this.project = project;
@@ -76,7 +83,11 @@ final class Statics {
             Map<VariableElement, Long> all = new LinkedHashMap<>();
             for (Tree step : steps(t)) {
                 if (step instanceof VariableTree field) {
-                    all.put((VariableElement) project.element(t.unit, field), t.unit.end(field));
+                    VariableElement element = (VariableElement) project.element(t.unit, field);
+                    all.put(element, t.unit.end(field));
+                    if (isMade(t, field.getInitializer())) {
+                        filled.add(element);
+                    }
                     continue;
                 }
                 new TreeScanner<Void, Void>() {
@@ -112,9 +123,12 @@ final class Statics {
 
     /** The same for an expression; its class has set the static fields up to the place {@code upTo}. */
     private boolean isPlain(Project.TypeInfo in, ExpressionTree tree, long upTo) {
-        if (tree == null || tree instanceof LiteralTree || tree instanceof LambdaExpressionTree || tree instanceof MemberReferenceTree
+        if (tree == null || tree instanceof LiteralTree || tree instanceof LambdaExpressionTree
                 || Formats.constant(project, in.unit, tree) != null) {
             return true;
+        }
+        if (tree instanceof MemberReferenceTree named) {
+            return isPlainReceiver(in, named.getQualifierExpression(), upTo);
         }
         if (tree instanceof ParenthesizedTree inner) {
             return isPlain(in, inner.getExpression(), upTo);
@@ -144,6 +158,37 @@ final class Statics {
             return isPlainMade(in, made, upTo);
         }
         return tree instanceof MethodInvocationTree call && isPlainCall(in, call, upTo);
+    }
+
+    /** What stands before a {@code ::}: a type, or a value that is made where the reference is, and fails there when it is null. */
+    private boolean isPlainReceiver(Project.TypeInfo in, ExpressionTree tree, long upTo) {
+        if (tree instanceof ParenthesizedTree inner) {
+            return isPlainReceiver(in, inner.getExpression(), upTo);
+        }
+        if (tree instanceof ParameterizedTypeTree || tree instanceof ArrayTypeTree || tree instanceof AnnotatedTypeTree || Construction.isSelf(tree)) {
+            return true;
+        }
+        if (Formats.constant(project, in.unit, tree) != null) {
+            return true;
+        }
+        if (tree instanceof IdentifierTree || tree instanceof MemberSelectTree) {
+            Element named = project.element(in.unit, tree);
+            // System.out is there from the start.
+            boolean given = named instanceof VariableElement && !project.isProject(named) && named.getModifiers().contains(Modifier.STATIC);
+            return named instanceof TypeElement || given || isPlainName(in, tree, upTo) && filled.contains(named);
+        }
+        return isMade(in, tree) && isPlain(in, tree, upTo);
+    }
+
+    /** An expression that is no null as it is written. */
+    private boolean isMade(Project.TypeInfo in, ExpressionTree tree) {
+        if (tree instanceof MethodInvocationTree call) {
+            ExecutableElement called = (ExecutableElement) project.element(in.unit, call);
+            Library.Member member = project.isProject(called) ? null : project.library.method(Project.owner(called), called);
+            return member != null && !member.is("null");
+        }
+        return tree instanceof NewClassTree || tree instanceof NewArrayTree || tree instanceof LambdaExpressionTree
+                || tree instanceof MemberReferenceTree || Formats.constant(project, in.unit, tree) != null;
     }
 
     /** An operand: a null in a boxed one would fail, and the text of an object runs its code. */

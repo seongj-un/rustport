@@ -20,7 +20,7 @@ impl OutputStreamWriter {
 
     /// One with this name of its class. A `strict` one has a
     /// `MalformedInputException` for an unpaired surrogate.
-    pub(crate) fn made(to: OutputStream, class: &'static str, strict: bool) -> Writer {
+    pub(super) fn made(to: OutputStream, class: &'static str, strict: bool) -> Writer {
         Writer(Rc::new(Encoder {
             to,
             class,

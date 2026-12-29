@@ -4,10 +4,12 @@ use std::rc::Rc;
 
 use super::entry::Pair;
 use super::exceptions::concurrent_modification;
-use super::hash_table::{Cursor, HashTable, Order, spread};
+use super::hash_table::{Cursor, HashTable, Order, Streamed, spread};
 use super::map::{Change, Each, MapOps, View, When, not_null};
+use super::pipeline::Facts;
 use super::red_black::NONE;
-use super::{Entry, Iterator, Map, Object, Throwable, unsupported};
+use super::stream_sources::{self, Start};
+use super::{Entry, Iterator, Map, Object, Throwable, objects, unsupported};
 
 /// Makes a `Map<K, V>` in the JDK's order of hash codes: `HashMap::new()`.
 pub struct HashMap;
@@ -203,12 +205,22 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
         Some(self.take(at, true).value())
     }
 
+    /// A value that is in the map itself is not asked, here and below.
+    fn contains_value(self: Rc<Self>, value: &V) -> bool {
+        self.has_value(&|there| objects::equals(value, there))
+    }
+
+    fn contains_entry(&self, entry: &Entry<K, V>) -> bool {
+        let pair = MapOps::find(self, &entry.get_key());
+        pair.is_some_and(|pair| objects::equals(&pair.value(), &entry.get_value()))
+    }
+
     fn remove_entry(&self, entry: &Entry<K, V>) -> bool {
         let Ok(at) = self.seek(&entry.get_key()) else {
             return false;
         };
         let changes = self.changes();
-        let is = entry.get_value().equals(&self.value(at));
+        let is = objects::equals(&entry.get_value(), &self.value(at));
         if is {
             if self.changes() != changes {
                 unsupported("an equals that changes the map which asks it");
@@ -262,6 +274,13 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
 
     fn clear(self: Rc<Self>) {
         self.remove_all_entries();
+    }
+
+    fn source(self: Rc<Self>, _view: View) -> Start<Rc<Pair<K, V>>> {
+        match self.order {
+            Order::Bins => (Box::new(Streamed::new(self)), Facts::default()),
+            _ => stream_sources::of_map(self),
+        }
     }
 
     fn each_of_view(self: Rc<Self>, action: &mut Each<'_, K, V>) -> Result<(), Throwable> {

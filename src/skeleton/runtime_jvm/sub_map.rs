@@ -8,6 +8,7 @@ use super::entry::Pair;
 use super::exceptions::{illegal_argument, null_pointer};
 use super::map::{Change, MapOps, View, When};
 use super::red_black::{LEFT, NONE, RIGHT};
+use super::stream_sources::{self, OfIterator, Start, key_facts};
 use super::tree::Tree;
 use super::{Comparator, Entry, Iterator, Object, OrThrow, Throwable, throw};
 
@@ -239,6 +240,17 @@ impl<K: Object, V: Object> MapOps<K, V> for SubMap<K, V> {
 
     fn walk(self: Rc<Self>) -> Iterator<Rc<Pair<K, V>>> {
         self.iterator()
+    }
+
+    fn source(self: Rc<Self>, view: View) -> Start<Rc<Pair<K, V>>> {
+        let facts = key_facts(&*self);
+        match view {
+            View::Keys if self.descending && self.low.is_none() && self.high.is_none() => {
+                (Tree::source_of(self.tree.clone(), LEFT), facts)
+            }
+            View::Keys => (Box::new(OfIterator(self.iterator())), facts),
+            _ => stream_sources::of_map(self),
+        }
     }
 
     fn remove_key(&self, key: &K) -> bool {

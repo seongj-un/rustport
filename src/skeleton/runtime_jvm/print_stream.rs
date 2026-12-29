@@ -181,7 +181,7 @@ impl<T: Chars> Chars for Option<T> {
 }
 
 impl PrintStream {
-    pub(crate) fn over(to: impl Write + 'static) -> PrintStream {
+    pub(super) fn over(to: impl Write + 'static) -> PrintStream {
         PrintStream(Rc::new(RefCell::new(State {
             to: Box::new(to),
             waiting: Vec::new(),

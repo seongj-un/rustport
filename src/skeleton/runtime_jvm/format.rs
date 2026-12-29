@@ -26,23 +26,40 @@ pub fn format_to(
     format: impl Into<JString>,
     args: &[V],
 ) -> Result<(), Throwable> {
+    let out = &mut |before, text: &JString, after| {
+        if before + after == 0 {
+            return out(text);
+        }
+        let [before, after] = [before, after].map(|n| JString::new(&" ".repeat(n)));
+        out(&before.concat(text).concat(after));
+    };
+    format_apart(out, &format.into(), args)
+}
+
+/// The same, where `out` gets each piece with the number of spaces before
+/// and after it that fill the width.
+pub(super) fn format_apart(
+    out: &mut dyn FnMut(usize, &JString, usize),
+    format: &JString,
+    args: &[V],
+) -> Result<(), Throwable> {
     // The argument of the last conversion, for `%<s`, and how many `%s`
     // without an index there were.
     let (mut last, mut ordinary) = (None, 0);
-    for piece in parse(&format.into())? {
+    for piece in parse(format)? {
         let spec = match piece {
             Piece::Text(text) => {
-                out(&text);
+                out(0, &text, 0);
                 continue;
             }
             Piece::Spec(spec) => spec,
         };
         if spec.conversion == 'n' {
-            out(&"\n".into());
+            out(0, &"\n".into(), 0);
             continue;
         }
         if spec.conversion == '%' {
-            out(&spec.pad("%".into()));
+            spec.pad(out, &"%".into());
             continue;
         }
         let index = match spec.index {
@@ -60,7 +77,7 @@ pub fn format_to(
                 "Format specifier '".to_string() + &spec.text() + "'",
             ));
         };
-        out(&spec.print(arg)?);
+        spec.pad(out, &spec.print(arg)?);
     }
     Ok(())
 }
@@ -326,36 +343,33 @@ impl Spec {
         Ok(())
     }
 
-    /// `text` in the width, in upper case for `%S` and the like.
-    fn pad(&self, text: JString) -> JString {
-        let text = if self.upper {
-            text.to_upper_case()
-        } else {
-            text
-        };
-        let missing = self.width.unwrap_or(0) - text.length();
-        if missing <= 0 {
-            return text;
-        }
-        let spaces = JString::new(&" ".repeat(missing as usize));
-        if self.has('-') {
-            text.concat(spaces)
-        } else {
-            spaces.concat(text)
+    /// Gives `text` to `out` in the width.
+    fn pad(&self, out: &mut dyn FnMut(usize, &JString, usize), text: &JString) {
+        let missing = (self.width.unwrap_or(0) - text.length()).max(0) as usize;
+        match self.has('-') {
+            true => out(0, text, missing),
+            false => out(missing, text, 0),
         }
     }
 
-    /// `text` cut to the precision and padded.
-    fn pad_cut(&self, text: JString) -> JString {
+    /// `text` cut to the precision, in upper case for `%S` and the like.
+    fn cut(&self, text: JString) -> JString {
         let units = text.to_units();
-        match self.precision {
-            Some(n) if (n as usize) < units.len() => {
-                self.pad(JString::from_units(&units[..n as usize]))
-            }
-            _ => self.pad(text),
+        let text = match self.precision {
+            Some(n) if (n as usize) < units.len() => JString::from_units(&units[..n as usize]),
+            _ => text,
+        };
+        self.cased(text)
+    }
+
+    fn cased(&self, text: JString) -> JString {
+        match self.upper {
+            true => text.to_upper_case(),
+            false => text,
         }
     }
 
+    /// The text of `arg`, which is not yet in the width.
     fn print(&self, arg: &V) -> Result<JString, Throwable> {
         let mismatch = || {
             thrown(
@@ -367,13 +381,13 @@ impl Spec {
             self.refuse("#")?;
         }
         Ok(match (self.conversion, arg) {
-            ('b', V::Null) => self.pad_cut("false".into()),
-            ('b', V::Bool(b)) => self.pad_cut(b.to_string().into()),
-            ('b', _) => self.pad_cut("true".into()),
-            (_, V::Null) => self.pad_cut("null".into()),
-            ('s', arg) => self.pad_cut(arg.to_jstring()),
-            ('h', arg) => self.pad_cut(super::integer::to_hex_string(arg.shown_hash_code())),
-            ('c', V::Char(c)) => self.pad(JString::from_units(&[*c])),
+            ('b', V::Null) => self.cut("false".into()),
+            ('b', V::Bool(b)) => self.cut(b.to_string().into()),
+            ('b', _) => self.cut("true".into()),
+            (_, V::Null) => self.cut("null".into()),
+            ('s', arg) => self.cut(arg.to_jstring()),
+            ('h', arg) => self.cut(super::integer::to_hex_string(arg.shown_hash_code())),
+            ('c', V::Char(c)) => self.cased(JString::from_units(&[*c])),
             ('c', V::Byte(_) | V::Short(_) | V::Int(_)) => {
                 let code = match *arg {
                     V::Byte(i) => i.into(),
@@ -387,7 +401,7 @@ impl Spec {
                         format!("Code point = 0x{code:x}"),
                     ));
                 };
-                self.pad(text)
+                self.cased(text)
             }
             ('d', V::Byte(i)) => self.decimal((*i).into()),
             ('d', V::Short(i)) => self.decimal((*i).into()),
@@ -416,7 +430,7 @@ impl Spec {
             ("0", format!("{bits:o}"))
         };
         let prefix = if self.has('#') { prefix } else { "" };
-        Ok(self.pad(format!("{prefix}{}", self.zeros(&digits, prefix.len())).into()))
+        Ok(self.cased(format!("{prefix}{}", self.zeros(&digits, prefix.len())).into()))
     }
 
     /// `digits` with zeros before them for the flag `0`, when `used`
@@ -445,12 +459,12 @@ impl Spec {
             digits.to_string()
         };
         let digits = self.zeros(&digits, before.len() + after.len());
-        self.pad(format!("{before}{digits}{after}").into())
+        self.cased(format!("{before}{digits}{after}").into())
     }
 
     fn real(&self, x: f64) -> JString {
         if x.is_nan() {
-            return self.pad("NaN".into());
+            return self.cased("NaN".into());
         }
         let negative = x.is_sign_negative();
         if x.is_infinite() {

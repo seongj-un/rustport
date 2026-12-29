@@ -408,6 +408,7 @@ final class Shapes {
         TypeMirror wanted = core(to.type());
         if (source.getKind() == TypeKind.ARRAY && wanted.getKind() == TypeKind.ARRAY) {
             unify(from.element(), to.element());
+            putByWider(from.element(), to.element());
             return;
         }
         if (to.args().length > 0 && element(to) != null) {
@@ -444,6 +445,15 @@ final class Shapes {
         if (source.getKind() != TypeKind.NULL) {
             recover(to.args(), null, to.node());
         }
+    }
+
+    /** A {@code Box<?>[]} is an {@code Object[]} too: what goes in there comes out of it as a {@code Box<?>}. */
+    private void putByWider(Shape own, Shape wider) {
+        TypeElement above = element(wider);
+        if (own.args().length == 0 || above == null || element(own) != null && asSuper(wider, element(own)) != null) {
+            return;
+        }
+        recover(own.args(), wider.args().length == 0 ? null : asSuper(own, above), wider.node());
     }
 
     private void pair(Shape a, Shape b) {

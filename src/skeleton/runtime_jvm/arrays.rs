@@ -3,7 +3,12 @@
 use super::array::{Initial, bad_copy};
 use super::comparator::natural;
 use super::exceptions::illegal_argument;
-use super::{Array, Comparator, JString, List, Object, StringBuilder, Throwable, hash, sorting};
+use super::pipeline::Pipe;
+use super::stream_sources::{of_array, of_places};
+use super::{
+    Array, Comparator, DoubleStream, IntStream, JString, List, LongStream, Object, Stream,
+    StringBuilder, Throwable, hash, sorting,
+};
 
 /// `Arrays.asList(a)`: a list of the array's places. `set` changes the
 /// array, `add` and `remove` are not supported.
@@ -26,6 +31,56 @@ pub fn sort_range<T: Object>(a: &Array<T>, from: i32, to: i32) -> Result<(), Thr
 /// `Arrays.sort(a, by)`: stable, as [`List::sort`].
 pub fn sort_with<T: Object>(a: &Array<T>, by: &Comparator<T>) {
     sorting::sort(a.places(), 0, a.length() as usize, Some(by), &|| ());
+}
+
+/// `Arrays.stream(a)`, `Stream.of(a)`: the elements as they are when it runs.
+pub fn stream<'a, T: Object>(a: &Array<T>) -> Stream<'a, T> {
+    Stream(of_array(a))
+}
+
+/// `Arrays.stream(a, from, to)`.
+pub fn stream_range<'a, T: Object>(
+    a: &Array<T>,
+    from: i32,
+    to: i32,
+) -> Result<Stream<'a, T>, Throwable> {
+    Ok(Stream(part(a, from, to)?))
+}
+
+/// `Arrays.stream(a)` for an `int[]`, `IntStream.of(a)`.
+pub fn int_stream<'a>(a: &Array<i32>) -> IntStream<'a> {
+    IntStream(of_array(a))
+}
+
+/// `Arrays.stream(a, from, to)` for an `int[]`.
+pub fn int_stream_range<'a>(
+    a: &Array<i32>,
+    from: i32,
+    to: i32,
+) -> Result<IntStream<'a>, Throwable> {
+    Ok(IntStream(part(a, from, to)?))
+}
+
+/// `Arrays.stream(a)` for a `long[]`, `LongStream.of(a)`.
+pub fn long_stream<'a>(a: &Array<i64>) -> LongStream<'a> {
+    LongStream(of_array(a))
+}
+
+/// `Arrays.stream(a)` for a `double[]`, `DoubleStream.of(a)`.
+pub fn double_stream<'a>(a: &Array<f64>) -> DoubleStream<'a> {
+    DoubleStream(of_array(a))
+}
+
+/// The places `from..to` for a stream.
+fn part<'a, T: Object>(a: &Array<T>, from: i32, to: i32) -> Result<Pipe<'a, T>, Throwable> {
+    let message = match () {
+        () if from > to => format!("origin({from}) > fence({to})"),
+        () if from < 0 => format!("Array index out of range: {from}"),
+        () if to > a.length() => format!("Array index out of range: {to}"),
+        () => return Ok(of_places(a, from, to)),
+    };
+    let class = "java.lang.ArrayIndexOutOfBoundsException";
+    Err(Throwable::new(class, message))
 }
 
 fn range<T: Clone>(a: &Array<T>, from: i32, to: i32) -> Result<(usize, usize), Throwable> {
@@ -112,7 +167,7 @@ pub fn copy_of_range<T: Object + Initial>(
 
 /// `Arrays.equals(a, b)`: the same elements.
 pub fn equals<T: Object>(a: &Array<T>, b: &Array<T>) -> bool {
-    alike(a, b, T::equals)
+    alike(a, b, super::objects::equals)
 }
 
 /// `Arrays.deepEquals(a, b)` for arrays of arrays.

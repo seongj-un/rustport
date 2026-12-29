@@ -6,6 +6,7 @@ use std::rc::Rc;
 use super::entry::{Pair, SetValue};
 use super::erased::{Erased, Family};
 use super::exceptions::{null_pointer, unsupported_operation};
+use super::stream_sources::{self, Start};
 use super::views;
 use super::{
     Collection, Comparator, Entry, Iterator, JString, Object, OrThrow, Set, Throwable, attempt,
@@ -79,10 +80,10 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
         self.remove(key).is_some()
     }
 
-    /// `contains` of the entry set.
+    /// `contains` of the entry set. It is the value in the map that is asked.
     fn contains_entry(&self, entry: &Entry<K, V>) -> bool {
         let pair = self.find(&entry.get_key());
-        pair.is_some_and(|pair| entry.get_value().equals(&pair.value()))
+        pair.is_some_and(|pair| pair.value().equals(&entry.get_value()))
     }
 
     /// `remove` of the entry set: when the key has that value.
@@ -101,11 +102,33 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
     }
 
     fn contains_value(self: Rc<Self>, value: &V) -> bool {
-        let is_it = |pair: Rc<Pair<K, V>>| value.equals(&pair.value());
+        self.has_value(&|there| value.equals(there))
+    }
+
+    /// Whether `is_it` is so for a value.
+    fn has_value(self: Rc<Self>, is_it: &dyn Fn(&V) -> bool) -> bool {
+        let is_it = |pair: Rc<Pair<K, V>>| is_it(&pair.value());
         match self.varies() {
             true => self.in_any_order().into_iter().any(is_it),
             false => self.walk().into_iter().any(is_it),
         }
+    }
+
+    /// `remove` of the values: the first entry with the value.
+    fn remove_value(self: Rc<Self>, value: &V) -> bool {
+        self.remove_first(&|there| value.equals(there))
+    }
+
+    /// Removes the first entry for whose value `is_it` is so.
+    fn remove_first(self: Rc<Self>, is_it: &dyn Fn(&V) -> bool) -> bool {
+        let it = self.walk();
+        for pair in &it {
+            if is_it(&pair.value()) {
+                it.remove().or_throw();
+                return true;
+            }
+        }
+        false
     }
 
     fn put_if_absent(&self, key: K, value: V) -> Option<V> {
@@ -183,6 +206,11 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
     /// `replaceAll`.
     fn replace_all(self: Rc<Self>, change: &mut Each<'_, K, V>) -> Result<(), Throwable> {
         self.for_each(change)
+    }
+
+    /// What a stream of a view takes its entries from.
+    fn source(self: Rc<Self>, _view: View) -> Start<Rc<Pair<K, V>>> {
+        stream_sources::of_map(self)
     }
 
     /// `forEach` of a view.

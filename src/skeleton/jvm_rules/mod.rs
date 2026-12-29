@@ -86,6 +86,10 @@ struct Gen<'p> {
     cells: BTreeMap<String, names::Given>,
     /// Those of each type, by what they hold.
     cell_names: BTreeMap<(Id, String), String>,
+    /// The names of the functions of each type: [`Gen::functions`].
+    functions: BTreeMap<Id, names::Given>,
+    /// Every function so far.
+    slots: BTreeSet<String>,
     /// By type: [`Gen::needs_init`], once it has been asked.
     inits: Vec<OnceCell<bool>>,
     stops: Vec<ir::Unsupported>,
@@ -162,6 +166,8 @@ impl<'p> Gen<'p> {
             heads: BTreeMap::new(),
             cells: BTreeMap::new(),
             cell_names: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            slots: BTreeSet::new(),
             stops: Vec::new(),
         }
     }
@@ -228,6 +234,11 @@ impl<'p> Gen<'p> {
             regex_helper: false,
             hints: put.hints,
         };
+        if !self.slots.insert(slot.id.clone()) {
+            let (owner, name) = (slot.owner.unwrap_or_default(), slot.name);
+            let reason = format!("two functions of {owner} with the name {name} in Rust");
+            return self.stop(id, self.decls[id].line(), reason);
+        }
         self.out
             .get_mut(&module)
             .expect("every file has a module")
