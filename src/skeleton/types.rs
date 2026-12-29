@@ -1508,6 +1508,13 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     ///
     /// A loop over the parts still to read, not a function calling itself
     /// per alias: a chain of aliases is as long as the program makes it.
+    ///
+    /// A field of a later part of an intersection replaces an earlier one of
+    /// its name. So the parts are read from the last one, and what was met
+    /// before is done: a field of that name, and a whole alias or interface.
+    /// Read again at every place, `type A = B & C`, where both hold the same
+    /// next alias, took twice as many parts per level (issue #137), and an
+    /// interface of 1000 fields named 4000 times took 63 s (issue #170).
     fn object_fields<'a>(&self, ty: &'a Type) -> Result<Option<Vec<FlatField<'a>>>, String>
     where
         'p: 'a,
@@ -1517,11 +1524,13 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             /// The type of this alias has been read.
             Left((&'p str, &'p str)),
         }
+        // From the last to the first.
         let mut all: Vec<FlatField<'a>> = Vec::new();
-        // A field of a later part of an intersection replaces an earlier
-        // one of its name; an object type alone is taken as it is.
+        let mut names = BTreeSet::new();
+        // An object type alone is taken as it is.
         let mut merging = false;
         let mut inside = BTreeSet::new();
+        let mut done = BTreeSet::new();
         let mut parts = vec![Part::Read(ty)];
         let mut read = 0;
         while let Some(part) = parts.pop() {
@@ -1537,6 +1546,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 }
                 Part::Left(alias) => {
                     inside.remove(&alias);
+                    done.insert(alias);
                     continue;
                 }
             };
@@ -1544,21 +1554,25 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 Type::Object { fields } => fields,
                 Type::Intersection { types } => {
                     merging = true;
-                    parts.extend(types.iter().rev().map(Part::Read));
+                    parts.extend(types.iter().map(Part::Read));
                     continue;
                 }
                 Type::Named { name, file, args } if args.is_empty() => {
                     let item = self.t().items.get(&(file.as_str(), name.as_str())).copied();
                     match item {
-                        Some((_, Item::Interface(i)))
+                        Some((file, Item::Interface(i)))
                             if i.type_params.is_empty() && i.objects.is_none() =>
                         {
+                            if !done.insert((file, i.name.as_str())) {
+                                continue;
+                            }
                             &i.fields
                         }
                         Some((file, Item::TypeAlias(a))) if a.type_params.is_empty() => {
                             let circle = |name: &str| format!("자기 자신을 가리키는 별칭 {name}");
                             match self.alias_end((file, a.name.as_str()), a) {
                                 AliasEnd::Circle(name) => return Err(circle(name)),
+                                AliasEnd::Type(_, last) if done.contains(&last) => continue,
                                 AliasEnd::Type(ty, last) => {
                                     if !inside.insert(last) {
                                         return Err(circle(last.1));
@@ -1574,9 +1588,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 }
                 _ => return Ok(None),
             };
-            for field in fields {
-                if merging {
-                    all.retain(|f| f.name != field.name);
+            for field in fields.iter().rev() {
+                if merging && !names.insert(field.name.as_str()) {
+                    continue;
                 }
                 all.push(FlatField {
                     name: field.name.clone(),
@@ -1585,6 +1599,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 });
             }
         }
+        all.reverse();
         Ok(Some(all))
     }
 
