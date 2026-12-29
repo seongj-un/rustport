@@ -6,6 +6,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jetbrains.kotlin.descriptors.Modality;
 import org.jetbrains.kotlin.ir.IrElement;
 import org.jetbrains.kotlin.ir.IrStatement;
 import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer;
@@ -49,12 +50,15 @@ import org.jetbrains.kotlin.ir.expressions.IrSpreadElement;
 import org.jetbrains.kotlin.ir.expressions.IrStringConcatenation;
 import org.jetbrains.kotlin.ir.expressions.IrThrow;
 import org.jetbrains.kotlin.ir.expressions.IrTry;
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperator;
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall;
 import org.jetbrains.kotlin.ir.expressions.IrVararg;
 import org.jetbrains.kotlin.ir.expressions.IrVarargElement;
 import org.jetbrains.kotlin.ir.expressions.IrWhen;
 import org.jetbrains.kotlin.ir.types.IrType;
+import org.jetbrains.kotlin.ir.util.AdditionalIrUtilsKt;
 import org.jetbrains.kotlin.ir.util.IrUtilsKt;
+import org.jetbrains.kotlin.name.FqName;
 
 /**
  * Where the values of the program go. Kotlin's types say where a null can
@@ -85,6 +89,8 @@ final class Flow {
     record Refusal(int value, int collection) {}
 
     final Map<IrElement, Refusal> refusedAt = new IdentityHashMap<>();
+    /** Lambdas whose code becomes part of the code around them. */
+    private final Set<IrFunction> inlined = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Early early;
     private final Set<Project.TypeInfo> lambdas = new HashSet<>();
     private final List<Sink> sinks = new ArrayList<>();
@@ -178,20 +184,28 @@ final class Flow {
         return lambdas.contains(type);
     }
 
-    boolean mayBeNull(Project.FieldInfo field) {
-        return field.isLate() || early.isNull(field) || mayBeNull(field.type, fields.get(field));
+    /** Writes the type of the field, with where null can be. */
+    void write(Json json, Project.FieldInfo field) {
+        write(json, field.type, field.isLate() || early.isNull(field), fields.get(field));
     }
 
-    boolean mayBeNull(IrValueDeclaration variable) {
-        return early.isNull(variable) || mayBeNull(variable.getType(), declared.get(variable));
+    void write(Json json, IrValueDeclaration variable) {
+        write(json, variable.getType(), early.isNull(variable), declared.get(variable));
     }
 
-    boolean resultMayBeNull(IrFunction function) {
-        return early.isNull(function) || mayBeNull(function.getReturnType(), results.get(function));
+    void writeResult(Json json, IrFunction function) {
+        write(json, function.getReturnType(), early.isNull(function), results.get(function));
     }
 
-    private boolean mayBeNull(IrType type, Shapes.Shape shape) {
-        return Types.isNullable(type) || Types.isFlexible(type) && shape != null && graph.has(shape.node(), Graph.NULL);
+    /** A type above a class of the project. */
+    void writeAbove(Json json, IrType above, IrClass of) {
+        write(json, above, false, of == null || Types.classOf(above) == null ? null : shapes.superOf(of, types.name(Types.classOf(above))));
+    }
+
+    private void write(Json json, IrType type, boolean isNull, Shapes.Shape shape) {
+        // A T is null where its argument says so.
+        boolean canBe = Types.isFlexible(type) || Types.parameter(type) == null && Types.primitive(type) == null;
+        types.write(json, type, isNull || Types.isNullable(type) || canBe && shape != null && graph.has(shape.node(), Graph.NULL), shape, graph);
     }
 
     // What declarations hold.
@@ -394,9 +408,10 @@ final class Flow {
         if (tree == null) {
             return;
         }
-        if (shape != null && shape.node() != Graph.NONE && Types.isFlexible(tree.getType())) {
+        if (shape != null && shape.node() != Graph.NONE && !Types.isNullable(tree.getType())) {
             graph.edge(shape.node(), nullNode(at), Graph.NULL);
-        } else {
+        }
+        if (!Types.isFlexible(tree.getType())) {
             int node = graph.node();
             if (early.ends(tree, node)) {
                 graph.edge(node, nullNode(at), Graph.NULL);
@@ -420,13 +435,13 @@ final class Flow {
     /** Null is no use there, if the collection it goes to refuses it. */
     void refuses(IrElement at, IrExpression tree, Shapes.Shape shape, Shapes.Shape collection) {
         boolean isNullable = Types.isNullable(tree.getType());
-        if (collection == null || collection.node() == Graph.NONE || !isNullable && !Types.isFlexible(tree.getType())) {
+        if (collection == null || collection.node() == Graph.NONE || !isNullable && (shape == null || shape.node() == Graph.NONE)) {
             return;
         }
         Refusal refusal = refusedAt.computeIfAbsent(at, a -> new Refusal(graph.node(), graph.node()));
         if (isNullable) {
             graph.mark(refusal.value(), Graph.NULL);
-        } else if (shape != null) {
+        } else {
             graph.edge(shape.node(), refusal.value(), Graph.NULL);
         }
         graph.edge(collection.node(), refusal.collection(), Graph.REFUSES);
@@ -609,9 +624,16 @@ final class Flow {
         }
         if (tree instanceof IrWhen choice) {
             List<Shapes.Shape> all = new ArrayList<>();
+            Set<IrValueDeclaration> asked = new HashSet<>();
             for (IrBranch branch : choice.getBranches()) {
                 value(branch.getCondition());
-                all.add(value(branch.getResult()));
+                Shapes.Shape result = value(branch.getResult());
+                // x ?: y has no cast where x is no null.
+                boolean isAsked = Code.bare(branch.getResult()) instanceof IrGetValue read && asked.contains(read.getSymbol().getOwner());
+                all.add(isAsked ? shapes.withoutNull(result) : result);
+                if (Code.comparedWithNull(branch.getCondition()) != null) {
+                    asked.add(Code.comparedWithNull(branch.getCondition()));
+                }
             }
             return shapes.join(tree.getType(), all);
         }
@@ -686,11 +708,15 @@ final class Flow {
         switch (tree.getOperator()) {
             case IMPLICIT_NOTNULL -> {
                 needs(tree, tree.getArgument(), given);
-                return given;
+                return shapes.withoutNull(given);
             }
             case IMPLICIT_CAST, REINTERPRET_CAST -> {
                 // After `x is String` the marks of what else x can be are no longer there.
-                return Shapes.isUnmarked(tree.getType()) && !Types.isFlexible(tree.getType()) ? shapes.none(tree.getType()) : narrowed(given, tree.getType());
+                boolean isAsked = Types.isMarked(tree.getArgument().getType()) && !Types.isMarked(tree.getType());
+                if (Shapes.isUnmarked(tree.getType()) && !Types.isFlexible(tree.getType())) {
+                    return isAsked || !Shapes.isUnmarked(tree.getArgument().getType()) ? shapes.none(tree.getType()) : given;
+                }
+                return narrowed(isAsked ? shapes.withoutNull(given) : given, tree.getType());
             }
             case CAST, SAFE_CAST -> {
                 if (!types.isUpcast(tree.getArgument().getType(), tree.getTypeOperand())) {
@@ -698,6 +724,10 @@ final class Flow {
                 }
                 Shapes.Shape result = shapes.fresh(tree.getType());
                 shapes.flow(given, result);
+                if (tree.getOperator() == IrTypeOperator.CAST && !Types.takesNull(tree.getTypeOperand())) {
+                    needs(tree, tree.getArgument(), given);
+                    return shapes.withoutNull(result);
+                }
                 return result;
             }
             case SAM_CONVERSION -> {
@@ -776,7 +806,13 @@ final class Flow {
         // The first ones of a reference are bound already.
         int bound = code.getParameters().size() - (args.length - 1);
         for (int i = 0; i < args.length - 1 && bound + i >= 0; i++) {
-            shapes.flow(args[i], declared(code.getParameters().get(bound + i)));
+            IrValueParameter param = code.getParameters().get(bound + i);
+            // A lambda looks at its parameters as a function does, unless it becomes part of the code around it.
+            boolean isChecked = tree instanceof IrFunctionExpression && !inlined.contains(code) && !Types.takesNull(param.getType());
+            if (isChecked) {
+                graph.edge(args[i].node(), nullNode(code), Graph.NULL);
+            }
+            shapes.flow(isChecked ? shapes.withoutNull(args[i]) : args[i], declared(param));
         }
         if (args.length > 0) {
             shapes.flow(result(code), args[args.length - 1]);
@@ -789,7 +825,11 @@ final class Flow {
     private Shapes.Shape call(IrFunctionAccessExpression tree) {
         IrFunction called = tree.getSymbol().getOwner();
         List<Shapes.Shape> args = new ArrayList<>();
-        for (IrExpression each : tree.getArguments()) {
+        for (int i = 0; i < tree.getArguments().size(); i++) {
+            IrExpression each = tree.getArguments().get(i);
+            if (Code.function(each) != null && Code.isInlined(called, i)) {
+                inlined.add(Code.function(each));
+            }
             args.add(each == null ? null : value(each));
         }
         Project.Access access = project.access(tree);
@@ -797,8 +837,14 @@ final class Flow {
         if (access != null) {
             Map<IrTypeParameter, Shapes.Shape> env = self == 0 ? env(args.get(0), access.field().owner.tree) : Shapes.NOTHING;
             if (access.sets()) {
-                give(args.get(args.size() - 1), field(access.field()), env);
-                early.goes(tree.getArguments().get(args.size() - 1), access.field());
+                Shapes.Shape value = args.get(args.size() - 1);
+                if (isChecked(Project.target(called), access.field())) {
+                    needs(tree, access.value(), value);
+                    value = shapes.withoutNull(value);
+                } else {
+                    early.goes(access.value(), access.field());
+                }
+                give(value, field(access.field()), env);
                 return null;
             }
             Shapes.Shape field = shapes.used(field(access.field()), env);
@@ -810,7 +856,8 @@ final class Flow {
         }
         String operation = Code.intrinsic(tree);
         if (operation.equals("CHECK_NOT_NULL")) {
-            return args.get(0);
+            needs(tree, tree.getArguments().get(0), args.get(0));
+            return shapes.withoutNull(args.get(0));
         }
         if (!operation.isEmpty()) {
             return shapes.none(tree.getType());
@@ -827,12 +874,14 @@ final class Flow {
         Shapes.Shape made = tree instanceof IrConstructorCall ? shapes.fresh(tree.getType()) : null;
         Map<IrTypeParameter, Shapes.Shape> env = env(tree, target, made, args);
         for (int i = self + 1; i < Math.min(args.size(), target.getParameters().size()); i++) {
-            give(args.get(i), declared(target.getParameters().get(i)), env);
-            if (Early.checks(target)) {
+            IrValueParameter param = target.getParameters().get(i);
+            if (Early.checks(target) && !Types.takesNull(param.getType())) {
                 needs(tree, tree.getArguments().get(i), args.get(i));
+                args.set(i, shapes.withoutNull(args.get(i)));
             } else {
-                early.goes(tree.getArguments().get(i), target.getParameters().get(i));
+                early.goes(tree.getArguments().get(i), param);
             }
+            give(args.get(i), declared(param), env);
         }
         if (made != null) {
             graph.edge(self(IrUtilsKt.getParentAsClass(called)).node(), made.node());
@@ -852,6 +901,14 @@ final class Flow {
         // A HashSet<T> that the function made is in the order of what the caller puts in.
         shapes.enter(result(target), env);
         return known(shapes.used(result(target), env), tree);
+    }
+
+    /** Whether the accessor that sets the field is called, and looks at the value: its own class sets the field itself. */
+    private boolean isChecked(IrFunction setter, Project.FieldInfo field) {
+        boolean isHere = setter.getParent() instanceof IrClass in ? in == around || in.isCompanion() && in.getParent() == around
+                : around == null && field.owner == project.file(unit);
+        return Early.checks(setter) && !Types.takesNull(field.type) && !(isHere && ((IrSimpleFunction) setter).getModality() == Modality.FINAL)
+                && !AdditionalIrUtilsKt.hasAnnotation(field.property.getBackingField().getAnnotations(), new FqName("kotlin.jvm.JvmField"));
     }
 
     /** What the type parameters of a function, and of the class of its object, stand for in one call. */

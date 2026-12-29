@@ -489,6 +489,7 @@ final class Calls extends Walk {
         in(unit, () -> {
             Set<Object> outer = iterated;
             iterated = new HashSet<>();
+            meetsNull(tree);
             for (IrValueParameter param : tree.getParameters()) {
                 if (param.getDefaultValue() != null && Types.isFunction(param.getType())) {
                     given(param, param.getDefaultValue().getExpression());
@@ -803,6 +804,7 @@ final class Calls extends Walk {
         String operation = Code.intrinsic(tree);
         if (!operation.isEmpty()) {
             args.forEach(this::scan);
+            meetsNull(tree);
             intrinsic(tree, operation, args);
             return;
         }

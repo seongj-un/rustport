@@ -1970,6 +1970,67 @@ fn a_class_that_does_something_when_it_starts_says_so() {
         .collect();
     assert_eq!(found, expected);
 }
+
+/// The compiler looks at a null of the JDK where it goes to a place that has
+/// none, but not when it becomes the type argument of something. In
+/// `nulls.txt` it gets through, in `checked.txt` it ends in an exception or
+/// the program has asked. Each `out()` has its type and whether it can end
+/// in that exception, which `main` looks at.
+#[test]
+fn a_null_of_the_jdk_is_followed_into_what_holds_it() {
+    let ways = [
+        include_str!("fixtures/kotlin/nulls.txt"),
+        include_str!("fixtures/kotlin/checked.txt"),
+    ]
+    .concat();
+    let mut files = vec![
+        (
+            "Base.kt".to_string(),
+            "package base\n\nopen class Box<T>(val held: T) { fun get(): T = held }\n\nvar shared = \"a\"\n".to_string(),
+        ),
+    ];
+    let mut main = String::from("fun main() {\n");
+    let mut expected = Vec::new();
+    for line in ways.lines() {
+        let (head, code) = line.split_once(": ").unwrap();
+        let (name, out) = head.split_once(' ').unwrap();
+        let code = code.replace("none()", "System.getenv(\"NOPE\")");
+        files.push((
+            format!("{name}.kt"),
+            format!("package n_{name}\n\nimport base.*\n\n{code}\n"),
+        ));
+        main.push_str(&format!(
+            "    try {{ n_{name}.out() }} catch (e: NullPointerException) {{ }}\n"
+        ));
+        expected.push((name, out.to_string()));
+    }
+    files.push(("Main.kt".to_string(), main + "}\n"));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let program = read_files(&files);
+    assert_eq!(unsupported(&program), []);
+    let found: Vec<_> = expected
+        .iter()
+        .map(|(name, _)| {
+            let file = format!("{name}.kt");
+            let module = program.modules.iter().find(|m| m.file == file).unwrap();
+            let out = module.items.iter().find_map(|i| match i {
+                Item::Class(c) => c.methods.iter().find(|m| m.function.name == "out"),
+                _ => None,
+            });
+            let out = &out.unwrap().function;
+            let mut text = shown(&out.returns).replace("kotlin.", "");
+            let mut ends = out.raises.iter().chain(&out.jvm.as_ref().unwrap().traps);
+            if ends.any(|e| e == "java.lang.NullPointerException") {
+                text.push_str(" NullPointerException");
+            }
+            (*name, text)
+        })
+        .collect();
+    assert_eq!(found, expected);
+}
 /// After `x is String` the value is a text, whatever else `x` can be: the
 /// object that has none of its own is not shown.
 #[test]

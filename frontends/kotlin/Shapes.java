@@ -69,22 +69,28 @@ final class Shapes {
         return fresh(type, NOTHING);
     }
 
-    /** Whether each value of the type is a number or a text itself. */
+    /** Whether each value of the type is a number or a text itself: null is the only mark it can have. */
     static boolean isUnmarked(IrType type) {
         return Types.unboxed(type) != null || Types.isString(type) || Types.isUnit(type) || Types.isNothing(type);
     }
 
     /** New places for a value of the type; {@code env} has those of the type parameters that are known. */
     Shape fresh(IrType type, Map<IrTypeParameter, Shape> env) {
+        return fresh(type, env, false);
+    }
+
+    /** {@code isPart}: an object holds the value, so that a number too is one that can be null. */
+    private Shape fresh(IrType type, Map<IrTypeParameter, Shape> env, boolean isPart) {
         if (type == null) {
             return new Shape(null, graph.node(), EMPTY, graph.node());
         }
         Shape known = Types.parameter(type) == null ? null : env.get(Types.parameter(type));
         if (known != null) {
-            return known;
+            return Types.isNullable(type) ? orNull(known) : known;
         }
         if (isUnmarked(type)) {
-            return new Shape(type, Types.isFlexible(type) ? graph.node() : Graph.NONE, EMPTY);
+            boolean isNever = Types.isUnit(type) || Types.isNothing(type) && !Types.isNullable(type) || !isPart && Types.primitive(type) != null;
+            return new Shape(type, isNever ? Graph.NONE : graph.node(), EMPTY);
         }
         if (Types.isArray(type) && Types.arguments(type).isEmpty()) {
             return new Shape(type, graph.node(), new Shape[] {none(null)});
@@ -95,12 +101,36 @@ final class Shapes {
         List<IrType> given = param == null || opens ? Types.arguments(Types.bound(type)) : List.of();
         Shape[] args = new Shape[given.size()];
         for (int i = 0; i < args.length; i++) {
-            args[i] = fresh(given.get(i), env);
+            args[i] = fresh(given.get(i), env, true);
         }
         if (opens) {
             bounded.remove(param);
         }
         return args.length > 0 ? new Shape(type, graph.node(), args) : new Shape(type, graph.node(), EMPTY, isAny(type) ? graph.node() : Graph.NONE);
+    }
+
+    /** The place as the {@code T?} of a declaration: a null there does not come from a T, and goes to none. */
+    private Shape orNull(Shape known) {
+        if (known.node == Graph.NONE) {
+            return known;
+        }
+        int node = graph.node();
+        graph.edge(known.node, node);
+        graph.edge(node, known.node, Graph.ALL & ~Graph.NULL);
+        return known.at(node);
+    }
+
+    /** The same value after it was asked whether it is null. */
+    Shape withoutNull(Shape shape) {
+        return shape == null || shape.node == Graph.NONE ? shape : shape.at(graph.withoutNull(shape.node));
+    }
+
+    /** From one place to another; before a {@code T?} goes where no null can be, the program has looked at it. */
+    private void edge(Shape from, Shape to) {
+        int marks = to.type != null && isUnmarked(to.type) ? Graph.NULL : Graph.ALL;
+        boolean isAsked = from.type != null && to.type != null && Types.isNullable(from.type) && !Types.isNullable(to.type) && !Types.isFlexible(to.type)
+                && (Types.parameter(to.type) == null || Types.parameter(to.type) == Types.parameter(from.type));
+        graph.edge(from.node, to.node, isAsked ? marks & ~Graph.NULL : marks);
     }
 
     private boolean isAny(IrType type) {
@@ -268,8 +298,8 @@ final class Shapes {
             flow(inCode, one);
             flow(one, inCode);
         } else {
-            graph.edge(inCode.node, one.node);
-            graph.edge(one.node, inCode.node);
+            edge(inCode, one);
+            edge(one, inCode);
             for (int i = 0; i < one.args.length; i++) {
                 link(inCode.args[i], one.args[i], params);
             }
@@ -281,7 +311,7 @@ final class Shapes {
         if (from == null || to == null || from == to) {
             return;
         }
-        graph.edge(from.node, to.node);
+        edge(from, to);
         if (to.args.length == 0) {
             show(from, to.node);
             graph.edge(from.inside, to.inside);
@@ -331,6 +361,9 @@ final class Shapes {
     }
 
     private void spread(int from, Shape to, int marks) {
+        if (to.type != null && isUnmarked(to.type)) {
+            return;
+        }
         graph.edge(from, to.node, marks);
         graph.edge(from, to.inside, marks);
         for (Shape arg : to.args) {

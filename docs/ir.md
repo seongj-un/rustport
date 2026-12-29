@@ -166,7 +166,7 @@ Kotlin 프런트엔드(issue #345)는 위의 "Java 필드"를 같은 뜻으로 �
 - 실행마다 달라지는 글, 순서, 해시 코드는 Java처럼 값을 따라가 찾고, 쓰는 자리를 `unsupported`에 적습니다. 타입 매개변수가 뜻하는 것은 쓰는 곳마다 따로 봅니다: `Box(list).v.add(x)`로 넣은 값은 `list`에도 있고, `Box<Sure>`는 다른 곳의 `Box<Odd>` 때문에 멈추지 않습니다. 타입 매개변수가 없는 자리(`val all: MutableList<Val>`)와 `is Box<*>`로 되찾은 값은 프로그램에 자리가 하나라서, 그곳을 쓰는 다른 코드도 함께 멈출 수 있습니다.
 - `raises`와 `traps`는 Java와 같습니다. Kotlin에는 검사하는 예외가 없으므로 `declared_throws`는 `@Throws`가 적은 것입니다. `inline` 함수와 표준 라이브러리에 준 람다는 부른 자리에서 도는 것으로 셉니다.
 - 타입
-  - 원문의 `?`는 언제나 `jvm_nullable`입니다(null이 오지 않아도). JDK가 준 값처럼 Kotlin이 null인지 모르는 타입은 Java와 같은 값 흐름으로 정합니다. 원문에 `?`가 없어도 값을 넣기 전에 읽을 수 있는 필드에는 붙습니다. `lateinit`는 언제나 그렇고, 읽는 곳에 `UninitializedPropertyAccessException`이 붙습니다.
+  - 원문의 `?`는 언제나 `jvm_nullable`입니다(null이 오지 않아도). JDK가 준 값처럼 Kotlin이 null인지 모르는 타입은 Java와 같은 값 흐름으로 정합니다. 컴파일러는 그런 값이 `String`인 자리로 갈 때 검사하지만 타입 인자가 될 때는 하지 않으므로, `listOf(System.getenv("A"))`는 `List<String>`이라고 적었어도 원소가 `jvm_nullable`이고 거기서 꺼낸 값도 그렇습니다. 원문에 `?`가 없어도 값을 넣기 전에 읽을 수 있는 필드에는 붙습니다. `lateinit`는 언제나 그렇고, 읽는 곳에 `UninitializedPropertyAccessException`이 붙습니다.
   - `Int`는 `jvm_int`, `Int?`와 `List<Int>`의 `Int`는 `jvm_boxed`입니다. `kotlin.collections.List`와 `MutableList`는 둘 다 `java.util.List`입니다.
   - 함수 타입은 `runtime`의 `kotlin.Function1`이고 마지막 인자가 돌려주는 타입입니다. `by lazy`의 필드는 `kotlin.Lazy`입니다.
   - `UInt`, `ULong`, `UByte`, `UShort`는 `runtime`의 `kotlin.UInt` 등입니다. 나눗셈과 비교가 부호 있는 정수와 달라서 `jvm_int`로 적지 않고, 그 연산을 `library_calls`에 적습니다(`kotlin.UInt.div(UInt)`).

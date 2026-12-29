@@ -189,7 +189,13 @@ final class Types {
         return isMarked(type) && !isFlexible(type);
     }
 
-    private static boolean isMarked(IrType type) {
+    /** Whether a parameter of the type takes null: {@code T} does, unless it is one of {@code T : Any}. */
+    static boolean takesNull(IrType type) {
+        return isNullable(type) || isFlexible(type) || parameter(type) != null && parameter(type).getSuperTypes().stream().allMatch(Types::takesNull);
+    }
+
+    /** {@code T?} and {@code T!}. */
+    static boolean isMarked(IrType type) {
         return type instanceof IrSimpleType simple && simple.getNullability() == SimpleTypeNullability.MARKED_NULLABLE;
     }
 
@@ -284,19 +290,26 @@ final class Types {
         write(json, type, isNullable(type));
     }
 
-    /** {@code nullable}: whether null can be there, which the type alone does not say of a value of Java. */
-    void write(Json json, IrType type, boolean nullable) {
+    private void write(Json json, IrType type, boolean nullable) {
+        write(json, type, nullable, null, null);
+    }
+
+    /**
+     * {@code nullable}: whether null can be there, which the type alone does
+     * not say of a value of Java. {@code places} say it of what the value holds.
+     */
+    void write(Json json, IrType type, boolean nullable, Shapes.Shape places, Graph graph) {
         if (nullable) {
             json.open('{').field("kind", "jvm_nullable").key("target");
         }
         boolean boxed = unboxed(type) != null && isMarked(type);
-        plain(json, type, boxed);
+        plain(json, type, boxed, places, graph);
         if (nullable) {
             json.close('}');
         }
     }
 
-    private void plain(Json json, IrType type, boolean boxed) {
+    private void plain(Json json, IrType type, boolean boxed, Shapes.Shape places, Graph graph) {
         String primitive = unboxed(type);
         if (boxed) {
             json.open('{').field("kind", "jvm_boxed").key("of");
@@ -317,7 +330,7 @@ final class Types {
             json.field("kind", "jvm_array").key("element");
             String own = ARRAYS.get(kotlinName(found));
             if (own == null) {
-                argument(json, ((IrSimpleType) type).getArguments().get(0), true);
+                argument(json, ((IrSimpleType) type).getArguments().get(0), true, part(places, 0), graph);
             } else {
                 json.open('{');
                 primitive(json, own, PRIMITIVES.get(own));
@@ -332,7 +345,10 @@ final class Types {
             }
             json.key("args").open('[');
             // Behind its own an inner class has those of the class around it, which Java does not write.
-            ((IrSimpleType) type).getArguments().stream().limit(found.getTypeParameters().size()).forEach(a -> argument(json, a, false));
+            List<IrTypeArgument> args = ((IrSimpleType) type).getArguments();
+            for (int i = 0; i < Math.min(args.size(), found.getTypeParameters().size()); i++) {
+                argument(json, args.get(i), false, part(places, i), graph);
+            }
             json.close(']');
         }
         json.close('}');
@@ -360,8 +376,12 @@ final class Types {
         }
     }
 
+    private static Shapes.Shape part(Shapes.Shape places, int i) {
+        return places == null || i >= places.args().length ? null : places.args()[i];
+    }
+
     /** {@code array}: {@code Array<out T>} is written as the array it is, its element cannot be told from the outside. */
-    private void argument(Json json, IrTypeArgument argument, boolean array) {
+    private void argument(Json json, IrTypeArgument argument, boolean array, Shapes.Shape places, Graph graph) {
         IrType type = argument instanceof IrTypeProjection given ? given.getType() : null;
         Variance variance = argument instanceof IrTypeProjection given ? given.getVariance() : null;
         boolean plain = type != null && (array || variance == Variance.INVARIANT);
@@ -372,11 +392,13 @@ final class Types {
         if (type == null) {
             json.nothing();
         } else {
-            if (isNullable(type)) {
+            // The compiler does not look at what goes into a List<String>.
+            boolean nullable = isNullable(type) || places != null && parameter(type) == null && graph.has(places.node(), Graph.NULL);
+            if (nullable) {
                 json.open('{').field("kind", "jvm_nullable").key("target");
             }
-            plain(json, type, unboxed(type) != null);
-            if (isNullable(type)) {
+            plain(json, type, unboxed(type) != null, places, graph);
+            if (nullable) {
                 json.close('}');
             }
         }

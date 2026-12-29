@@ -167,6 +167,9 @@ final class LibraryUse {
             flow.given(tree, given, args.get(i));
         } else if (i == 1 && isOrdered(tree.getArguments().get(0).getType())) {
             flow.refuses(tree, given, args.get(i), args.get(0));
+        } else if (member.owner().startsWith("kotlin") && !Types.takesNull(params(called, i).getType())) {
+            // Those of Kotlin look at what they get when they start.
+            flow.needs(tree, given, args.get(i));
         }
     }
 

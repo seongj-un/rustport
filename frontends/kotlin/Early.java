@@ -2,6 +2,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.jetbrains.kotlin.descriptors.DescriptorVisibilities;
 import org.jetbrains.kotlin.ir.IrStatement;
 import org.jetbrains.kotlin.ir.declarations.IrFunction;
 import org.jetbrains.kotlin.ir.expressions.IrBranch;
@@ -57,7 +58,7 @@ final class Early {
 
     /** Functions others can call check their arguments when they start. */
     static boolean checks(IrFunction function) {
-        return !Project.isPrivate(function.getVisibility());
+        return !Project.isPrivate(function.getVisibility()) && function.getVisibility() != DescriptorVisibilities.LOCAL;
     }
 
     void isEarly(Project.FieldInfo field) {

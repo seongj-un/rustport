@@ -27,6 +27,18 @@ fun plain(text: String): Int = text.length
 
 fun count(any: Boolean): Int? = if (any) 1 else null
 
+fun settings(names: List<String>): List<String> = names.map { System.getenv(it) }
+
+fun home(): Map<String, String> = mapOf("home" to System.getenv("NOPE"))
+
+fun pairs(): List<Map.Entry<String, String>> = listOf(java.util.AbstractMap.SimpleEntry("a", System.getenv("NOPE")))
+
+fun boxed(): Box<String> = Box(System.getenv("NOPE"))
+
+fun unboxed(): String = boxed().held
+
+fun certain(names: List<String>): List<String> = names.map { System.getenv(it) ?: "none" }
+
 fun main(args: Array<String>) {
     val all = HashMap<String, String>()
     println(length(found(all, "a")) + plain("a"))
@@ -36,4 +48,7 @@ fun main(args: Array<String>) {
     println(NoText().get())
     println(Box("x").get())
     println(Early().before)
+    println(settings(listOf("NOPE")).size + home().size + pairs().size)
+    println(unboxed())
+    println(certain(listOf("NOPE")).size)
 }

@@ -121,7 +121,7 @@ final class Items {
             if (above == null) {
                 json.nothing();
             } else {
-                types.write(json, above);
+                flow.writeAbove(json, above, type.tree);
             }
             json.strings("error_chain", errorChain(type));
         }
@@ -247,7 +247,7 @@ final class Items {
     private void fields(Project.TypeInfo type) {
         if (type.instance != null) {
             json.open('{').field("name", type.instance.name).key("ty");
-            types.write(json, type.instance.type, false);
+            types.write(json, type.instance.type);
             json.field("optional", false).field("readonly", true).field("is_static", true).field("private", false).field("initializer", null).close('}');
         }
         type.fields.forEach(this::field);
@@ -256,7 +256,7 @@ final class Items {
     private void field(Project.FieldInfo field) {
         IrExpression initializer = field.initializer();
         json.open('{').field("name", field.name).key("ty");
-        types.write(json, field.type, flow.mayBeNull(field));
+        flow.write(json, field);
         json.field("optional", false).field("readonly", field.isFinal()).field("is_static", field.isStatic)
                 .field("private", Project.isPrivate(field.property.getVisibility()))
                 .field("initializer", initializer == null ? null : field.owner.unit.text(initializer)).flag("mutated", changes.isMutated(field));
@@ -302,7 +302,7 @@ final class Items {
         if (method.isConstructor() || Types.isUnit(returns)) {
             json.open('{').field("kind", "void").close('}');
         } else {
-            types.write(json, returns, flow.resultMayBeNull(method.tree));
+            flow.writeResult(json, method.tree);
         }
         json.field("generator", false).field("is_async", false).field("arrow", false).field("throws", !unit.raises.isEmpty());
         text(method);
@@ -332,7 +332,7 @@ final class Items {
         boolean isReceiver = param.getKind() == IrParameterKind.ExtensionReceiver;
         IrExpression otherwise = param.getDefaultValue() == null ? null : param.getDefaultValue().getExpression();
         json.open('{').field("name", isReceiver ? "this" : Project.plainName(param)).key("ty");
-        types.write(json, param.getType(), flow.mayBeNull(param));
+        flow.write(json, param);
         json.field("optional", false).field("rest", param.getVarargElementType() != null)
                 .field("default", otherwise == null ? null : method.owner.unit.text(otherwise)).field("pattern", null).field("mutated", false).close('}');
     }
@@ -450,9 +450,9 @@ final class Items {
         json.key("jvm").open('{').field("kind", kind).field("binary_name", type.binaryName).strings("modifiers", modifiers);
         if (!type.isFile()) {
             bounds(type.tree.getTypeParameters());
-            types("implements", type.tree.getSuperTypes().stream().filter(t -> Types.classOf(t).getKind() == ClassKind.INTERFACE).toList());
+            types("implements", type.tree.getSuperTypes().stream().filter(t -> Types.classOf(t).getKind() == ClassKind.INTERFACE).toList(), type.tree);
             types("permits", type.tree.getSealedSubclasses().stream().map(IrClassSymbol::getOwner).map(IrUtilsKt::getDefaultType)
-                    .map(t -> (IrType) t).toList());
+                    .map(t -> (IrType) t).toList(), null);
         }
         if (type.outer != null) {
             json.key("outer").open('{').field("name", type.outer.name).field("file", type.outer.unit.file).close('}');
@@ -482,10 +482,11 @@ final class Items {
         json.close('}');
     }
 
-    private void types(String name, List<IrType> types) {
+    /** {@code above}: they are the types above this class. */
+    private void types(String name, List<IrType> types, IrClass above) {
         if (!types.isEmpty()) {
             json.key(name).open('[');
-            types.forEach(t -> this.types.write(json, t));
+            types.forEach(t -> flow.writeAbove(json, t, above));
             json.close(']');
         }
     }
@@ -496,7 +497,7 @@ final class Items {
             json.key("captures").open('[');
             for (IrValueDeclaration variable : all) {
                 json.open('{').field("name", Project.plainName(variable)).key("ty");
-                types.write(json, variable.getType(), flow.mayBeNull(variable));
+                flow.write(json, variable);
                 json.flag("changed", nesting.isSet(variable)).close('}');
             }
             json.close(']');

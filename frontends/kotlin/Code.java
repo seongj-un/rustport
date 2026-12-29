@@ -92,17 +92,27 @@ final class Code {
                 : at instanceof IrRichPropertyReference read ? read.getGetterFunction() : null;
     }
 
+    /** The variable of {@code x == null}; null for any other condition. */
+    static IrValueDeclaration comparedWithNull(IrExpression tree) {
+        return tree instanceof IrCall call && intrinsic(call).equals("EQEQ") && isNull(call.getArguments().get(1))
+                && bare(call.getArguments().get(0)) instanceof IrGetValue read ? read.getSymbol().getOwner() : null;
+    }
+
     static boolean isNull(IrExpression tree) {
         return bare(tree) instanceof IrConst constant && constant.getValue() == null;
     }
 
     /** Whether the function given for a parameter runs while the call does: the call's code and its own become one. */
     static boolean runsInPlace(IrFunction called, int i) {
+        return isInlined(called, i) && !called.getParameters().get(i).isCrossinline();
+    }
+
+    /** Whether the code of the function given for a parameter becomes part of the call's: then it is no function on the JVM. */
+    static boolean isInlined(IrFunction called, int i) {
         List<IrValueParameter> params = called.getParameters();
         // Array(3) { .. } is none by its declaration.
         boolean fills = called instanceof IrConstructor && called.getParent() instanceof IrClass of && Types.isArray(of);
-        return (called.isInline() || fills) && i < params.size() && Types.isFunction(params.get(i).getType()) && !params.get(i).isNoinline()
-                && !params.get(i).isCrossinline();
+        return (called.isInline() || fills) && i < params.size() && Types.isFunction(params.get(i).getType()) && !params.get(i).isNoinline();
     }
 
     /**
