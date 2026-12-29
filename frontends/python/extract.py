@@ -2810,14 +2810,18 @@ class Program:
 
     def owners(self, found):
         """Who the owners of `Analyzer.value` are, with what a call gave
-        followed to what it is known to be a part of."""
+        followed to what it is known to be a part of: each with how many new
+        containers the call put around it."""
         owners = {}
-        for who, _ in found:
+        for who, depth in found:
             if not is_result(who):
-                owners[who] = None
+                owners[who] = 0
             elif who[1] < len(self.result_parts):
-                owners.update(dict.fromkeys(sorted({end for end, _, known in self.result_parts[who[1]] if known}, key=str)))
-        return list(owners)
+                for end, inside, known in sorted(self.result_parts[who[1]], key=str):
+                    if known:
+                        around = min(max(inside - who[2], 0) + depth, DEEPEST)
+                        owners[end] = min(owners.get(end, around), around)
+        return owners
 
     def join_overriding(self):
         """Makes a unit for the methods that classes below its own have in
@@ -7591,6 +7595,8 @@ class FunctionValues:
         self.changed_anyhow = {}
         self.changed_whole = set()
         self.changing = {}
+        self.held = {}  # a class -> what `fields_inside` gives for it
+        self.extended = {self.parent(cls) for cls in program.classes}
         # The names of the methods that change their object.
         self.changing_methods = set()
         self.changed_types = set()
@@ -7697,7 +7703,11 @@ class FunctionValues:
     def is_bound(self, an, node):
         """Whether an expression is a method taken off its object
         (`self.add`, `log.append`): a function that holds the object."""
-        if not isinstance(node, ast.Attribute) or not self.is_value(node) or not self.program.owners(an.value(node.value)):
+        if not isinstance(node, ast.Attribute) or not self.is_value(node):
+            return False
+        owners = self.program.owners(an.value(node.value))
+        # `named(self.rows).get`: a new table of texts and numbers is its own.
+        if not owners or min(owners.values()) and not self.shared_parts(an, node.value):
             return False
         if self.function_of(an, node) is not None:
             return True
@@ -8924,6 +8934,8 @@ class FunctionValues:
             used, given, unsure = ast.walk(node), [], []
         else:
             own = parameter_names(node.args) if isinstance(node, FUNCTION_NODES) else set()
+            if isinstance(node, FUNCTION_NODES) and not isinstance(node, ast.Lambda):
+                own |= an.local_names(node)  # `row = rows[0]` in it is made when it runs
             used = [at for at in self.inside(node) if getattr(at, "id", None) not in own] if isinstance(node, FUNCTION_NODES) else []
             given, unsure = self.given_at_once(an, node)
         for at in unsure:
@@ -9022,25 +9034,54 @@ class FunctionValues:
         return origin != given and self.changes_after(an, node, origin, False, held, uses)
 
     def shared_parts(self, an, at):
-        """The types of what a local variable shares with the object it was
-        taken out of: none for a text or a number, the elements alone for a
-        list or table of its own. None is a type the hints do not say."""
-        values = [(target, value, element) for target, value, element in self.bindings(an).get(at.id, [])]
+        """The types of what a local variable, or another expression, shares
+        with the object it was taken out of: none for a text or a number, the
+        elements alone for a list or table of its own. None is a type the
+        hints do not say."""
+        name = at.id if isinstance(at, ast.Name) else None
+        values = self.bindings(an).get(name, [])
         own = bool(values) and all(not element and isinstance(target, ast.Name) and self.is_own(an, value) for target, value, element in values)
         # `list(self.users)` by what it is made from, elements and all.
-        work, parts = [(self.names(an).get(at.id) or self.type_of(an, at), 0)], []
+        ty = self.names(an).get(name) or self.type_of(an, at)
+        # What a function made (`index(self.rows)`) is new as deep as `made`
+        # says: a container or an object, which shares what its fields hold.
+        made = min(self.program.owners(an.value(at)).values(), default=0)
+        work, parts = [(ty, 0, 0)], []
         while work:
-            ty, depth = work.pop()
+            ty, depth, inside = work.pop()
             ty = self.open(ty)
             kind = ty.get("kind") if ty is not None else None
             if self.is_fixed(ty):
                 continue
+            fields = self.fields_inside(ty) if inside < made and kind == "named" else None
+            if fields is not None:
+                work += [(each, depth + 1, inside + 1) for each in fields]
+                continue
             inner = [*ty.get("types", []), *ty.get("elements", []), *(ty[key] for key in ("element", "key", "value") if ty.get(key))] if ty is not None and depth < 8 else []
-            work += [(each, depth + 1) for each in inner]
-            if kind in ("union", "tuple") or own and depth == 0 and kind != "named":
+            work += [(each, depth + 1, inside + (kind != "union")) for each in inner]
+            if kind in ("union", "tuple") or own and depth == 0 and kind != "named" or inside < made and inner and kind != "named":
                 continue
             parts.append(None if ty is None or is_unknown(ty) or kind == "any" else ty)
         return parts
+
+    def fields_inside(self, ty):
+        """The types of what the fields of an object hold, None where the
+        class may not say them all: one of a class below or of a library
+        above, or one without fields."""
+        cls = start = (ty["file"], ty["name"])
+        if start not in self.held:
+            found = []
+            for _ in range(64):
+                item = self.program.classes.get(cls)
+                if item is None:
+                    found = []
+                    break
+                found += [f["ty"] for f in item["fields"] if not f["is_static"]]
+                if not item["extends"]:
+                    break
+                cls = self.parent(cls)
+            self.held[start] = found if found and start not in self.extended else None
+        return self.held[start]
 
     def is_fixed(self, ty):
         """Whether a value of a type never changes; None is no known type."""

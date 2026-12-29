@@ -13206,6 +13206,127 @@ fn a_method_kept_off_what_a_function_gives_back_stops() {
     }
 }
 
+/// Second review of PR #381: a table that a function made anew is no part of
+/// what it was given, so a callback that holds it does not stop. One that
+/// holds the rows themselves, in a new list or object, still does.
+const KEPT_WITH_WHAT_A_CALL_MADE: &str = r#"from typing import Callable
+
+
+class Row:
+    def __init__(self, name: str, n: int) -> None:
+        self.name = name
+        self.n = n
+        self.tags: list[int] = []
+
+    def read(self, x: int) -> int:
+        return self.n + x
+
+
+class Mark:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def read(self, x: int) -> int:
+        return len(self.name) + x
+
+
+class View:
+    def __init__(self, rows: list[Row]) -> None:
+        self.rows = rows
+
+    def read(self, x: int) -> int:
+        return self.rows[0].n + x
+
+
+def index(rows: list[Row]) -> dict[str, int]:
+    return {r.name: r.n for r in rows}
+
+
+def pairs(rows: list[Row]) -> list[tuple[str, int]]:
+    return [(r.name, r.n) for r in rows]
+
+
+def tags(rows: list[Row]) -> dict[str, list[int]]:
+    return {r.name: r.tags for r in rows}
+
+
+def by_name(rows: list[Row]) -> dict[str, Row]:
+    return {r.name: r for r in rows}
+
+
+def mark_of(rows: list[Row]) -> Mark:
+    return Mark(rows[0].name)
+
+
+def view_of(rows: list[Row]) -> View:
+    return View(rows)
+
+
+def reader(rows: list[Row]) -> Callable[[int], int]:
+    names = index(rows)
+    return lambda x: names["a"] + x
+
+
+class Table:
+    def __init__(self) -> None:
+        self.rows: list[Row] = [Row("a", 1)]
+        self.keys: dict[str, Callable[[int], int]] = {}
+
+    def setup(self) -> None:
+        made = MADE
+        self.keys["a"] = KEPT
+
+    def bump(self) -> None:
+        for r in self.rows:
+            r.n += 1
+            r.tags.append(1)
+        self.rows.append(Row("b", 2))
+
+
+t = Table()
+t.setup()
+t.bump()
+print(t.keys["a"](1))
+"#;
+
+const BINDS_ITSELF: &str = r#"self.rows[0]
+
+        def read(x: int) -> int:
+            made = Mark("b")
+            return made.read(x)
+"#;
+
+#[test]
+fn a_callback_stops_only_for_what_a_call_did_not_make_anew() {
+    for (made, kept, stops) in [
+        ("index(self.rows)", r#"lambda x: made["a"] + x"#, false),
+        ("pairs(self.rows)", "lambda x: made[0][1] + x", false),
+        ("mark_of(self.rows)", "made.read", false),
+        ("0", "mark_of(self.rows).read", false),
+        ("0", "reader(self.rows)", false),
+        // A name that the function binds itself is not the one around it, and
+        // the parameter of a lambda beside it is not its own.
+        (BINDS_ITSELF, "read", false),
+        ("tags(self.rows)", r#"lambda x: len(made["a"]) + x"#, true),
+        ("by_name(self.rows)", r#"lambda x: made["a"].n + x"#, true),
+        ("view_of(self.rows)", "made.read", true),
+        ("0", "view_of(self.rows).read", true),
+        ("0", r#"by_name(self.rows)["a"].read"#, true),
+        (
+            "self.rows[0]",
+            "(lambda x: made.n + x, lambda made: made)[0]",
+            true,
+        ),
+    ] {
+        let source = (KEPT_WITH_WHAT_A_CALL_MADE.replace("MADE", made)).replace("KEPT", kept);
+        let program = program_of(&[("main.py", &source)]);
+        let found = (program.unsupported.iter())
+            .filter(|u| u.construct.starts_with(CALLBACK_OUTSIDE_V1))
+            .count();
+        assert_eq!(found, usize::from(stops), "{made}, {kept}");
+    }
+}
+
 /// Second review of PR #381: what a comprehension gathers is as deep in what
 /// it reads as its `for` says, `c` of `for k, c in d.items()` in the pairs
 /// and of `for row in rows for c in row` in each row.
