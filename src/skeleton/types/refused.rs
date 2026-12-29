@@ -20,6 +20,14 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use super::{Decl, DeclBody, DeclKind, Types, on_the_way};
+use crate::ir::Item;
+
+/// How many times the declarations of a program are made again without the
+/// refused ones. Once is enough for all we know: whatever needs a refused
+/// type is refused with it. But if a rule ever judges a type by what was
+/// declared before it, a program can have one more refused each time, and
+/// takes the square of its size (issue #227: 6 s for 50 KB).
+pub(super) const ROUNDS: usize = 8;
 
 /// The refused items by (file, name), with their reasons.
 type Refused = BTreeMap<(String, String), (Option<DeclKind>, String)>;
@@ -96,7 +104,13 @@ impl Types<'_> {
         }
 
         // Who names a type, and in which field first.
-        type User<'d> = ((&'d str, &'d str), Option<&'d str>);
+        enum Place<'d> {
+            Field(&'d str),
+            Alias,
+            /// The interface of this name, whose trait the type is a class of.
+            Trait(&'d str),
+        }
+        type User<'d> = ((&'d str, &'d str), Place<'d>);
         let texts: Vec<(&str, &Decl, Vec<Text>)> = (self.decls.iter())
             .flat_map(|(module, all)| all.iter().map(move |d| (module.as_str(), d, d.texts())))
             .collect();
@@ -106,21 +120,49 @@ impl Types<'_> {
                 for held in named_in(code, module) {
                     let param = held.0 == *module && decl.type_params.iter().any(|p| p == held.1);
                     if !param {
-                        let user = ((*module, decl.name.as_str()), *field);
+                        let place = field.map_or(Place::Alias, Place::Field);
+                        let user = ((*module, decl.name.as_str()), place);
                         users.entry(held).or_default().push(user);
                     }
                 }
             }
         }
+        // A trait needs each of its classes: the rules refuse one without
+        // ([`Types::close_traits`]), but only the next time around, and of
+        // classes that hold an object of each other's interface that was one
+        // more round per class (issue #227).
+        for (key, declared) in &self.declared {
+            let Some((_, Item::Interface(i))) = self.items.get(&(key.0.as_str(), key.1.as_str()))
+            else {
+                continue;
+            };
+            for class in i.objects.iter().flat_map(|objects| &objects.classes) {
+                let class = (class.file.clone(), class.name.clone());
+                if let Some(class) = self.declared.get(&class) {
+                    let user = (
+                        (declared.module.as_str(), declared.name.as_str()),
+                        Place::Trait(&i.name),
+                    );
+                    users
+                        .entry((class.module.as_str(), class.name.as_str()))
+                        .or_default()
+                        .push(user);
+                }
+            }
+        }
         while let Some(held) = open.pop_front() {
-            for (user, field) in users.remove(&held).unwrap_or_default() {
+            for (user, place) in users.remove(&held).unwrap_or_default() {
                 if reasons.contains_key(&user) {
                     continue;
                 }
-                let step = match (field, items.get(&user)) {
-                    (Some(field), _) => format!("필드 {field}"),
-                    (None, Some(((_, alias), _))) => format!("타입 {alias}"),
-                    (None, None) => unreachable!("an alias is an item"),
+                let step = match (place, items.get(&user)) {
+                    (Place::Field(field), _) => format!("필드 {field}"),
+                    (Place::Trait(name), _) => {
+                        let class = items.get(&held).map_or("", |((_, class), _)| class);
+                        format!("interface {name}: 클래스 {class}")
+                    }
+                    (Place::Alias, Some(((_, alias), _))) => format!("타입 {alias}"),
+                    (Place::Alias, None) => unreachable!("an alias is an item"),
                 };
                 let reason = on_the_way(&step, &reasons[&held]);
                 reasons.insert(user, reason);
@@ -136,6 +178,18 @@ impl Types<'_> {
             Some(((file.clone(), item.clone()), ((*kind).clone(), reason)))
         };
         Some(reasons.into_iter().filter_map(of_item).collect())
+    }
+
+    /// Refuses every item that is not refused yet, after the declarations
+    /// were made again `rounds` times ([`Types::declare_within`]).
+    pub(super) fn refuse_the_rest(&self, refused: &mut Refused, rounds: usize) {
+        for (key, declared) in &self.declared {
+            refused.entry(key.clone()).or_insert_with(|| {
+                let reason =
+                    format!("거절한 타입을 빼고 다시 선언한 횟수가 너무 많습니다({rounds}번까지)");
+                (declared.kind.clone(), reason)
+            });
+        }
     }
 
     /// Forgets every declaration; `refused` have theirs already. Each time

@@ -931,6 +931,12 @@ impl<'p> Types<'p> {
     /// ([`Types::close_traits`]), then puts a `Box` where one would hold
     /// itself by value ([`Types::close_circles`]).
     pub fn declare_all(&mut self) {
+        self.declare_within(refused::ROUNDS);
+    }
+
+    /// [`Types::declare_all`]; past `rounds` times again every type left is
+    /// refused.
+    pub(super) fn declare_within(&mut self, rounds: usize) {
         let mut ordered = Vec::new();
         for module in &self.program.modules {
             for item in &module.items {
@@ -939,15 +945,18 @@ impl<'p> Types<'p> {
                 }
             }
         }
-        loop {
+        for round in 0.. {
             for key in &ordered {
                 let _ = self.resolve(&key.0, &key.1);
             }
             let mut written = self.close_unused_params();
             written.extend(self.close_traits());
-            let Some(refused) = self.refused_to_take_back(written) else {
+            let Some(mut refused) = self.refused_to_take_back(written) else {
                 break;
             };
+            if round >= rounds {
+                self.refuse_the_rest(&mut refused, rounds);
+            }
             self.start_over(refused);
         }
         self.close_circles();
