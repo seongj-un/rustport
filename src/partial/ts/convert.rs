@@ -59,7 +59,7 @@ pub fn plan_for(
     // is asked for before the function that reads it (review of PR #180).
     let reads = reads_of(&bundle, &facts.facts.functions);
     let pruned = core_crate::prune_with_constants(&input.program, &keep, &BTreeSet::new(), &reads);
-    let core = skeleton::generate_partial(&pruned, CORE_LIB);
+    let core = skeleton::generate_core(&pruned, CORE_LIB);
     // The boundary read again on the core the bind crate calls: its
     // structs and signatures are the ones that will be built.
     let found = boundaries(&pruned, &core);

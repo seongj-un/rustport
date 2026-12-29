@@ -19,6 +19,7 @@
 //!   besides the nullable ones, functions, `Set`, literal types, a `Map`
 //!   with other keys.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -230,6 +231,17 @@ pub struct Reader<'a> {
     /// TypeScript file to Rust module.
     modules: &'a BTreeMap<String, String>,
     structs: &'a BTreeMap<(String, String), RustStruct>,
+    /// How many types were read for all shapes so far ([`PROGRAM_PARTS`]).
+    read: Cell<usize>,
+}
+
+/// The way to the type [`Reader::shape`] reads.
+#[derive(Default)]
+struct Way {
+    /// The declared types it is inside of, by (file, name).
+    inside: BTreeSet<(String, String)>,
+    /// How many types were read for this value ([`VALUE_PARTS`]).
+    read: usize,
 }
 
 /// One function's boundary.
@@ -244,6 +256,17 @@ pub struct Boundary {
 /// itself through others).
 pub const MAX_DEPTH: usize = 16;
 
+/// How many types the shape of one value may be read from. A shape has the
+/// fields of a declared type at every place that names it, so interfaces
+/// that hold the next one in five fields take five times as many each: 14 of
+/// them, a source of 736 bytes, took all memory (issue #170).
+const VALUE_PARTS: usize = 4096;
+
+/// The same for all functions of a program together: its plan keeps the
+/// shape of every one. Those of a function that does not cross are dropped
+/// and count no more ([`Reader::boundary`]).
+const PROGRAM_PARTS: usize = 1 << 19;
+
 impl<'a> Reader<'a> {
     pub fn new(
         program: &'a Program,
@@ -254,6 +277,7 @@ impl<'a> Reader<'a> {
             items: program.items_by_name(),
             modules,
             structs,
+            read: Cell::new(0),
         }
     }
 
@@ -261,15 +285,26 @@ impl<'a> Reader<'a> {
         self.items.get(&(file, name)).map(|(_, item)| *item)
     }
 
-    /// The shape of a TypeScript type.
-    pub fn shape(
-        &self,
-        ty: &Type,
-        depth: usize,
-        seen: &mut BTreeSet<(String, String)>,
-    ) -> Result<Shape, String> {
+    /// The shape of a value of the TypeScript type `ty`.
+    fn shape_of(&self, ty: &Type) -> Result<Shape, String> {
+        self.shape(ty, 0, &mut Way::default())
+    }
+
+    fn shape(&self, ty: &Type, depth: usize, way: &mut Way) -> Result<Shape, String> {
         if depth > MAX_DEPTH {
             return Err("너무 깊게 중첩된 타입".into());
+        }
+        way.read += 1;
+        self.read.set(self.read.get() + 1);
+        if way.read > VALUE_PARTS {
+            return Err(format!(
+                "안에 든 타입이 너무 많습니다(값 하나에 {VALUE_PARTS}개까지)"
+            ));
+        }
+        if self.read.get() > PROGRAM_PARTS {
+            return Err(format!(
+                "함수들이 주고받는 값에 든 타입이 너무 많습니다(모두 합쳐 {PROGRAM_PARTS}개까지)"
+            ));
         }
         Ok(match ty {
             Type::Number => Shape::Number,
@@ -277,7 +312,7 @@ impl<'a> Reader<'a> {
             Type::Boolean => Shape::Boolean,
             Type::Void => Shape::Unit,
             Type::Array { element } => Shape::Array {
-                item: Box::new(self.shape(element, depth + 1, seen)?),
+                item: Box::new(self.shape(element, depth + 1, way)?),
             },
             Type::Map { key, value } => Shape::Map {
                 key: match key.as_ref() {
@@ -285,7 +320,7 @@ impl<'a> Reader<'a> {
                     Type::Number => MapKey::Number,
                     _ => return Err("문자열·숫자 키가 아닌 Map".into()),
                 },
-                value: Box::new(self.shape(value, depth + 1, seen)?),
+                value: Box::new(self.shape(value, depth + 1, way)?),
             },
             Type::Union { types } => {
                 let null = types.iter().any(|t| matches!(t, Type::Null));
@@ -300,7 +335,7 @@ impl<'a> Reader<'a> {
                     return Err("null 하나나 undefined 하나와 묶인 타입 하나가 아닌 유니온".into());
                 }
                 Shape::Option {
-                    inner: Box::new(self.shape(rest[0], depth + 1, seen)?),
+                    inner: Box::new(self.shape(rest[0], depth + 1, way)?),
                     none: if null {
                         NoneKind::Null
                     } else {
@@ -312,7 +347,7 @@ impl<'a> Reader<'a> {
                 if !args.is_empty() {
                     return Err(format!("타입 인자가 있는 타입 {name}"));
                 }
-                self.object(name, file, depth, seen)?
+                self.object(name, file, depth, way)?
             }
             Type::Set { .. } => return Err("Set".into()),
             Type::Record { .. } => return Err("Record(일반 객체 사전)".into()),
@@ -341,15 +376,9 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn object(
-        &self,
-        name: &str,
-        file: &str,
-        depth: usize,
-        seen: &mut BTreeSet<(String, String)>,
-    ) -> Result<Shape, String> {
+    fn object(&self, name: &str, file: &str, depth: usize, way: &mut Way) -> Result<Shape, String> {
         let key = (file.to_string(), name.to_string());
-        if !seen.insert(key.clone()) {
+        if !way.inside.insert(key.clone()) {
             return Err(format!("자기 자신을 담는 타입 {name}"));
         }
         let fields: &[ir::Field] = match self.item(file, name) {
@@ -385,7 +414,7 @@ impl<'a> Reader<'a> {
                     "{name}의 Rust 구조체 필드가 TypeScript 속성과 다릅니다"
                 ));
             }
-            let mut shape = self.shape(&field.ty, depth + 1, seen)?;
+            let mut shape = self.shape(&field.ty, depth + 1, way)?;
             if field.optional
                 && !matches!(
                     shape,
@@ -415,7 +444,7 @@ impl<'a> Reader<'a> {
                 optional: field.optional,
             });
         }
-        seen.remove(&key);
+        way.inside.remove(&key);
         Ok(Shape::Object {
             ts: name.to_string(),
             rust: format!("{CORE_LIB}::{module}::{name}"),
@@ -426,6 +455,20 @@ impl<'a> Reader<'a> {
     /// The boundary of `function` (of `file`), whose core signature the
     /// rules wrote in `module` as `signature`.
     pub fn boundary(
+        &self,
+        function: &ir::Function,
+        module: &str,
+        signature: &str,
+    ) -> Result<Boundary, String> {
+        let before = self.read.get();
+        let found = self.boundary_of(function, module, signature);
+        if found.is_err() {
+            self.read.set(before);
+        }
+        found
+    }
+
+    fn boundary_of(
         &self,
         function: &ir::Function,
         module: &str,
@@ -453,7 +496,7 @@ impl<'a> Reader<'a> {
                 return Err(format!("구조 분해 매개변수 {}", p.name));
             }
             let mut shape = self
-                .shape(&p.ty, 0, &mut BTreeSet::new())
+                .shape_of(&p.ty)
                 .map_err(|e| format!("매개변수 {}: {e}", p.name))?;
             if p.optional && !matches!(shape, Shape::Option { .. }) {
                 shape = Shape::Option {
@@ -478,7 +521,7 @@ impl<'a> Reader<'a> {
             },
         };
         let returns = self
-            .shape(&function.returns, 0, &mut BTreeSet::new())
+            .shape_of(&function.returns)
             .map_err(|e| format!("반환값: {e}"))?;
         let fits = match returns_ty {
             None => returns == Shape::Unit,
@@ -730,8 +773,9 @@ mod tests {
             items: BTreeMap::new(),
             modules: &modules,
             structs: &structs,
+            read: Cell::new(0),
         };
-        reader.shape(ty, 0, &mut BTreeSet::new())
+        reader.shape_of(ty)
     }
 
     fn map(key: Type) -> Type {
@@ -788,6 +832,113 @@ mod tests {
             element: Box::new(t),
         });
         assert!(shape_of(&nested).is_err());
+    }
+
+    /// The boundaries of the functions of a program of one file.
+    fn boundaries_of(items: Vec<Value>) -> Vec<Result<Boundary, String>> {
+        let program = json!({
+            "schema_version": 2, "lang": "typescript", "frontend": "typescript",
+            "modules": [{"file": "a.ts", "imports": [], "statements": [], "items": items}],
+            "unsupported": []
+        });
+        let program = Program::from_json(&program.to_string()).unwrap();
+        let skeleton = crate::skeleton::generate_partial(&program, "demo");
+        let all = crate::partial::ts::suggest::boundaries(&program, &skeleton);
+        all.into_values().map(|b| b.map(|(_, b)| b)).collect()
+    }
+
+    fn snippet(line: usize) -> Value {
+        json!({"span": {"line": line, "column": 1, "end_line": line}, "source": "..."})
+    }
+
+    fn interface(name: &str, line: usize, fields: Vec<(String, Value)>) -> Value {
+        let field =
+            |(name, ty)| json!({"name": name, "ty": ty, "optional": false, "readonly": false});
+        json!({"item": "interface", "name": name, "exported": true, "type_params": [],
+            "fields": fields.into_iter().map(field).collect::<Vec<_>>(), "snippet": snippet(line)})
+    }
+
+    fn named(name: &str) -> Value {
+        json!({"kind": "named", "name": name, "file": "a.ts", "args": []})
+    }
+
+    fn function(name: &str, line: usize, param: Value) -> Value {
+        json!({"item": "function", "name": name, "exported": true, "type_params": [],
+            "params": [{"name": "a", "ty": param, "optional": false, "rest": false, "default": null,
+                "pattern": null, "mutated": false}],
+            "returns": {"kind": "number"}, "generator": false, "is_async": false, "arrow": false,
+            "throws": false, "snippet": snippet(line)})
+    }
+
+    /// Issue #170: a declared type has its fields at every place that names
+    /// it, so interfaces that hold the next one in five fields take five
+    /// times as many each, and 14 of them took all memory. The shape of one
+    /// value has a limit, and all of a program together: held at both sides.
+    #[test]
+    fn a_shape_is_read_from_a_limited_number_of_types() {
+        let number = || json!({"kind": "number"});
+        let wide = |fields: usize| {
+            let fields = (0..fields).map(|i| (format!("f{i}"), number())).collect();
+            interface("Wide", 1, fields)
+        };
+        // The interface is a type itself.
+        let found = |fields: usize| {
+            boundaries_of(vec![wide(fields), function("f", 2, named("Wide"))]).remove(0)
+        };
+        let most = found(VALUE_PARTS - 1).unwrap();
+        let Shape::Object { fields, .. } = &most.params[0].1 else {
+            panic!("{most:?}");
+        };
+        assert_eq!(fields.len(), VALUE_PARTS - 1);
+        assert_eq!(
+            found(VALUE_PARTS),
+            Err("경계를 넘을 수 없는 타입입니다: 매개변수 a: 안에 든 타입이 너무 많습니다(값 하나에 4096개까지)".into())
+        );
+
+        let mut levels: Vec<Value> = (0..14)
+            .map(|i| {
+                let next = |field| (String::from(field), named(&format!("T{}", i + 1)));
+                interface(&format!("T{i}"), i + 1, ('a'..='e').map(next).collect())
+            })
+            .collect();
+        levels.push(interface("T14", 15, vec![("v".into(), number())]));
+        levels.push(function("f", 16, named("T0")));
+        levels.push(function("g", 17, named("T13")));
+        let found = boundaries_of(levels);
+        assert!(found[0].as_ref().unwrap_err().contains("값 하나에"));
+        assert!(found[1].is_ok(), "{:?}", found[1]);
+
+        // The number each gives back is one more, so these take all of it.
+        let count = PROGRAM_PARTS / VALUE_PARTS;
+        let mut items = vec![wide(VALUE_PARTS - 2)];
+        items.extend((0..=count).map(|i| function(&format!("f{i:03}"), i + 2, named("Wide"))));
+        let found = boundaries_of(items);
+        assert!(found[..count].iter().all(Result::is_ok));
+        assert_eq!(
+            found[count],
+            Err("경계를 넘을 수 없는 타입입니다: 매개변수 a: 함수들이 주고받는 값에 든 타입이 너무 많습니다(모두 합쳐 524288개까지)".into())
+        );
+
+        // What a function that does not cross was read from is not kept, so
+        // more of them than would fill the limit leave `plus` as it is
+        // (review of PR #399): one whose first value is too large, and one
+        // whose second is after a first that fits.
+        let too_large = vec![wide(VALUE_PARTS), function("a", 2, named("Wide"))];
+        let mut second = function("a", 2, named("Wide"));
+        second["returns"] = json!({"kind": "set", "element": number()});
+        for mut items in [too_large, vec![wide(VALUE_PARTS - 2), second]] {
+            let one = items.pop().unwrap();
+            items.extend((0..=count).map(|i| {
+                let mut one = one.clone();
+                one["name"] = format!("a{i:03}").into();
+                one["snippet"] = snippet(i + 2);
+                one
+            }));
+            items.push(function("plus", count + 3, number()));
+            let found = boundaries_of(items);
+            assert!(found[..=count].iter().all(Result::is_err));
+            assert!(found[count + 1].is_ok(), "{:?}", found[count + 1]);
+        }
     }
 
     /// An observed value crosses as its declared shape only.

@@ -551,6 +551,9 @@ pub struct TypeAlias {
     /// Go: as [`Class::by_effect`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_effect: bool,
+    /// Go: as [`Class::in_place`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_place: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -666,6 +669,12 @@ pub struct Class {
     /// parameters its methods are called on goes with it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_effect: bool,
+    /// Go: a value of such a type may be a package variable, or a part of a
+    /// value one holds, by itself and not by a pointer (issue #231): no
+    /// method of it can take the pointer. The frontend stops the ones that
+    /// need it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_place: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -860,73 +860,56 @@ pub fn unquote(s: &str) -> Result<String, Error> {
         // Go accepts `''` as the empty string.
         b'\'' if body.is_empty() => Ok(String::new()),
         b'"' | b'\'' => {
-            let mut out = String::new();
-            let mut chars = body.chars().peekable();
+            // Bytes: the three of `"\xea\xb0\x80"` are one character. The one
+            // of `"\xff"` is none, which Go gives and a `String` cannot hold.
+            let mut out = Vec::new();
+            let mut chars = body.chars();
             let mut count = 0;
             while let Some(c) = chars.next() {
                 count += 1;
                 if c == q as char || c == '\n' {
                     return Err(bad());
                 }
-                if c != '\\' {
-                    out.push(c);
-                    continue;
-                }
-                let e = chars.next().ok_or_else(bad)?;
-                let mut hex = |n: usize| -> Result<u32, Error> {
-                    let mut v = 0u32;
-                    for _ in 0..n {
-                        let d = chars.next().and_then(|c| c.to_digit(16)).ok_or_else(bad)?;
-                        v = v * 16 + d;
+                let c = if c != '\\' {
+                    c
+                } else {
+                    let e = chars.next().ok_or_else(bad)?;
+                    let mut digits = |v: u32, n: usize, base: u32| -> Result<u32, Error> {
+                        (0..n).try_fold(v, |v, _| {
+                            let d = chars.next().and_then(|c| c.to_digit(base));
+                            Ok(v * base + d.ok_or_else(bad)?)
+                        })
+                    };
+                    match e {
+                        'a' => '\u{7}',
+                        'b' => '\u{8}',
+                        'f' => '\u{c}',
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        'v' => '\u{b}',
+                        '\\' => '\\',
+                        '\'' | '"' if e == q as char => e,
+                        'u' => char::from_u32(digits(0, 4, 16)?).ok_or_else(bad)?,
+                        'U' => char::from_u32(digits(0, 8, 16)?).ok_or_else(bad)?,
+                        'x' => {
+                            out.push(digits(0, 2, 16)? as u8);
+                            continue;
+                        }
+                        '0'..='7' => {
+                            let v = digits(e.to_digit(8).ok_or_else(bad)?, 2, 8)?;
+                            out.push(u8::try_from(v).map_err(|_| bad())?);
+                            continue;
+                        }
+                        _ => return Err(bad()),
                     }
-                    Ok(v)
                 };
-                match e {
-                    'a' => out.push('\u{7}'),
-                    'b' => out.push('\u{8}'),
-                    'f' => out.push('\u{c}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'v' => out.push('\u{b}'),
-                    '\\' => out.push('\\'),
-                    '\'' | '"' => {
-                        if e as u8 != q {
-                            return Err(bad());
-                        }
-                        out.push(e);
-                    }
-                    'x' => {
-                        let v = hex(2)?;
-                        if v >= 0x80 && q == b'"' {
-                            // A byte that is not valid UTF-8 on its own.
-                            return Err(bad());
-                        }
-                        out.push(char::from_u32(v).ok_or_else(bad)?);
-                    }
-                    'u' => out.push(char::from_u32(hex(4)?).ok_or_else(bad)?),
-                    'U' => out.push(char::from_u32(hex(8)?).ok_or_else(bad)?),
-                    '0'..='7' => {
-                        let mut v = e.to_digit(8).unwrap_or(0);
-                        for _ in 0..2 {
-                            let d = chars.next().and_then(|c| c.to_digit(8)).ok_or_else(bad)?;
-                            v = v * 8 + d;
-                        }
-                        if v > 255 || (v >= 0x80 && q == b'"') {
-                            return Err(bad());
-                        }
-                        out.push(char::from_u32(v).ok_or_else(bad)?);
-                    }
-                    _ => return Err(bad()),
-                }
+                out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
             }
-            if q == b'\'' && count == 0 {
+            if q == b'\'' && count != 1 {
                 return Err(bad());
             }
-            if q == b'\'' && out.chars().count() != 1 {
-                return Err(bad());
-            }
-            Ok(out)
+            String::from_utf8(out).map_err(|_| bad())
         }
         _ => Err(bad()),
     }
