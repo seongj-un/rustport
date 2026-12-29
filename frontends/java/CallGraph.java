@@ -3,6 +3,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -177,6 +178,7 @@ final class CallGraph {
             }
         }
         spread();
+        inText(units);
         // A static initialiser that fails: the class that needed it gets another exception.
         for (Unit unit : units) {
             for (Call call : unit.calls) {
@@ -190,11 +192,40 @@ final class CallGraph {
             }
         }
         spread();
-        // What ends the program in a lambda is in the text of the code around it, which is made first.
+        inText(units);
+    }
+
+    /**
+     * What ends the program in a lambda is in the text of the code around it,
+     * which is made first. A static initialisation has it only when it runs
+     * the lambda: one it keeps for later does not make the class fail.
+     */
+    private void inText(List<Unit> units) {
+        Map<Unit, List<Unit>> kept = new LinkedHashMap<>();
         for (int i = units.size() - 1; i >= 0; i--) {
             Unit unit = units.get(i);
-            if (unit.around != null) {
+            if (unit.around != null && unit.around.isStart && !unit.traps.isEmpty()) {
+                kept.computeIfAbsent(unit.around, u -> new ArrayList<>()).add(unit);
+            } else if (unit.around != null) {
                 unit.around.traps.addAll(unit.traps);
+            }
+        }
+        long visited = 0;
+        for (Map.Entry<Unit, List<Unit>> each : kept.entrySet()) {
+            Object search = new Object();
+            Deque<Unit> queue = new ArrayDeque<>();
+            reach(each.getKey(), search, queue);
+            while (!queue.isEmpty() && visited <= MOST_VISITS) {
+                Unit unit = queue.poll();
+                visited += 1 + unit.calls.size();
+                for (Call call : unit.calls) {
+                    reach(call.to, search, queue);
+                }
+            }
+            for (Unit lambda : each.getValue()) {
+                if (lambda.seenBy == search || visited > MOST_VISITS) {
+                    each.getKey().traps.addAll(lambda.traps);
+                }
             }
         }
     }

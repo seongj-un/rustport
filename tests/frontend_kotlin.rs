@@ -1842,6 +1842,94 @@ fn an_exception_comes_through_everything_that_runs_code() {
     }
 }
 
+/// A function that is given to another one may be kept, handed back or put
+/// into a collection before someone runs it. Each line of `held.txt` does
+/// that in its own way, with an exception of its own that comes out where
+/// the function is run at last.
+#[test]
+fn a_function_that_is_kept_ends_where_it_is_run() {
+    let mut files = Vec::new();
+    let mut main = String::from("fun main() {\n");
+    let mut ways = Vec::new();
+    for line in include_str!("fixtures/kotlin/held.txt").lines() {
+        let (name, code) = line.split_once(": ").unwrap();
+        let (declared, body) = code.split_once(" => ").unwrap();
+        files.push((
+            format!("{name}.kt"),
+            format!(
+                "package w_{name}\n\nclass Bad : RuntimeException()\nfun bad(): Int {{ throw Bad() }}\n{declared}\nfun go(): Int {{ {body} }}\n"
+            ),
+        ));
+        main.push_str(&format!(
+            "    try {{ w_{name}.go() }} catch (e: w_{name}.Bad) {{ }}\n"
+        ));
+        ways.push((name, code));
+    }
+    files.push(("Main.kt".to_string(), main + "}\n"));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let program = read_files(&files);
+    assert_eq!(unsupported(&program), []);
+    let missed: Vec<_> = ways
+        .iter()
+        .filter(|(name, _)| {
+            let file = format!("{name}.kt");
+            let module = program.modules.iter().find(|m| m.file == file).unwrap();
+            let go = module.items.iter().find_map(|i| match i {
+                Item::Class(c) if i.jvm().unwrap().file => {
+                    c.methods.iter().find(|m| m.function.name == "go")
+                }
+                _ => None,
+            });
+            let raises = &go.unwrap().function.raises;
+            !raises.contains(&format!("w_{name}.Bad"))
+        })
+        .collect();
+    assert_eq!(missed, Vec::<&(&str, &str)>::new());
+}
+
+/// A class that keeps a function for later does not fail when it is
+/// initialised, one that runs it does.
+#[test]
+fn only_a_function_that_runs_makes_its_class_fail() {
+    let program = read(
+        r#"enum class Op(val sign: String, val f: (Int, Int) -> Int) {
+    DIV("/", { a, b -> a / b })
+}
+
+object Ran {
+    var zero = 0
+    val n = made { 1 / zero }
+    fun made(f: () -> Int): Int = f()
+}
+
+fun divided(op: Op): Int = op.f(1, 0)
+
+fun ran(): Int = Ran.n
+
+fun main() {
+    println(divided(Op.DIV))
+    println(ran())
+}
+"#,
+    );
+    assert_eq!(unsupported(&program), []);
+    assert_eq!(jvm(&program, "Op").static_raises, Vec::<String>::new());
+    assert_eq!(
+        jvm(&program, "Ran").static_raises,
+        ["java.lang.ArithmeticException"]
+    );
+    let main = part(&program, "MainKt");
+    for line in [
+        "  divided(op: Op) i32",
+        "  ran() i32 traps ExceptionInInitializerError",
+        "  main() void",
+    ] {
+        assert!(main.lines().any(|l| l == line), "{line}\n{main}");
+    }
+}
 /// After `x is String` the value is a text, whatever else `x` can be: the
 /// object that has none of its own is not shown.
 #[test]

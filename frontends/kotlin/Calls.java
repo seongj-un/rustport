@@ -436,8 +436,9 @@ final class Calls extends Walk {
         Project.FieldInfo field = project.field(tree);
         if (field != null && field.isLazy()) {
             in(starting(tree.getParent()), () -> lazy(field, tree.getBackingField().getInitializer().getExpression()));
-        } else if (field != null && field.initializer() != null) {
-            in(starting(tree.getParent()), () -> scan(field.initializer()));
+        } else if (field != null && tree.getBackingField() != null) {
+            // In class C(val f: () -> Int) too the field gets a value: what the constructor is given.
+            in(starting(tree.getParent()), () -> scan(tree.getBackingField().getInitializer()));
         }
         Project.accessors(tree).stream().filter(a -> project.method(a) != null).forEach(this::scan);
     }
@@ -489,7 +490,11 @@ final class Calls extends Walk {
             Set<Object> outer = iterated;
             iterated = new HashSet<>();
             for (IrValueParameter param : tree.getParameters()) {
-                scan(param.getDefaultValue());
+                if (param.getDefaultValue() != null && Types.isFunction(param.getType())) {
+                    given(param, param.getDefaultValue().getExpression());
+                } else {
+                    scan(param.getDefaultValue());
+                }
             }
             scan(tree.getBody());
             iterated = outer;
@@ -551,8 +556,11 @@ final class Calls extends Walk {
 
     @Override
     public void visitTypeOperator(IrTypeOperatorCall tree) {
-        if (tree.getOperator() == IrTypeOperator.SAM_CONVERSION && Code.function(tree) != null) {
-            escapes(tree, function(tree.getArgument()), tree.getTypeOperand());
+        if (tree.getOperator() == IrTypeOperator.SAM_CONVERSION) {
+            CallGraph.Unit unit = function(tree.getArgument());
+            if (unit != null) {
+                escapes(tree, unit, tree.getTypeOperand());
+            }
             return;
         }
         scan(tree.getArgument());
@@ -636,6 +644,14 @@ final class Calls extends Walk {
         escapes(tree, function(tree), tree.getType());
     }
 
+    /** A function that is neither called here nor given to a parameter: it can be kept, and called by anyone who has it. */
+    @Override
+    public void visitGetValue(IrGetValue tree) {
+        if (current != null && isHeld(tree.getSymbol().getOwner())) {
+            escapes(tree, held(tree.getSymbol().getOwner()), tree.getSymbol().getOwner().getType());
+        }
+    }
+
     /** Whoever calls a function of the type may run this one. */
     private void escapes(IrElement at, CallGraph.Unit unit, IrType as) {
         String because = "calls the function" + line(at);
@@ -683,10 +699,15 @@ final class Calls extends Walk {
             return held(named.getSymbol().getOwner());
         }
         scan(tree);
-        IrClass of = Types.classOf(Types.bound(at.getType()));
-        IrSimpleFunction asked = of == null || Types.isFunction(at.getType()) ? null : project.functionalMethod(of);
+        // After `x is Function0<*>` the value itself is still of any type.
+        IrType type = Types.bound(Types.isFunction(tree.getType()) ? tree.getType() : at.getType());
+        if (Types.isFunction(type)) {
+            return choice(invoked(type));
+        }
+        IrClass of = Types.classOf(type);
+        IrSimpleFunction asked = of == null ? null : project.functionalMethod(of);
         if (asked == null) {
-            return Types.isFunction(at.getType()) ? choice(invoked(at.getType())) : null;
+            return null;
         }
         return project.method(asked) != null ? choice(project.method(asked)) : choice(project.library.path(asked));
     }
@@ -696,18 +717,19 @@ final class Calls extends Walk {
         return Types.isFunction(variable.getType()) && (variable instanceof IrValueParameter || held.containsKey(variable));
     }
 
-    /** For a parameter of a method that overrides another, the one of that. */
     private CallGraph.Unit held(IrValueDeclaration variable) {
-        IrValueDeclaration root = variable;
-        if (variable instanceof IrValueParameter param && param.getParent() instanceof IrFunction in && project.method(in) != null) {
-            for (IrSimpleFunction over : project.method(in).overrides) {
-                if (project.isProject(over)) {
-                    root = over.getParameters().get(param.getIndexInParameters());
-                    break;
-                }
+        CallGraph.Unit known = held.get(variable);
+        if (known == null) {
+            known = unit(null);
+            held.put(variable, known);
+            Project.MethodInfo in = variable instanceof IrValueParameter param && param.getParent() instanceof IrFunction of ? project.method(of) : null;
+            for (IrSimpleFunction over : in == null ? List.<IrSimpleFunction>of() : in.overrides) {
+                // Who calls the method above gives it to this one.
+                IrValueParameter above = over.getParameters().get(((IrValueParameter) variable).getIndexInParameters());
+                known.calls(null, project.isProject(over) ? held(above) : choice(invoked(variable.getType())), "calls " + variable.getName().asString());
             }
         }
-        return held.computeIfAbsent(root, r -> unit(null));
+        return known;
     }
 
     @Override
@@ -804,10 +826,7 @@ final class Calls extends Walk {
         for (int i = 0; i < args.size(); i++) {
             IrValueParameter param = target.getParameters().get(i);
             if (args.get(i) != null && Types.isFunction(param.getType())) {
-                CallGraph.Unit unit = function(args.get(i));
-                if (unit != null && unit != held(param)) {
-                    held(param).calls(null, unit, "calls " + Project.plainName(param) + line(args.get(i)));
-                }
+                given(param, args.get(i));
             } else {
                 scan(args.get(i));
             }
@@ -828,6 +847,14 @@ final class Calls extends Walk {
             return;
         }
         calls(tree, info, project.isExact(tree, info));
+    }
+
+    /** Whoever calls the parameter runs the function. */
+    private void given(IrValueParameter param, IrExpression function) {
+        CallGraph.Unit unit = function(function);
+        if (unit != null && unit != held(param)) {
+            held(param).calls(null, unit, "calls " + Project.plainName(param) + line(function));
+        }
     }
 
     private void library(IrFunctionAccessExpression tree, IrFunction called, List<IrExpression> args) {
