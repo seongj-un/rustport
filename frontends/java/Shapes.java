@@ -111,6 +111,15 @@ final class Shapes {
 
     /** What a wildcard or a captured one allows: its bound. */
     TypeMirror core(TypeMirror type) {
+        return core(type, null);
+    }
+
+    /**
+     * Also notes the captured ones on the way in {@code passed}, and stops at
+     * one that is there: the bound of the {@code ?} in a {@code Range<?>} may
+     * be a {@code Comparable} of itself, which has no end.
+     */
+    TypeMirror core(TypeMirror type, List<Element> passed) {
         for (int i = 0; i < MAX_DEPTH; i++) {
             if (type.getKind() == TypeKind.WILDCARD) {
                 WildcardType wildcard = (WildcardType) type;
@@ -118,6 +127,12 @@ final class Shapes {
                         : wildcard.getSuperBound() != null ? wildcard.getSuperBound() : object();
             } else if (isCaptured(type)) {
                 TypeVariable captured = (TypeVariable) type;
+                if (passed != null) {
+                    if (passed.contains(captured.asElement())) {
+                        return type;
+                    }
+                    passed.add(captured.asElement());
+                }
                 boolean lower = captured.getLowerBound().getKind() != TypeKind.NULL;
                 type = lower ? captured.getLowerBound() : captured.getUpperBound();
             } else {
@@ -131,7 +146,7 @@ final class Shapes {
         return project.named("java.lang.Object").asType();
     }
 
-    private static boolean isCaptured(TypeMirror type) {
+    static boolean isCaptured(TypeMirror type) {
         return type.getKind() == TypeKind.TYPEVAR
                 && ((TypeVariable) type).asElement().getSimpleName().toString().startsWith("<captured");
     }
@@ -282,8 +297,8 @@ final class Shapes {
         for (int i = 0; i < Math.min(above.args().length, bound.args().length); i++) {
             Shape wanted = inside(bound.args()[i], env);
             if (compares || wanted.type() instanceof WildcardType wildcard && wildcard.getSuperBound() != null) {
-                // Its values only go in.
-                flow(wanted, above.args()[i]);
+                // Its values only go in, and no code puts them there: they are not in what the place is by its other names.
+                moves(wanted, above.args()[i]);
             } else {
                 unify(wanted, above.args()[i]);
             }
@@ -383,10 +398,14 @@ final class Shapes {
     void flow(Shape from, Shape to) {
         if (from != null && to != null && from != to) {
             places.puts(from, to);
-            graph.edge(from.node(), to.node());
-            named(from, to);
-            align(from, to, false);
+            moves(from, to);
         }
+    }
+
+    private void moves(Shape from, Shape to) {
+        graph.edge(from.node(), to.node());
+        named(from, to);
+        align(from, to, false);
     }
 
     private void named(Shape from, Shape to) {
