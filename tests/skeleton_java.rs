@@ -5204,6 +5204,40 @@ public class Main {
     assert_eq!(made.stops().len(), 1, "{:?}", made.stops());
 }
 
+/// `Throwable` and `Enum` are above the exceptions and the enums, and a method
+/// of a class comes before a default one.
+#[test]
+fn a_default_method_that_the_jdk_has_code_for_stops() {
+    let made = Made::from(
+        r#"
+public class Main {
+    interface Reason {
+        default String getMessage() { return "default"; }
+        default String getLocalizedMessage() { return "default"; }
+        default String getMessage(int n) { return "own" + n; }
+    }
+    static class Ex extends RuntimeException implements Reason { Ex() { super("m"); } }
+    static class Low extends Ex { }
+    interface Named { default String name() { return "default"; } default int ordinal() { return 9; } }
+    enum E implements Named { X, Y { } }
+    interface Ranked<T> { default int compareTo(T o) { return 7; } }
+    enum F implements Ranked<F> { A, B }
+    static class Plain implements Reason, Named { }
+    public static void main(String[] args) {}
+}
+"#,
+    );
+    let expected = [
+        "8: the default getLocalizedMessage() of Main.Reason, which Main.Ex has from java.lang.Throwable",
+        "8: the default getMessage() of Main.Reason, which Main.Ex has from java.lang.Throwable",
+        "11: the default name() of Main.Named, which Main.E has from java.lang.Enum",
+        "11: the default ordinal() of Main.Named, which Main.E has from java.lang.Enum",
+        "13: the default compareTo(java.lang.Object) of Main.Ranked, which Main.F has from java.lang.Enum",
+    ];
+    let expected = expected.map(|stop| format!("Main.java:{stop}"));
+    assert_eq!(made.stops(), expected);
+}
+
 /// An object that other code has when its constructor ends in an exception stays
 /// as far as it came.
 #[test]

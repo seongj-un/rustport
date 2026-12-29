@@ -4,9 +4,9 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{self, Import, LibraryUse, Module, Program, Type, Unsupported};
+use crate::ir::{self, Import, JvmKind, LibraryUse, Module, Program, Type, Unsupported};
 
-use super::decls::{Decls, Id};
+use super::decls::{Decls, Form, Id};
 use super::library;
 use super::source::{Kind, Token};
 
@@ -44,6 +44,7 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
             found.push(at(decls, id, decls[id].line(), reason));
         }
     }
+    found.extend(kept_by_the_jdk(decls));
     let asking = Asking::new(program, decls);
     let fills = |member: &String| member.ends_with(".toArray(Object[])");
     let fills = program.library_calls.iter().any(fills);
@@ -55,6 +56,63 @@ pub(super) fn outside(program: &Program, decls: &Decls) -> Vec<Unsupported> {
         for line in filled.filter(|_| fills) {
             let reason = "toArray with an array that may be longer than the collection: the JVM runtime gives a new one";
             found.push(at(decls, id, line, reason.into()));
+        }
+    }
+    found
+}
+
+/// The methods of `java.lang.Throwable` and of `java.lang.Enum` that an
+/// interface can have a default one for, each with how many parameters it has.
+const OF_THROWABLE: &[(&str, usize)] = &[
+    ("addSuppressed", 1),
+    ("fillInStackTrace", 0),
+    ("getCause", 0),
+    ("getLocalizedMessage", 0),
+    ("getMessage", 0),
+    ("getStackTrace", 0),
+    ("getSuppressed", 0),
+    ("initCause", 1),
+    ("printStackTrace", 0),
+    ("printStackTrace", 1),
+    ("setStackTrace", 1),
+];
+const OF_ENUM: &[(&str, usize)] = &[
+    ("compareTo", 1),
+    ("describeConstable", 0),
+    ("getDeclaringClass", 0),
+    ("name", 0),
+    ("ordinal", 0),
+];
+
+/// The exceptions and enums with a default method of an interface that their
+/// class in the JDK has too. A method of a class comes first in Java, and that
+/// class is none of the program's: `implementation` finds the default one.
+fn kept_by_the_jdk(decls: &Decls) -> Vec<Unsupported> {
+    let mut found = Vec::new();
+    for id in decls.ids() {
+        let (class, methods) = match decls[id].form {
+            Form::Exception => ("java.lang.Throwable", OF_THROWABLE),
+            Form::Enum => ("java.lang.Enum", OF_ENUM),
+            _ => continue,
+        };
+        let told = decls.superclass(id).map(|up| decls.above(up));
+        let told = told.unwrap_or_default();
+        for up in decls.above(id).into_iter().filter(|up| !told.contains(up)) {
+            if decls[up].jvm.kind != JvmKind::Interface {
+                continue;
+            }
+            for (i, m) in decls[up].methods.iter().enumerate() {
+                let params = m.func.map_or(0, |f| f.params.len());
+                if methods.contains(&(m.java, params))
+                    && decls.implementation(id, m.group) == Some((up, i))
+                {
+                    let reason = format!(
+                        "the default {} of {}, which {} has from {class}",
+                        m.signature, decls[up].name, decls[id].name
+                    );
+                    found.push(at(decls, id, decls[id].line(), reason));
+                }
+            }
         }
     }
     found
