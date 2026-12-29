@@ -1599,8 +1599,8 @@ impl Gen<'_> {
             let line = change.line;
             let same = found.iter_mut().find(|(first, _)| {
                 let key = |c: &ir::CopyChange| (c.of_object, c.by_interface);
-                (&first.from, &first.values, key(first))
-                    == (&change.from, &change.values, key(change))
+                (&first.from, &first.values, &first.of_params, key(first))
+                    == (&change.from, &change.values, &change.of_params, key(change))
             });
             match same {
                 Some((_, lines)) if lines.contains(&line) => {}
@@ -1637,6 +1637,17 @@ impl Gen<'_> {
                 } else {
                     "`get_mut(..)`, `iter_mut()` or `&mut` on the field of that object that holds the value".into()
                 });
+            }
+            for param in change.of_params.iter().take(COPY_VALUES) {
+                let param = escape_controls(param);
+                places.push(format!("what `{from}` is given as `{param}`"));
+                ways.push(format!(
+                    "`get_mut(..)`, `iter_mut()` or `&mut` on the argument for `{param}`"
+                ));
+            }
+            if let Some(more @ 1..) = change.of_params.len().checked_sub(COPY_VALUES) {
+                places.push(format!("{more} more arguments"));
+                ways.push(format!("the {more} more the same way"));
             }
             format!(
                 "`{from}` gives a copy here ({}); in the original the change stays in {}, as long as the value is still in there. Change it in its place ({}), not in what `{from}` gives.",

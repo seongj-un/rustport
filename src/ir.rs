@@ -307,6 +307,9 @@ pub struct CopyChange {
     pub values: Vec<ConstRef>,
     /// It is a part of the object that `from` was called on.
     pub of_object: bool,
+    /// The parameters of `from` whose argument it is, or is a part of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub of_params: Vec<String>,
     /// `from` was called through an interface that is a trait in Rust
     /// ([`Interface::objects`]), which shows no field of the object.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
