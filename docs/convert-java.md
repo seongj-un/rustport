@@ -25,6 +25,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 파일 하나가 모듈 하나입니다. 모든 파일에 공통인 앞 폴더는 뺍니다(`tabbook/Line.java`는 `line`). `Main.java`는 `main_java`입니다.
 - 타입은 자기 이름입니다. 안쪽 클래스 `Main.Row`는 `Row`이고, 같은 이름이 있으면 `Row2`입니다. 나머지는 snake_case입니다.
 - Rust의 예약어는 `r#match`로, `self`와 `crate`처럼 그것도 안 되는 것은 `self_`로 씁니다. 규칙이나 Rust가 모든 타입에 주는 메서드의 이름(`clone`, `into`, `new`, `from`, `class_init` 등, `naming.rs`의 `OWN_METHODS`)도 뒤에 `_`를 붙입니다.
+- `rt_`로 시작하게 되는 이름은 앞에 `n_`을 붙입니다(`rtWrite(String)`은 `n_rt_write_string`, 필드 `rtLevel`은 `n_rt_level`). `rt_`는 런타임에서 파일을 바꾸는 함수의 이름입니다(아래 "파일 권한"). `RtOpen.java`의 모듈은 `rt_open_java`입니다.
 - 이름이 같은 메서드가 둘 이상이면 **모두** 매개변수 타입을 붙입니다(`add(int)`는 `add_int`, `add(Object)`는 `add_object`). 하나라도 원래 이름을 남기면, `remove(int)`와 `remove(Integer)`처럼 Rust에서 인자 타입이 같은 둘 중 틀린 것을 불러도 컴파일되기 때문입니다. 재정의한 메서드는 언제나 같은 이름입니다. 생성자는 `new`이고 여럿이면 `new_int_int`입니다.
 
 ### 타입
@@ -91,7 +92,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 ### 모델이 채울 자리
 
-본문은 `todo!()`이고, 자리마다 원문과 시그니처가 있습니다. 원문에 보이지 않는 사실만 문장으로 붙입니다: 어떤 예외가 `Err`로 나가는지와 그 까닭, 어떤 예외가 그 자리에서 프로그램을 끝내는지, 제네릭 코드에서 null을 어떻게 묻는지(`jvm::Object::is_null(&x)`), 만들고 있는 객체의 생성자를 어느 이름으로 부르는지, Java에서는 이름이 하나인데 런타임에서는 둘인 것(`list.remove(i)`는 `remove_at(i)`, `list.remove(x)`는 `remove(&x)`, `orElse(null)`은 `into_option()`, `writer.write(text)`는 `write_text(text)`), 이름이 다른 것(`new FileReader(name)`은 `jvm::FileReader::open(name)?`, `file.length()`는 `file_length()`).
+본문은 `todo!()`이고, 자리마다 원문과 시그니처가 있습니다. 원문에 보이지 않는 사실만 문장으로 붙입니다: 어떤 예외가 `Err`로 나가는지와 그 까닭, 어떤 예외가 그 자리에서 프로그램을 끝내는지, 제네릭 코드에서 null을 어떻게 묻는지(`jvm::Object::is_null(&x)`), 만들고 있는 객체의 생성자를 어느 이름으로 부르는지, Java에서는 이름이 하나인데 런타임에서는 둘인 것(`list.remove(i)`는 `remove_at(i)`, `list.remove(x)`는 `remove(&x)`, `orElse(null)`은 `into_option()`, `writer.write(text)`는 `write_text(text)`), 이름이 다른 것(`new FileReader(name)`은 `jvm::FileReader::open(name)?`, `file.length()`는 `file_length()`, `new FileWriter(name)`은 `jvm::FileWriter::rt_open(name)?`).
 
 ## 범위 밖
 
@@ -104,7 +105,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 위에 프로그램의 타입이 한 줄로 25개를 넘는 타입. 타입마다 아래의 모든 타입을 담는 enum과 위의 모든 타입으로 가는 변환을 쓰므로 뼈대가 깊이의 세제곱으로 커집니다(200단이면 139 MB).
 - 런타임에 없거나 규칙의 이름표에 아직 넣지 않은 JDK 멤버와 타입(지금은 스트림과 수집기, 줄을 스트림으로 주는 `Files.lines`와 `BufferedReader.lines()`): `the JVM runtime has no java.lang.Math.sin(double)`.
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
-  - 이름이 같고 인자의 타입만 다른 것은 표에 하나씩 적습니다(`write(int)`는 `write`, `write(String)`은 `write_text`, `write(byte[])`는 `write_bytes`). 적지 않은 것은 이름만으로 찾습니다.
+  - 이름이 같고 인자의 타입만 다른 것은 표에 하나씩 적습니다(`write(int)`는 `write`, `write(String)`은 `write_text`, `write(byte[])`는 `write_bytes`). 적지 않은 것은 이름만으로 찾습니다. 파일이나 폴더를 만드는 멤버는 함수의 이름이 `rt_`로 시작해서 모두 적습니다.
   - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
 - `Locale.ROOT`, `US`, `ENGLISH`가 아닌 로캘. 이 셋은 `printf`와 `format`의 결과가 로캘이 없을 때와 같아서 규칙이 빼고, 다른 로캘(`Locale.GERMANY`, `Locale.getDefault()`, 매개변수로 받은 `Locale`)은 소수점과 자릿점이 달라질 수 있어 멈춥니다. 문자 집합도 `StandardCharsets.UTF_8`만 받습니다.
 - 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴의 값을 모르면 프런트엔드가 `regular expression outside the v1 range`로 멈춥니다.
@@ -138,6 +139,19 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 다른 언어와 같은 원칙입니다([convert.md](convert.md)의 파일 권한). Java가 파일을 만드는 호출은 권한 인자가 없어 언제나 0666, 폴더는 0777이고 프로그램의 상한도 그것입니다. 생성자와 초기값 안의 호출, 메서드 참조(`File::mkdirs`)도 셉니다.
 
 `fn main()`의 첫 문장이 상한을 런타임에 알립니다(`jvm::seal_mode_caps(Some(0o666), Some(0o0))`). 원본에 폴더를 만드는 호출(`File.mkdir`, `mkdirs`, `Files.createDirectory`, `createDirectories`)이 없으면 폴더의 상한은 0이고, 파일을 만드는 호출이 없으면 파일의 상한이 0입니다. 상한을 넘는 것은 만들기 바로 앞에서 `SecurityException`으로 멈추고, 상한을 알리기 전에는 아무것도 만들지 못합니다. 그런 호출이 있는데 어느 코드에 있는지 프런트엔드가 적지 않았으면 변환을 멈춥니다(`a folder that java.io.File.mkdir() makes in code the front end does not name`).
+
+파일이나 폴더를 만들거나 쓰려고 파일을 여는 런타임 함수는 다른 언어처럼 공개 함수이고 이름이 `rt_`로 시작합니다. 목록은 `RUNTIME_JVM_WRITES`이고, 시험 `runtime_functions_that_change_files_are_the_listed_rt_names`가 다른 런타임과 함께 확인합니다.
+
+| Java | 런타임 |
+|---|---|
+| `new FileOutputStream(name)`, `new FileWriter(name)`, `new PrintWriter(name)` | `jvm::FileOutputStream::rt_open(name)?`, `jvm::FileWriter::rt_open(name)?`, `jvm::PrintWriter::rt_open(name)?` |
+| `new FileOutputStream(name, append)`, `new FileWriter(name, append)` | `jvm::FileOutputStream::rt_open_with(name, append)?`, `jvm::FileWriter::rt_open_with(name, append)?` |
+| `File`의 `createNewFile`, `mkdir`, `mkdirs` | `rt_create_new_file()?`, `rt_mkdir()`, `rt_mkdirs()` |
+| `Files.write`(바이트, 줄들), `Files.writeString` | `jvm::files::rt_write`, `rt_write_lines`, `rt_write_string` |
+| `Files.newBufferedWriter` | `jvm::files::rt_new_buffered_writer` |
+| `Files.createFile`, `createDirectory`, `createDirectories` | `jvm::files::rt_create_file`, `rt_create_directory`, `rt_create_directories` |
+
+이미 열린 스트림에 쓰는 것(`write_text`, `println`, `flush`, `close`)은 이름이 그대로입니다. 읽으려고 여는 것도 그대로입니다(`jvm::FileReader::open(name)?`). 지우기, 이름 바꾸기, 복사는 아직 받지 않아 변환이 멈춥니다.
 
 ## 시험
 
