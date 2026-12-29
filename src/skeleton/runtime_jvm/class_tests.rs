@@ -46,7 +46,7 @@ fn a_static_field_without_a_value_stops_the_program() {
         stopped(|| {
             field.get();
         }),
-        "a static field read before it has its first value is outside rustport's JVM runtime"
+        "a field read before it has its first value is outside rustport's JVM runtime"
     );
     field.set(3);
     assert_eq!(field.get(), 3);

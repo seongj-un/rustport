@@ -55,7 +55,7 @@ cargo build --locked
 
 ## Make the change
 
-- Branch from `staging` and open the pull request against `staging`. `main` only receives a `staging` that has passed its checks.
+- Branch from `staging` and open the pull request against `staging`. `main` only receives a `staging` that has passed its checks. [CLAUDE.md](CLAUDE.md) has the rules for merging (in Korean).
 - Keep one topic per pull request.
 - Add a test that fails without your change. For a bug, that is usually the smallest program that showed it.
 - Update the document in `docs/` when the behavior it describes changes. The documents are in Korean. If you do not write Korean, describe the change in the pull request and we will update the document.
