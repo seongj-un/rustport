@@ -40,10 +40,12 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 | `T[]` | `jvm::Array<T>` |
 | JDK의 클래스 | 런타임의 같은 이름. `ArrayList<T>`와 `List<T>`는 둘 다 `jvm::List<T>` |
 | `java.util.function`의 인터페이스 | `jvm::Func0`, `Func1`, `Func2` |
+| `java.util.stream`의 스트림과 `Collector` | `jvm::Stream<'static, T>`, `jvm::IntStream<'static>`, `jvm::Collector<'static, T, R>` |
 | 예외 | `jvm::Throwable` |
 
 - null이 올 수 있는 자리만 `Option<T>`입니다. IR의 `jvm_nullable`이 정하고, 없으면 `T`입니다.
 - 인자는 `Copy`이면 값, 아니면 `&T`입니다. 생성자의 인자는 담아 두는 것이라 값입니다. 돌려주는 것은 값입니다.
+- 매개변수, 반환값, 필드의 스트림은 `'static`이라 클로저가 쓰는 것을 가져야 합니다(`move`와 `clone()`). 한 함수 안에서만 쓰는 스트림의 클로저는 둘레의 변수를 빌려도 됩니다.
 - 예외가 밖으로 나갈 수 있는 함수(IR의 `raises`)는 `Result<T, jvm::Throwable>`을 돌려줍니다. 프로그램의 어떤 코드도 잡지 않는 것(`traps`)뿐이면 `T`를 그대로 돌려주고, 본문이 그 자리에서 `.or_throw()`로 끝냅니다.
 - 제네릭의 매개변수는 `T: jvm::Object`입니다. 타입 인자에 null이 올 수 있으면 그 자리가 `Option`입니다(`Maker<Option<jvm::JString>>`). 이때 제네릭 타입의 `T?`는 `Option` 안의 `Option`이 되는데, 런타임의 `equals`, `is_null`, 글로 바꾸기는 둘을 같은 null로 봅니다.
 
@@ -93,6 +95,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 본문은 `todo!()`이고, 자리마다 원문과 시그니처가 있습니다. 원문에 보이지 않는 사실만 문장으로 붙입니다: 어떤 예외가 `Err`로 나가는지와 그 까닭, 어떤 예외가 그 자리에서 프로그램을 끝내는지, 제네릭 코드에서 null을 어떻게 묻는지(`jvm::Object::is_null(&x)`), 만들고 있는 객체의 생성자를 어느 이름으로 부르는지, Java에서는 이름이 하나인데 런타임에서는 둘인 것(`list.remove(i)`는 `remove_at(i)`, `list.remove(x)`는 `remove(&x)`, `orElse(null)`은 `into_option()`).
 
+스트림을 쓰는 자리에는 클로저와 끝 연산이 `Result`를 주는 것, 주고받는 스트림의 클로저가 `move`여야 하는 것, 배열의 스트림을 만드는 함수(`jvm::arrays::int_stream(&a)`)를 적습니다(`streams.rs`).
+
 ## 범위 밖
 
 멈출 때 적는 이유와 함께 봅니다.
@@ -102,11 +106,16 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 멈추는 것: 리터럴과 주석 밖의 이스케이프(`spl\u0069t`), 따옴표·역슬래시·줄바꿈이 되는 이스케이프(주석 안도), 주석을 끝내는 이스케이프(`\u002a/`), 8진 이스케이프를 잇는 이스케이프(`"\1\u0032"`), 이름 속의 보이지 않는 글자(U+200D 등)
   - 글자 하나를 나타낼 뿐인 것(`"\uAC00"`, `"\u001b[0m"`)과 이스케이프가 아닌 것(`"\\u0022"`)은 그대로 받습니다.
 - 위에 프로그램의 타입이 한 줄로 25개를 넘는 타입. 타입마다 아래의 모든 타입을 담는 enum과 위의 모든 타입으로 가는 변환을 쓰므로 뼈대가 깊이의 세제곱으로 커집니다(200단이면 139 MB).
-- 런타임에 아직 없는 JDK 멤버와 타입(지금은 스트림과 파일): `the JVM runtime has no java.lang.Math.sin(double)`.
+- 런타임에 아직 없는 JDK 멤버와 타입(지금은 파일): `the JVM runtime has no java.lang.Math.sin(double)`.
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
   - `Math.sin`, `cos`, `tan`, `exp`, `log`처럼 마지막 비트까지 같다고 할 수 없는 것은 런타임에 두지 않으므로 여기서 멈춥니다.
 - 정규식이 필요한 `split`: `the JVM runtime has no String.split with the pattern "\\s+"`. 글자 그대로인 패턴(`","`, `"\\|"`, `"[.]"`)만 됩니다. 패턴의 값을 모르면 프런트엔드가 `regular expression outside the v1 range`로 멈춥니다.
 - 실행마다 달라지는 값: 씨앗 없는 `new Random()`, `Math.random()`, 지금 시각. 출력이 실행마다 달라 똑같이 실행되는지 확인할 수 없습니다. 씨앗을 주거나(`new Random(42L)`) 인자로 받게 고치면 됩니다.
+- 스트림
+  - 변환 전에 멈추는 것: `parallel()`과 `parallelStream()`, 허용 목록에 없는 멤버(`Collectors.teeing`, `mapMulti`, `Stream.builder`, `onClose`).
+  - 순서가 실행마다 달라지는 원천(`Set.of(1, 2).stream()`)에서 그 순서가 드러나는 것. 끝 연산이 순서와 상관없어도(`count`, `sum`, `sorted`) 스트림에 준 함수가 출력하거나, 함수 밖의 변수·필드·배열·컬렉션·`StringBuilder`를 바꾸거나, 밖의 `Iterator`나 `Random`에서 다음 값을 꺼내면 멈춥니다.
+  - 실행 중에 이유를 말하고 멈추는 것: 스트림이 도는 동안 바뀐 `LinkedList`, `TreeSet`, `TreeMap`, 비어 있지 않은 맵에 모으는 `groupingBy`, 그 맵을 다 채우기 전이나 도중에 난 예외 뒤에 쓰는 것, `Collector`끼리의 `equals`. JDK의 결과가 내부 구조에 달려 있습니다.
+  - 순서가 실행마다 달라지는 원천에서 모은 결과에 그 순서가 드러나면 실행 중에 멈춥니다: 목록과 `joining`, 원소가 둘 이상인 `LinkedHashMap`과 `LinkedHashSet`, 한 칸에 열쇠가 둘 이상이거나 표의 크기가 순서에 달린 `HashMap`(도는 순간), 직접 쓴 `equals`나 `compareTo`가 같다고 하는 두 객체 가운데 하나만 남는 것.
 - `StackOverflowError`, `OutOfMemoryError`, `VirtualMachineError`를 잡는 `catch`. Rust에서는 스택이 넘치거나 메모리가 모자라면 잡을 수 없이 끝납니다.
 - 규칙이 쓰지 못하는 것
   - JDK의 클래스를 잇는 클래스(예외와 `Object` 제외), 표에 없는 JDK 인터페이스의 구현, JDK 인터페이스를 넓히는 인터페이스
@@ -130,6 +139,12 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 스택이 넘치거나 메모리가 모자라면 Java는 `StackOverflowError`와 `OutOfMemoryError`를 던지고, 옮긴 프로그램은 그 자리에서 끝납니다. 이름을 적어 잡는 `catch`는 변환을 멈추지만, `catch (Error e)`와 `catch (Throwable t)`는 다른 오류를 잡는 데도 흔히 쓰므로 멈추지 않습니다. 이런 프로그램은 두 경우에만 다르게 끝납니다.
 
 - Java는 `o instanceof Box<?>`에서 클래스만 보고, Rust는 `Box<String>`과 `Box<Integer>`를 다른 타입으로 봅니다. `Object`에 담긴 제네릭 클래스를 다른 타입 인자로 묻거나 비교하면, 또는 제네릭 클래스가 구현한 인터페이스인지 물으면(`o instanceof Shown`) 거짓이라고 하지 않고 이유를 말하며 멈춥니다. 뼈대가 제네릭 클래스에 적는 `GENERIC`(Java 이름)으로 알아봅니다.
+
+- 순서가 실행마다 달라지는 스트림에서, 스트림에 준 함수가 부르는 프로그램의 메서드나 변수에 담긴 함수가 출력하거나 값을 바꾸는 것(`Set.of(1, 2).stream().map(this::show).count()`)과, 원소마다 다른 예외를 던지는 것은 알아보지 못합니다. 원본도 실행마다 다르게 출력하는 프로그램이고, 옮긴 프로그램은 언제나 한 순서로 돕니다. 원소의 일부만 보는 `equals`로 `distinct()`를 부른 뒤 나머지를 쓰는 것도 같습니다.
+
+- 스트림의 크기를 미리 알고 배열에 다 담을 수 없으면(2,147,483,639개부터) Java처럼 원소를 하나도 만들지 않고 던집니다: `sorted()`는 `IllegalArgumentException`, `toArray()`와 `toList()`는 `OutOfMemoryError`. 이보다 적어도 Java는 JVM의 메모리에 다 들어가지 않으면 던지지만, 옮긴 프로그램은 컴퓨터의 메모리를 씁니다.
+
+- 반복문이 중간 연산을 수만 개 이어 붙인 스트림은 돌 때 연산마다 스택을 씁니다. `map` 50,000개는 릴리스 빌드와 JDK 25에서 모두 돌고, 100,000개는 Java가 `StackOverflowError`를 던지는 자리에서 옮긴 프로그램이 끝나 버릴 수 있습니다. 디버그 빌드는 20,000개까지입니다. `Stream.concat`을 이어 붙인 것은 버릴 때도 그만큼 씁니다.
 
 ## 파일 권한
 

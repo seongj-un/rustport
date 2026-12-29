@@ -4910,6 +4910,247 @@ true"#,
     );
 }
 
+/// A stream that is a parameter, a result or a field owns its closures, and
+/// each member goes to the function for its arguments.
+#[test]
+fn a_program_with_streams_runs() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+import java.util.stream.*;
+
+record Word(String text, int line) {
+    boolean longer(int than) {
+        return text.length() > than;
+    }
+}
+
+class Shelf {
+    private final List<Word> words = new ArrayList<>();
+    private Stream<Word> left = Stream.empty();
+
+    void add(Stream<String> texts) {
+        texts.forEach(t -> words.add(new Word(t, words.size())));
+    }
+
+    Stream<Word> all() {
+        return words.stream();
+    }
+
+    Stream<String> longer(int than) {
+        return all().filter(w -> w.longer(than)).map(Word::text);
+    }
+
+    OptionalInt longest() {
+        return words.stream().mapToInt(w -> w.text().length()).max();
+    }
+
+    IntSummaryStatistics sizes() {
+        return words.stream().mapToInt(w -> w.text().length()).summaryStatistics();
+    }
+
+    static Collector<Word, ?, Map<Integer, List<String>>> bySize() {
+        return Collectors.groupingBy(w -> w.text().length(), Collectors.mapping(Word::text, Collectors.toList()));
+    }
+
+    long rest() {
+        left = words.stream().skip(1);
+        return left.count();
+    }
+}
+
+public class Main {
+    static String letters(String text) {
+        return text.chars().filter(Character::isLetter).mapToObj(c -> String.valueOf((char) c)).sorted()
+            .collect(Collectors.joining("|", "<", ">"));
+    }
+
+    static double share(int[] parts, double... more) {
+        return Arrays.stream(parts).average().orElse(-1) + DoubleStream.of(more).sum();
+    }
+
+    static IntStream odd(IntStream all) {
+        return all.filter(n -> n % 2 != 0);
+    }
+
+    static List<String> part(String[] all, int from) {
+        return Arrays.stream(all, from, all.length).toList();
+    }
+
+    public static void main(String[] args) {
+        Shelf shelf = new Shelf();
+        shelf.add(Stream.of("pear", "fig", "banana", "kiwi"));
+        System.out.println(shelf.longer(3).toList() + " " + shelf.longest() + shelf.longest().getAsInt() + " " + shelf.rest());
+        System.out.println(shelf.sizes());
+        System.out.println(shelf.all().collect(Shelf.bySize()));
+        System.out.println(letters("b-a c") + share(new int[] {1, 2, 4}, 0.5, 0.25) + odd(IntStream.rangeClosed(1, 5)).boxed().toList()
+            + part(new String[] {"x", "y", "z"}, 1));
+        try {
+            shelf.all().map(w -> w.text().charAt(w.line() + 2)).forEach(c -> System.out.print(c));
+        } catch (StringIndexOutOfBoundsException e) {
+            System.out.println("!" + e.getMessage());
+        }
+        try {
+            Stream<Word> once = shelf.all();
+            once.count();
+            once.count();
+        } catch (IllegalStateException e) {
+            System.out.println(e.getMessage());
+        }
+    }
+}
+"#,
+    );
+    for (id, signature) in [
+        (
+            "Shelf::add",
+            "pub fn add(&self, texts: &jvm::Stream<'static, jvm::JString>) -> Result<(), jvm::Throwable>",
+        ),
+        (
+            "Shelf::longer",
+            "pub fn longer(&self, than: i32) -> Result<jvm::Stream<'static, jvm::JString>, jvm::Throwable>",
+        ),
+        (
+            "Shelf::longest",
+            "pub fn longest(&self) -> jvm::OptionalInt",
+        ),
+        (
+            "Shelf::sizes",
+            "pub fn sizes(&self) -> jvm::IntSummaryStatistics",
+        ),
+        (
+            "Shelf::by_size",
+            "pub fn by_size() -> jvm::Collector<'static, Word, jvm::Map<i32, jvm::List<jvm::JString>>>",
+        ),
+        (
+            "Main::odd",
+            "pub fn odd(all: &jvm::IntStream<'static>) -> Result<jvm::IntStream<'static>, jvm::Throwable>",
+        ),
+    ] {
+        assert_eq!(made.signature(id), signature);
+    }
+    let said = |id: &str, word: &str| made.slot(id).hints.iter().any(|h| h.contains(word));
+    for (id, word) in [
+        ("Shelf::add", "gives a `Result`"),
+        ("Shelf::add", "a clone of each handle"),
+        ("Shelf::by_size", "says the type of its parameter"),
+        ("Main::letters", "`c as u16`"),
+        ("Main::share", "`int_stream(&a)`"),
+    ] {
+        assert!(said(id, word), "{id}: {:?}", made.slot(id).hints);
+    }
+    // Only what the source of the method shows.
+    assert!(!said("Shelf::sizes", "clone") && !said("Main::share", "u16"));
+    let printed = made.runs(&[
+        (
+            "Main::letters",
+            r#"text.chars()
+    .filter(|c| Ok(jvm::character::is_letter(c)))
+    .map_to_obj(|c| Ok(jvm::string_of(&(c as u16))))
+    .sorted()
+    .collect(&jvm::collectors::joining_between("|", "<", ">"))
+    .or_throw()"#,
+        ),
+        (
+            "Main::share",
+            r#"Ok(jvm::arrays::int_stream(parts).average()?.or_else(-1.0) + jvm::arrays::double_stream(more).sum()?)"#,
+        ),
+        (
+            "Main::odd",
+            r#"Ok(all.filter(|n| Ok(n % 2 != 0)))"#,
+        ),
+        (
+            "Main::part",
+            r#"jvm::arrays::stream_range(all, from, all.length()).or_throw().to_list().or_throw()"#,
+        ),
+        (
+            "Main::main",
+            r#"let shelf = Shelf::new()?;
+shelf.add(&jvm::Stream::of(["pear", "fig", "banana", "kiwi"].map(jvm::JString::from)))?;
+jvm::system::out_println(&jvm::concat!(shelf.longer(3)?.to_list()?, " ", shelf.longest(), shelf.longest().get_as_int()?, " ", shelf.rest()?));
+jvm::system::out_println(&shelf.sizes());
+jvm::system::out_println(&shelf.all().collect(&Shelf::by_size())?);
+let odd = Main::odd(&jvm::IntStream::range_closed(1, 5))?.boxed().to_list()?;
+jvm::system::out_println(&jvm::concat!(
+    Main::letters(&"b-a c".into()),
+    Main::share(&jvm::Array::of([1, 2, 4]), &jvm::Array::of([0.5, 0.25]))?,
+    odd,
+    Main::part(&jvm::Array::of(["x", "y", "z"].map(jvm::JString::from)), 1)
+));
+let printed = jvm::attempt(|| {
+    shelf.all().map(|w| w.text().char_at(w.line() + 2)).for_each(|c| {
+        jvm::system::out_print(&c);
+        Ok(())
+    })
+});
+if let Err(e) = printed {
+    jvm::system::out_println(&jvm::concat!("!", e.get_message()));
+}
+let twice = jvm::attempt(|| {
+    let once = shelf.all();
+    once.count()?;
+    once.count()
+});
+if let Err(e) = twice {
+    jvm::system::out_println(&e.get_message());
+}
+Ok(())"#,
+        ),
+        ("Word::longer", r#"self.text.length() > than"#),
+        ("Shelf::all", r#"self.words.stream()"#),
+        (
+            "Shelf::new",
+            r#"Ok(Shelf(Rc::new(ShelfFields {
+    words: jvm::ArrayList::new(),
+    left: jvm::Field::new(jvm::Stream::empty()),
+})))"#,
+        ),
+        (
+            "Shelf::add",
+            r#"let words = self.words.clone();
+texts.for_each(|t| {
+    words.add(Word::new(t, words.size()));
+    Ok(())
+})"#,
+        ),
+        (
+            "Shelf::longer",
+            r#"Ok(self.all().filter(move |w| Ok(w.longer(than))).map(|w| Ok(w.text())))"#,
+        ),
+        (
+            "Shelf::longest",
+            r#"self.words.stream().map_to_int(|w| Ok(w.text().length())).max().or_throw()"#,
+        ),
+        (
+            "Shelf::sizes",
+            r#"self.words.stream().map_to_int(|w| Ok(w.text().length())).summary_statistics().or_throw()"#,
+        ),
+        (
+            "Shelf::by_size",
+            r#"jvm::collectors::grouping_by_with(
+    |w: Word| Ok(w.text().length()),
+    &jvm::collectors::mapping(|w: Word| Ok(w.text()), &jvm::collectors::to_list()),
+)"#,
+        ),
+        (
+            "Shelf::rest",
+            r#"let left = self.words.stream().skip(1)?;
+self.left.set(left.clone());
+left.count()"#,
+        ),
+    ]);
+    assert_eq!(
+        printed,
+        "[pear, banana, kiwi] OptionalInt[6]6 3
+IntSummaryStatistics{count=4, sum=17, min=3, average=4.250000, max=6}
+{3=[fig], 4=[pear, kiwi], 6=[banana]}
+<a|b|c>3.0833333333333335[1, 3, 5][y, z]
+a!Index 3 out of bounds for length 3
+stream has already been operated upon or closed
+"
+    );
+}
+
 /// The places of an array are empty before they are filled, so sorting it
 /// hands null to `compareTo`: `Comparable<Pair?>` is still its own type.
 #[test]
@@ -5672,12 +5913,6 @@ fn the_sample_compiles_and_tells_what_the_runtime_lacks() {
             "tabbook/BookReader.java:29: the JVM runtime has no java.nio.file.Path.of(String,String[])",
             "tabbook/BookReader.java:52: the JVM runtime has no String.split with the pattern \"\\\\s+\"",
             "tabbook/Main.java:45: the JVM runtime has no java.nio.file.Files.writeString(Path,CharSequence,OpenOption[])",
-            "tabbook/Main.java:49: the JVM runtime has no java.util.stream.Stream.filter(Predicate)",
-            "tabbook/Main.java:50: the JVM runtime has no java.util.stream.Stream.map(Function)",
-            "tabbook/Main.java:51: the JVM runtime has no java.util.stream.Collectors.joining(CharSequence)",
-            "tabbook/Main.java:51: the JVM runtime has no java.util.stream.Stream.collect(Collector)",
-            "tabbook/Tab.java:46: the JVM runtime has no java.util.stream.DoubleStream.sum()",
-            "tabbook/Tab.java:46: the JVM runtime has no java.util.stream.Stream.mapToDouble(ToDoubleFunction)",
         ]
     );
 }

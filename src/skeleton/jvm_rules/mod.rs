@@ -20,6 +20,7 @@ mod library;
 mod naming;
 mod source;
 mod statics;
+mod streams;
 mod types;
 
 use std::cell::OnceCell;
@@ -214,6 +215,7 @@ impl<'p> Gen<'p> {
 
     fn put(&mut self, id: Id, mut put: Put) {
         put.hints.extend(calls::facts(self.program, &put.source));
+        put.hints.extend(streams::facts(self.program, &put.source));
         let decl = &self.decls[id];
         let module = self.names.module(&self.decls, id).to_string();
         let slot = Slot {
