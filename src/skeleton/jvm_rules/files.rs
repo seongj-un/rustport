@@ -103,28 +103,28 @@ const FACTS: &[(&[&str], &str)] = &[
             "java.io.FileOutputStream.new(String)",
             "java.io.FileOutputStream.new(File)",
         ],
-        "`new FileOutputStream(name)` is `jvm::FileOutputStream::open(name)?`, a `jvm::OutputStream`.",
+        "`new FileOutputStream(name)` is `jvm::FileOutputStream::rt_open(name)?`, a `jvm::OutputStream`.",
     ),
     (
         &[
             "java.io.FileOutputStream.new(String,boolean)",
             "java.io.FileOutputStream.new(File,boolean)",
         ],
-        "`new FileOutputStream(name, append)` is `jvm::FileOutputStream::open_with(name, append)?`, a `jvm::OutputStream`.",
+        "`new FileOutputStream(name, append)` is `jvm::FileOutputStream::rt_open_with(name, append)?`, a `jvm::OutputStream`.",
     ),
     (
         &[
             "java.io.FileWriter.new(String)",
             "java.io.FileWriter.new(File)",
         ],
-        "`new FileWriter(name)` is `jvm::FileWriter::open(name)?`, a `jvm::Writer`.",
+        "`new FileWriter(name)` is `jvm::FileWriter::rt_open(name)?`, a `jvm::Writer`.",
     ),
     (
         &[
             "java.io.FileWriter.new(String,boolean)",
             "java.io.FileWriter.new(File,boolean)",
         ],
-        "`new FileWriter(name, append)` is `jvm::FileWriter::open_with(name, append)?`, a `jvm::Writer`.",
+        "`new FileWriter(name, append)` is `jvm::FileWriter::rt_open_with(name, append)?`, a `jvm::Writer`.",
     ),
     (
         &["java.io.BufferedWriter.new(Writer,int)"],
@@ -135,7 +135,7 @@ const FACTS: &[(&[&str], &str)] = &[
             "java.io.PrintWriter.new(String)",
             "java.io.PrintWriter.new(File)",
         ],
-        "`new PrintWriter(name)` with a `String` or a `File` is `jvm::PrintWriter::open(name)?`.",
+        "`new PrintWriter(name)` with a `String` or a `File` is `jvm::PrintWriter::rt_open(name)?`.",
     ),
     (
         &[
@@ -202,6 +202,14 @@ const FACTS: &[(&[&str], &str)] = &[
         "`length()` of a `File` is `file_length()`.",
     ),
     (
+        &["java.io.File.createNewFile()"],
+        "`createNewFile()` is `rt_create_new_file()?`.",
+    ),
+    (
+        &["java.io.File.mkdir()", "java.io.File.mkdirs()"],
+        "`mkdir()` and `mkdirs()` are `rt_mkdir()` and `rt_mkdirs()`.",
+    ),
+    (
         &[
             "java.nio.file.Path.of(String,String[])",
             "java.nio.file.Paths.get(String,String[])",
@@ -221,11 +229,40 @@ const FACTS: &[(&[&str], &str)] = &[
         "`endsWith(other)` with a `Path` is `ends_with_path(&other)`.",
     ),
     (
+        &["java.nio.file.Files.write(Path,byte[],OpenOption[])"],
+        "`Files.write` with a `byte[]` is `jvm::files::rt_write(&path, &bytes, &[..])?`.",
+    ),
+    (
         &[
             "java.nio.file.Files.write(Path,Iterable,OpenOption[])",
             "java.nio.file.Files.write(Path,Iterable,Charset,OpenOption[])",
         ],
-        "`Files.write` with lines is `jvm::files::write_lines(&path, &lines, &[..])?`.",
+        "`Files.write` with lines is `jvm::files::rt_write_lines(&path, &lines, &[..])?`.",
+    ),
+    (
+        &[
+            "java.nio.file.Files.writeString(Path,CharSequence,OpenOption[])",
+            "java.nio.file.Files.writeString(Path,CharSequence,Charset,OpenOption[])",
+        ],
+        "`Files.writeString` is `jvm::files::rt_write_string(&path, text, &[..])?`.",
+    ),
+    (
+        &[
+            "java.nio.file.Files.newBufferedWriter(Path,OpenOption[])",
+            "java.nio.file.Files.newBufferedWriter(Path,Charset,OpenOption[])",
+        ],
+        "`Files.newBufferedWriter` is `jvm::files::rt_new_buffered_writer(&path, &[..])?`.",
+    ),
+    (
+        &["java.nio.file.Files.createFile(Path,FileAttribute[])"],
+        "`Files.createFile` is `jvm::files::rt_create_file(&path)?`.",
+    ),
+    (
+        &[
+            "java.nio.file.Files.createDirectory(Path,FileAttribute[])",
+            "java.nio.file.Files.createDirectories(Path,FileAttribute[])",
+        ],
+        "`Files.createDirectory` and `Files.createDirectories` are `jvm::files::rt_create_directory(&path)?` and `jvm::files::rt_create_directories(&path)?`.",
     ),
     (
         &[

@@ -2084,16 +2084,18 @@ fn field_names_the_checks_refuse_are_renamed_and_kept_in_the_json() {
 /// and is on the list the answer check refuses; every `rt_` function is
 /// on it; and no other function calls an `rt_` function, so a function
 /// without the name cannot change files through one. For the JavaScript,
-/// Python, C and Go runtimes.
+/// Python, C, Go and JVM runtimes.
 #[test]
 fn runtime_functions_that_change_files_are_the_listed_rt_names() {
     let py: Vec<&str> = RUNTIME_PY.iter().map(|(_, text)| *text).collect();
     let go: Vec<&str> = RUNTIME_GO.iter().map(|(_, text)| *text).collect();
+    let jvm: Vec<&str> = RUNTIME_JVM.iter().map(|(_, text)| *text).collect();
     for (sources, list) in [
         (vec![RUNTIME_JS], RUNTIME_JS_WRITES),
         (py, RUNTIME_PY_WRITES),
         (vec![RUNTIME_C], RUNTIME_C_WRITES),
         (go, RUNTIME_GO_WRITES),
+        (jvm, RUNTIME_JVM_WRITES),
     ] {
         let (problems, rt) = rt_invariant(&sources);
         assert!(problems.is_empty(), "{problems:?}");
@@ -2293,9 +2295,37 @@ fn the_rt_invariant_sees_every_listed_form() {
             "pub struct F; impl F { pub fn rt_w(&self) {} pub fn a(&self) { self.rt_w() } }",
             "a calls an rt_ function",
         ),
+        (
+            "pub trait T { fn a(&self, p: &str) { let _ = std::fs::File::create(p); } }",
+            "a changes files",
+        ),
+        (
+            "pub(super) fn a(p: &str, how: &std::fs::OpenOptions) { let _ = how.open(p); }",
+            "a changes files",
+        ),
+        (
+            "macro_rules! m { () => { pub fn a(p: &str) { let _ = std::fs::create_dir(p); } }; }",
+            "macro_rules changes files",
+        ),
+        (
+            "pub fn rt_w(p: &str) {} struct F; impl F { m! { pub fn a(p: &str) { rt_w(p) } } }",
+            "m calls an rt_ function",
+        ),
     ] {
         let (problems, _) = rt_invariant(&[code]);
         assert!(problems.iter().any(|p| p == want), "{code}: {problems:?}");
+    }
+    // Of one name in two files, each function is looked at.
+    let read = "pub fn open(p: &str) { let _ = std::fs::File::open(p); }";
+    let write = "pub fn open(p: &str) { let _ = std::fs::File::create(p); }";
+    let (public, private) = ("pub fn rt_w(p: &str) {}", "fn rt_w(p: &str) {}");
+    for (files, want) in [
+        ([read, write], "open changes files"),
+        ([write, read], "open changes files"),
+        ([public, private], "rt_w is not public"),
+        ([private, public], "rt_w is not public"),
+    ] {
+        assert_eq!(rt_invariant(&files).0, [want], "{files:?}");
     }
     let (problems, rt) =
         rt_invariant(&["pub fn rt_w(p: &str) { let _ = std::fs::File::create(p); } pub fn a() {}"]);
@@ -2321,13 +2351,26 @@ fn rt_invariant(sources: &[&str]) -> (Vec<String>, BTreeSet<String>) {
         }
         fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
             let public = matches!(f.vis, syn::Visibility::Public(_));
-            let body = f.block.to_token_stream().to_string();
-            self.0.push((f.sig.ident.to_string(), public, body));
+            self.add(public, &f.sig, Some(&f.block));
         }
         fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
             let public = matches!(f.vis, syn::Visibility::Public(_));
-            let body = f.block.to_token_stream().to_string();
-            self.0.push((f.sig.ident.to_string(), public, body));
+            self.add(public, &f.sig, Some(&f.block));
+        }
+        fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
+            self.add(true, &f.sig, f.default.as_ref());
+        }
+        /// One outside a function, which may define some.
+        fn visit_macro(&mut self, m: &'ast syn::Macro) {
+            let name = m.path.to_token_stream().to_string();
+            self.0.push((name, false, m.tokens.to_string()));
+        }
+    }
+    impl Fns {
+        /// With the parameters: one that takes `OpenOptions` opens a file.
+        fn add(&mut self, public: bool, sig: &syn::Signature, body: Option<&syn::Block>) {
+            let text = quote::quote!(#sig #body).to_string();
+            self.0.push((sig.ident.to_string(), public, text));
         }
     }
     const CHANGES: &[&str] = &[
