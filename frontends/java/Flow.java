@@ -113,6 +113,8 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
     final Map<Tree, Refused> refusedAt = new IdentityHashMap<>();
     /** The node of the collection a call would change. */
     final Map<Tree, Integer> changedCollection = new IdentityHashMap<>();
+    /** Where a comparator that may fail goes to a collection, with a node that has NULL when it does: it is used later. */
+    final Map<Tree, Integer> keptOrder = new IdentityHashMap<>();
     /** Casts that may fail. */
     final Set<Tree> castMayFail = Collections.newSetFromMap(new IdentityHashMap<>());
     final List<Sink> sinks = new ArrayList<>();
@@ -151,6 +153,9 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         for (Source.Unit each : project.source.units) {
             unit = each;
             scan(each.tree(), null);
+        }
+        if (!shapes.places.close()) {
+            project.source.report.unsupported(project.source.units.get(0).file(), "too many values in containers that have several types");
         }
         uses.finish();
     }
@@ -460,7 +465,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         }
         Refused refused = refusedAt.computeIfAbsent(site, s -> new Refused(graph.node(), graph.node()));
         graph.edge(shapes.wholeNode(shape), refused.value(), Graph.NULL);
-        graph.edge(collection.node(), refused.collection(), Graph.REFUSES);
+        graph.edge(shapes.wholeNode(collection), refused.collection(), Graph.REFUSES);
     }
 
     /** A boxed value goes where a primitive one is expected. */
@@ -1036,7 +1041,11 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
 
     private Shapes.Shape variable(ExpressionTree tree, VariableElement variable, Shapes.Env env) {
         if (!project.isProject(variable)) {
-            return variable.getKind() == ElementKind.ENUM_CONSTANT ? declared(variable) : shapes.fresh(type(tree));
+            Shapes.Shape shape = variable.getKind() == ElementKind.ENUM_CONSTANT ? declared(variable) : shapes.fresh(type(tree));
+            if (variable.getSimpleName().contentEquals("CASE_INSENSITIVE_ORDER")) {
+                graph.mark(shape.node(), Graph.REFUSES);
+            }
+            return shape;
         }
         if (variable.getKind().isField() && variable.getModifiers().contains(Modifier.STATIC)) {
             starts(Project.owner(variable));
@@ -1451,7 +1460,14 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         TypeElement type = shapes.element(made);
         isInside(made, type, around);
         if (tree.getClassBody() != null) {
-            anonymous(tree, constructor, args, trees, type);
+            if (around != null) {
+                args.add(0, around);
+                trees.add(0, tree.getEnclosingExpression());
+            }
+            // The class has a constructor of its own, whose code gives all of them to the one above.
+            pass(constructor, args, trees, null, tree, this::declared);
+            known.forgetFields();
+            scan(tree.getClassBody(), null);
             made(made, project.type(type));
             return made;
         }
@@ -1481,29 +1497,6 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         for (int i = 0; above != null && i < Math.min(above.args().length, made.args().length - own); i++) {
             shapes.unify(made.args()[own + i], above.args()[i]);
         }
-    }
-
-    /** The arguments go to the constructor of the class above, through the one of the class. */
-    private void anonymous(NewClassTree tree, ExecutableElement constructor, List<Shapes.Shape> args, List<ExpressionTree> trees,
-            TypeElement type) {
-        TypeElement above = Project.element(type.getSuperclass());
-        for (Project.MethodInfo info : project.type(type).methods) {
-            if (info.isConstructor() && info.element.getParameters().size() == args.size()) {
-                pass(info.element, args, trees, null, tree, this::declared);
-            }
-        }
-        if (project.type(above) != null) {
-            for (Project.MethodInfo info : project.type(above).methods) {
-                if (info.isConstructor() && info.element.getParameters().size() == args.size()
-                        && project.types.isSubsignature((ExecutableType) project.types.erasure(info.element.asType()),
-                                (ExecutableType) project.types.erasure(constructor.asType()))) {
-                    Shapes.Env env = methodEnv(info.element, null, args, envOf(self(type), above));
-                    pass(info.element, args, trees, env, tree, param -> shapes.write(declared(param), env));
-                }
-            }
-        }
-        known.forgetFields();
-        scan(tree.getClassBody(), null);
     }
 
     // Functions as values.

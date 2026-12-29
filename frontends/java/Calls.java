@@ -857,6 +857,14 @@ final class Calls extends TreePathScanner<Void, Void> {
         }
         given(at, called, args, onType);
         refused(at);
+        if (name.equals("sorted")) {
+            // It is sorted where the stream ends, which may be in other code.
+            later(streams, at, flow.nullAt.get(at));
+            Flow.Refused refused = flow.refusedAt.get(at);
+            if (refused != null) {
+                streams.needs(null, named("NullPointerException"), refused.value(), refused.collection(), line(at));
+            }
+        }
     }
 
     /** A null for a collection that fails on one. */
@@ -864,6 +872,12 @@ final class Calls extends TreePathScanner<Void, Void> {
         Flow.Refused refused = flow.refusedAt.get(at);
         if (refused != null) {
             current.needs(handler, named("NullPointerException"), refused.value(), refused.collection(), line(at));
+        }
+    }
+
+    private void later(CallGraph.Unit unit, Tree at, Integer node) {
+        if (node != null) {
+            unit.needs(null, named("NullPointerException"), node, Graph.NONE, line(at));
         }
     }
 
@@ -1003,5 +1017,12 @@ final class Calls extends TreePathScanner<Void, Void> {
         gets(at, constructor, args);
         // A sorted collection keeps the comparator it gets.
         given(at, constructor, args, null);
+        refused(at);
+        Integer kept = flow.keptOrder.get(at);
+        if (kept != null) {
+            // It fails where the collection uses it, which may be in other code.
+            current.needs(handler, named("NullPointerException"), kept, Graph.NONE, line(at));
+            later(choice(callbacks.method("java.util.Comparator.compare")), at, kept);
+        }
     }
 }
