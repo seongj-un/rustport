@@ -5921,6 +5921,24 @@ fn what_cannot_be_written_stops_with_its_place() {
             &format!("Main.java:8: {longer}"),
         ],
     );
+    // A function can get any array. The one that makes an array has the same
+    // name, so it stops in a program that has the other too.
+    stops(
+        r#"    static void of(java.util.List<String> l) {
+        java.util.function.Function<String[], String[]> a = l::toArray;
+        java.util.function.BiFunction<java.util.List<String>, String[], String[]> b = java.util.List::<String>toArray;
+        java.util.function.Supplier<Object[]> c = l::toArray;
+    }"#,
+        &[
+            &format!("Main.java:3: {longer}"),
+            &format!("Main.java:4: {longer}"),
+            &format!("Main.java:5: {longer}"),
+        ],
+    );
+    stops(
+        "    static java.util.function.Supplier<Object[]> of(java.util.List<String> l) { return l::toArray; }\n    static java.util.function.Function<java.util.function.IntFunction<String[]>, String[]> to(java.util.List<String> l) { return l::toArray; }",
+        &[],
+    );
     // Once, from the class that it is in.
     stops(
         "    static class In {\n        void of(java.util.List<String> list, String[] there) { list.toArray(there); }\n    }",

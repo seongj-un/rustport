@@ -689,6 +689,7 @@ fn gives_objects(member: &str) -> bool {
 /// array is new and no longer than the collection in `new T[0]`, `new T[] {}`
 /// and `list.toArray(new T[list.size()])`, also where one of the two has a
 /// `this.` before it. `fields` are those of the type that `tokens` are of.
+/// Nothing says which array `list::toArray` gets.
 fn filled_arrays(tokens: &[Token], fields: &BTreeSet<&str>) -> Vec<u32> {
     let mut found = Vec::new();
     let hidden = OnceCell::new();
@@ -697,13 +698,18 @@ fn filled_arrays(tokens: &[Token], fields: &BTreeSet<&str>) -> Vec<u32> {
             .get_or_init(|| hidden_fields(tokens, fields))
             .contains(name)
     };
-    for (at, call) in tokens.windows(2).enumerate() {
-        if !(call[0].is("toArray") && call[1].is("(")) {
-            continue;
-        }
-        let Some(of) = called_on(&tokens[..at]) else {
+    for (at, name) in tokens.iter().enumerate().filter(|(_, t)| t.is("toArray")) {
+        let Some(dot) = before_type_args(&tokens[..at]) else {
             continue;
         };
+        if tokens[dot].is("::") {
+            found.push(name.line);
+            continue;
+        }
+        if !(tokens[dot].is(".") && tokens.get(at + 1).is_some_and(|t| t.is("("))) {
+            continue;
+        }
+        let of = &tokens[..dot];
         let args = &tokens[at + 2..];
         let end = closing(args);
         let args = &args[..end];
@@ -711,24 +717,23 @@ fn filled_arrays(tokens: &[Token], fields: &BTreeSet<&str>) -> Vec<u32> {
         if args.is_empty() || makes || is_small(args, of, &is_field) {
             continue;
         }
-        found.push(call[0].line);
+        found.push(name.line);
     }
     found
 }
 
-/// The tokens up to the `.` that `before`, the ones before the name of a
+/// Where the `.` or `::` is that `before`, the tokens before the name of a
 /// method, end with: also in `list.<String>toArray(..)`.
-fn called_on<'t, 'p>(before: &'t [Token<'p>]) -> Option<&'t [Token<'p>]> {
+fn before_type_args(before: &[Token]) -> Option<usize> {
     let mut depth = 0;
-    let end = before.iter().rposition(|t| {
+    before.iter().rposition(|t| {
         match t.text {
             ">" => depth += 1,
             "<" => depth -= 1,
             _ => return depth == 0,
         }
         false
-    })?;
-    before[end].is(".").then(|| &before[..end])
+    })
 }
 
 /// The names that are not always the field of that name: a variable of a
