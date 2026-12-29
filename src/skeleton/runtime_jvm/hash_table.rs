@@ -14,9 +14,11 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::collection::Action;
+use super::collector::stop_for_order;
 use super::entry::Pair;
 use super::exceptions::{concurrent_modification, illegal_state, no_such_element};
 use super::hash_trees::{LIST_MAX, Trees};
+use super::map::{Came, Unfilled};
 use super::object::same_or_equal;
 use super::pipeline::{Source, Varied};
 use super::red_black::NONE;
@@ -74,6 +76,7 @@ pub(super) struct HashTable<K, V> {
     at_work: Cell<u32>,
     gone: RefCell<Vec<u32>>,
     times_grown: Cell<u32>,
+    unfilled: Unfilled,
 }
 
 /// The next power of two, at least 1.
@@ -106,6 +109,7 @@ impl<K: Object, V: Object> HashTable<K, V> {
             at_work: Cell::default(),
             gone: RefCell::default(),
             times_grown: Cell::default(),
+            unfilled: Unfilled::default(),
         }
     }
 
@@ -168,16 +172,30 @@ impl<K: Object, V: Object> HashTable<K, V> {
         }
     }
 
-    /// Takes the entries of `other`, which is [`HashTable::like`] this one,
-    /// each in its place. `value` gives the new values in the order of a
-    /// walk. This one had `changes` when `other` was made.
+    /// An empty table that puts its entries where this one would, which
+    /// waits for them.
+    pub(super) fn start_filling<W: Object>(&self) -> HashTable<K, W> {
+        if self.at_work.get() > 0 {
+            unsupported("a groupingBy into a map that a forEach goes over");
+        }
+        let like = self.like();
+        self.unfilled.start();
+        like
+    }
+
+    /// Takes the entries of `other`, which came from
+    /// [`HashTable::start_filling`], each in its place. `value` gives the new
+    /// values in the order of a walk.
     pub(super) fn take_all_of<W: Object>(
         &self,
         other: &HashTable<K, W>,
-        changes: u32,
+        came: Came,
         value: &mut dyn FnMut(W) -> Result<V, Throwable>,
     ) -> Result<(), Throwable> {
-        let all = match self.order {
+        if self.order != Order::Bins && other.len() > 1 && came != Came::InOrder {
+            stop_for_order();
+        }
+        let all: Vec<u32> = match self.order {
             Order::Bins => {
                 let bins = other.bins.borrow().clone().into_iter();
                 bins.flat_map(|first| other.list(first)).collect()
@@ -186,18 +204,20 @@ impl<K: Object, V: Object> HashTable<K, V> {
         };
         let mut nodes = Vec::new();
         nodes.resize_with(other.nodes.borrow().len(), || None);
-        for at in all {
+        for &at in &all {
             nodes[at as usize] = Some(Node {
                 hash: other.hash_at(at),
                 next: other.next(at),
                 pair: Pair::new(other.key(at), value(other.value(at))?),
             });
         }
-        if self.changes() != changes {
-            unsupported("a map that is changed while a groupingBy fills it");
-        }
+        self.unfilled.end();
+        let shows_the_last =
+            came == Came::InAnyOrder { again: true } && self.may_be_smaller_with(all.len());
         self.changed();
         self.nodes.replace(nodes);
+        // What was removed from this one left places that are taken now.
+        self.free.take();
         self.bins.replace(other.bins.take());
         self.trees.become_those_of(&other.trees);
         self.links.replace(other.links.take());
@@ -205,7 +225,30 @@ impl<K: Object, V: Object> HashTable<K, V> {
         self.size.set(other.len());
         self.limit.set(other.limit.get());
         self.order_varies.set(other.order_varies.get());
+        if came != Came::InOrder {
+            self.came_in_any_order(&all);
+        }
+        if shows_the_last {
+            self.order_varies.set(true);
+        }
         Ok(())
+    }
+
+    /// Whether the size that this empty table gets with `count` entries of
+    /// `computeIfAbsent` depends on when the last new one comes: the table
+    /// does not grow for that one, but for any call after it.
+    fn may_be_smaller_with(&self, count: usize) -> bool {
+        let table = self.like::<()>();
+        table.make_room();
+        while count as i64 > i64::from(table.limit.get()) + 1 {
+            let limit = table.limit.get();
+            table.grow();
+            if table.limit.get() <= limit {
+                // It grows for one call after the other.
+                return true;
+            }
+        }
+        count as i64 > i64::from(table.limit.get())
     }
 
     /// The entries in the order in which they came or were used.
@@ -217,14 +260,17 @@ impl<K: Object, V: Object> HashTable<K, V> {
     }
 
     pub(super) fn len(&self) -> usize {
+        self.unfilled.check();
         self.size.get()
     }
 
     pub(super) fn changes(&self) -> u32 {
+        self.unfilled.check();
         self.changes.get()
     }
 
     fn changed(&self) {
+        self.unfilled.check();
         self.changes.set(self.changes.get().wrapping_add(1));
     }
 
@@ -261,6 +307,7 @@ impl<K: Object, V: Object> HashTable<K, V> {
 
     /// How many bins there are.
     pub(super) fn bins(&self) -> usize {
+        self.unfilled.check();
         self.bins.borrow().len()
     }
 
@@ -385,7 +432,7 @@ impl<K: Object, V: Object> HashTable<K, V> {
 
     /// Adds a key that is not in the map as `computeIfAbsent`, `compute` and
     /// `merge` do: at the front of the bin.
-    pub(super) fn add_computed(&self, (hash, varies): (i32, bool), key: K, value: V) {
+    pub(super) fn add_computed(&self, (hash, varies): (i32, bool), key: K, value: V) -> u32 {
         if varies {
             self.order_varies.set(true);
         }
@@ -402,6 +449,7 @@ impl<K: Object, V: Object> HashTable<K, V> {
             }
         }
         self.size.set(self.len() + 1);
+        new
     }
 
     /// Takes the entry at `at` out. `tidy` is for `remove(key)`: an
@@ -576,6 +624,7 @@ impl<K: Object, V: Object> HashTable<K, V> {
     /// The first entry. Where the order changes from run to run, the program
     /// stops.
     fn first(&self) -> u32 {
+        self.unfilled.check();
         self.stop_when_varying();
         match self.order {
             Order::Bins => self.first_from(&Cell::new(0)),

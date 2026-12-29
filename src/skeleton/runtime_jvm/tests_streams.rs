@@ -58,7 +58,7 @@ pub(super) fn logged(body: impl FnOnce() -> Got) -> String {
     }
 }
 
-fn what_stopped(stop: &dyn std::any::Any) -> &str {
+pub(super) fn what_stopped(stop: &dyn std::any::Any) -> &str {
     let message = stop.downcast_ref::<String>().unwrap();
     let what = message.strip_suffix(" is outside rustport's JVM runtime");
     what.expect(message)

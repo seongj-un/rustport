@@ -147,6 +147,16 @@ pub(super) fn same_or_equal<T: Object>(x: &T, y: &T) -> bool {
     x.same(y) || !SAME_ASKED_EQUALS.get() && x.equals(y)
 }
 
+/// Whether nobody can tell `x` from `y`, which it equals: plain values and
+/// one object. A value whose `==` asks its `equals` may have other parts.
+pub(super) fn is_one<T: Object>(x: &T, y: &T) -> bool {
+    if T::PLAIN {
+        return x.equals(y);
+    }
+    SAME_ASKED_EQUALS.set(false);
+    x.same(y) && !SAME_ASKED_EQUALS.get()
+}
+
 macro_rules! plain_object {
     ($($t:ty, $variant:ident, $class:literal $other:literal: $hash:expr, $text:expr, $compare:expr;)*) => {$(
         impl Object for $t {

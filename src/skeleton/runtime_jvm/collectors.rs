@@ -11,7 +11,8 @@ use super::collection::CollectionOps;
 use super::collector::{Filling, stop_for_order};
 use super::exceptions::{illegal_state_message, null_pointer_message};
 use super::fixed_list::Fixed;
-use super::map::Groups;
+use super::map::{By, Came, Groups};
+use super::object::is_one;
 use super::partition::partition;
 use super::pipeline::{How, Varied};
 use super::stages::better;
@@ -141,6 +142,7 @@ pub fn to_map<'a, T: Object, K: Object, V: Object>(
         key,
         value,
         || Ok(HashMap::new()),
+        By::Put,
         |map, key, value| {
             let Some(there) = map.put_if_absent(key.clone(), value.clone()) else {
                 return Ok(());
@@ -180,7 +182,7 @@ where
     R: Into<Option<V>>,
     M: ToMap<K, V> + 'a,
 {
-    into_map(key, value, make, move |map, key, value| {
+    into_map(key, value, make, By::Merge, move |map, key, value| {
         map.merge(key, value, &merge).map(|_| ())
     })
 }
@@ -197,11 +199,13 @@ pub fn to_unmodifiable_map<'a, T: Object, K: Object, V: Object>(
     })
 }
 
-/// Puts the entry of each element into the map that `make` gives.
+/// Puts the entry of each element into the map that `make` gives, with `put`,
+/// which is `by`.
 fn into_map<'a, T: Object, K: Object, V: Object, M: ToMap<K, V> + 'a>(
     key: impl Fn(T) -> Result<K, Throwable> + 'a,
     value: impl Fn(T) -> Result<V, Throwable> + 'a,
     make: impl Fn() -> Result<M, Throwable> + 'a,
+    by: By,
     put: impl Fn(&Map<K, V>, K, V) -> Result<(), Throwable> + 'a,
 ) -> Collector<'a, T, M> {
     Collector::new(
@@ -220,8 +224,8 @@ fn into_map<'a, T: Object, K: Object, V: Object, M: ToMap<K, V> + 'a>(
                 None => Ok(()),
             }
         },
-        |(made, to, later)| {
-            put_later(&to, later.kept);
+        move |(made, to, later)| {
+            put_later(&to, later.kept, by);
             Ok(made)
         },
     )
@@ -229,12 +233,12 @@ fn into_map<'a, T: Object, K: Object, V: Object, M: ToMap<K, V> + 'a>(
 
 /// Puts entries that came in an order that changes from run to run. When a
 /// key comes twice, that order shows.
-fn put_later<K: Object, V: Object>(map: &Map<K, V>, entries: Vec<(K, V)>) {
+fn put_later<K: Object, V: Object>(map: &Map<K, V>, entries: Vec<(K, V)>, by: By) {
     if entries.is_empty() {
         return;
     }
     let size = map.size() + entries.len() as i32;
-    if !map.0.put_in_any_order(entries) || map.size() != size {
+    if !map.0.put_in_any_order(entries, by) || map.size() != size {
         stop_for_order();
     }
 }
@@ -272,11 +276,12 @@ pub fn grouping_by_in<'a, T: Object, K: Object, D: Object, M: ToMap<K, D> + 'a>(
 
 struct Grouping<'a, T, K: Object, D: Object, M> {
     made: M,
-    map: Map<K, D>,
     groups: Groups<K, D>,
-    /// What each group makes, by its number.
-    fillings: Vec<Box<dyn Filling<T, D> + 'a>>,
+    /// The first key of each group and what it makes, by its number.
+    fillings: Vec<(K, Box<dyn Filling<T, D> + 'a>)>,
     varied: Varied,
+    /// Whether an element had a key that was there.
+    again: bool,
 }
 
 impl<'a, T: Object, K: Object, D: Object, M: ToMap<K, D>> Grouping<'a, T, K, D, M> {
@@ -290,10 +295,10 @@ impl<'a, T: Object, K: Object, D: Object, M: ToMap<K, D>> Grouping<'a, T, K, D, 
         };
         Ok(Grouping {
             made,
-            map,
             groups,
             fillings: Vec::new(),
             varied: varied.clone(),
+            again: false,
         })
     }
 
@@ -302,28 +307,35 @@ impl<'a, T: Object, K: Object, D: Object, M: ToMap<K, D>> Grouping<'a, T, K, D, 
             let message = "element cannot be mapped to a null key";
             return Err(null_pointer_message(message));
         }
+        let varying = self.varied.get().then(|| key.clone());
         let fillings = &mut self.fillings;
-        let number = self.groups.numbers.compute_if_absent(key, |_| {
-            fillings.push(down.start(&self.varied)?);
+        let groups = fillings.len();
+        let number = self.groups.numbers.compute_if_absent(key, |key| {
+            fillings.push((key, down.start(&self.varied)?));
             Ok(fillings.len() as i32 - 1)
         })?;
-        fillings[number as usize].add(x)
+        let (there, filling) = &mut fillings[number as usize];
+        if (number as usize) < groups {
+            self.again = true;
+            // The first key stays, and the program sees which one it is.
+            if varying.is_some_and(|key| !is_one(&key, there)) {
+                stop_for_order();
+            }
+        }
+        filling.add(x)
     }
 
     fn finish(self) -> Result<M, Throwable> {
         let mut fillings: Vec<_> = self.fillings.into_iter().map(Some).collect();
         let mut value = |number: i32| match fillings[number as usize].take() {
-            Some(filling) => filling.finish(),
+            Some((_, filling)) => filling.finish(),
             None => unsupported("a groupingBy that asks for a value twice"),
         };
-        let Groups { numbers, fill } = self.groups;
-        if !self.varied.get() {
-            fill(&mut value)?;
-            return Ok(self.made);
-        }
-        let entry = |pair: Rc<super::entry::Pair<K, i32>>| Ok((pair.key(), value(pair.value())?));
-        let entries: Result<_, Throwable> = numbers.any_order().map(entry).collect();
-        put_later(&self.map, entries?);
+        let came = match self.varied.get() {
+            true => Came::InAnyOrder { again: self.again },
+            false => Came::InOrder,
+        };
+        (self.groups.fill)(came, &mut value)?;
         Ok(self.made)
     }
 }
@@ -493,7 +505,8 @@ pub fn filtering<'a, T: Object, R: 'a>(
 }
 
 /// `Collectors.flatMapping(change, down)`: `down` gets the elements of all
-/// the streams `change` gives.
+/// the streams `change` gives. The order of those is for `down` alone: what
+/// this collector is in gets its own elements.
 pub fn flat_mapping<'a, T: Object, U: Object, R: 'a>(
     change: impl Fn(T) -> Result<Stream<'a, U>, Throwable> + 'a,
     down: &Collector<'a, U, R>,
@@ -501,12 +514,16 @@ pub fn flat_mapping<'a, T: Object, U: Object, R: 'a>(
     let down = down.clone();
     Collector::new(
         move |varied| {
-            let mut how = How::in_any_order();
-            how.varied = varied.clone();
-            Ok((down.start(varied)?, how))
+            let how = How::in_any_order();
+            Ok((down.start(&how.varied)?, how, varied.clone()))
         },
-        move |(to, how), x| change(x)?.0.each(how, |x| to.add(x)),
-        |(to, _)| to.finish(),
+        move |(to, how, varied), x| {
+            if varied.get() {
+                how.varied.set(true);
+            }
+            change(x)?.0.each(how, |x| to.add(x))
+        },
+        |(to, ..)| to.finish(),
     )
 }
 
