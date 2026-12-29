@@ -7,6 +7,8 @@
 // the place of every key and agree (issue #224). Anything else leaves the
 // order of the declaration.
 
+import { libraryCalls } from "./library_calls.mjs";
+
 /** How deep a value's type is compared with the type it is used as. */
 const MAX_DEPTH = 6;
 /** How many types are compared; past it no order is certain. */
@@ -33,6 +35,7 @@ const isArrayIndex = (name) => /^(0|[1-9]\d{0,9})$/.test(name) && Number(name) <
 export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
   const { SymbolFlags, SyntaxKind, TypeFlags } = ts;
   const at = (node) => checker.getTypeAtLocation(node);
+  const libraryCall = libraryCalls(checker, isProjectFile);
   const members = (type) => (type.isUnion() ? type.types.flatMap(members) : [type]);
   const isObject = (type) => (type.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0;
   /** `any`, `unknown`, `object`, a type parameter: any object may be there. */
@@ -401,9 +404,9 @@ export function createdOrder(ts, checker, sources, isProjectFile, isRead) {
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
       && ["push", "unshift"].includes(node.expression.name.text)) putIn(node.expression.expression, node.arguments);
-    if (ts.isCallExpression(node) && node.arguments.length > 0 && node.expression.getText() === "Object.assign") {
+    const { name: called, args: [first, from, ...more] } = ts.isCallExpression(node) ? libraryCall(node) : { args: [] };
+    if (called === "Object.assign" && first !== undefined) {
       // `Object.assign({}, todo, { done })` has the keys as `todo` has them.
-      const [first, from, ...more] = node.arguments;
       const isAdded = (p) => (checker.getPropertyOfType(at(from), p.name)?.flags ?? SymbolFlags.Optional) & SymbolFlags.Optional;
       const isNew = ts.isObjectLiteralExpression(first) && first.properties.length === 0
         && more.every((value) => !isOpen(at(value)) && checker.getPropertiesOfType(at(value)).every((p) => !isAdded(p)));

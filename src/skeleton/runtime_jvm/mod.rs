@@ -183,7 +183,7 @@ pub use enum_set::EnumSet;
 #[allow(unused_imports)]
 pub use enums::Enum;
 #[allow(unused_imports)]
-pub use field::{Constants, Field, Static};
+pub use field::{Constants, Field, Late, Static};
 #[allow(unused_imports)]
 pub use file::{File, FileName};
 #[allow(unused_imports)]

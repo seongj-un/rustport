@@ -12,11 +12,8 @@
 // that is not known counts as one that shows the value (issue #222): then a
 // key that would be lost ends the program with a message.
 
+import { libraryCalls } from "./library_calls.mjs";
 import { keyOf as keyRead } from "./syntax.mjs";
-
-/** Whether `call` is `Object.assign(..)`. */
-export const isAssign = (ts, call) => ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
-  && call.expression.name.text === "assign" && call.expression.expression.getText() === "Object" && call.arguments.length > 0;
 
 /** Bounds after which the answer is "every type is shown": the steps of the
  * whole walk, the object types in one value, and how deep a value is
@@ -27,6 +24,9 @@ const MAX_TYPES = 2_000;
 const MAX_DEPTH = 100;
 /** How deep in a type `any` or `object` is looked for. */
 const MAX_LOOSE_DEPTH = 8;
+/** How many types inside one another `isAnyJson` looks at: `type G<T> = string
+ * | { [k: string]: G<T[]> }` has another one at every depth. */
+const MAX_JSON_TYPES = 200;
 /** How many names of fields are told apart; past it any field may be meant. */
 const MAX_FIELDS = 64;
 
@@ -308,8 +308,11 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
   const isAny = (node) => (at(node).flags & TypeFlags.Any) !== 0;
   const givesUntyped = (type) => [...everything(type)].some(isUntyped);
 
+  const libraryCall = libraryCalls(checker, isProjectFile);
   /** `Object.keys`, `String`: the library function a call calls. */
   function libraryName(call) {
+    const { name: known } = libraryCall(call);
+    if (known !== undefined) return known;
     const callee = call.expression;
     const [owner, name] = ts.isPropertyAccessExpression(callee)
       ? [callee.expression, `${callee.expression.getText()}.${callee.name.text}`]
@@ -507,6 +510,10 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
         const isKnown = ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name);
         if (ts.isObjectBindingPattern(parent) && (!isKnown || lacks(at(parent), name.text))) list(at(parent));
       }
+    } else if ((ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isPropertyDeclaration(node))
+      && node.initializer && !node.type && !ts.isObjectBindingPattern(node.name) && !ts.isArrayBindingPattern(node.name)) {
+      // `const server = config.server ?? {}`: the name has a type `{}` of its own.
+      flow(at(node.initializer), at(node.name));
     } else if (ts.isConditionalExpression(node)) {
       flow(at(node.whenTrue), at(node));
       flow(at(node.whenFalse), at(node));
@@ -560,10 +567,10 @@ export function shownShapes(ts, checker, sources, isProjectFile) {
 export function jsonParser(ts, checker, isProjectFile) {
   return (e) => {
     if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e) && !ts.isElementAccessExpression(e)) return false;
-    const [signature, other] = checker.getTypeAtLocation(e).getCallSignatures();
-    const method = other === undefined ? signature?.declaration : undefined;
-    return method?.name?.text === "parse" && ts.isInterfaceDeclaration(method.parent) && method.parent.name.text === "JSON"
-      && !isProjectFile(method.getSourceFile());
+    // `declare global { interface JSON { parse(text: string): unknown } }`
+    // gives it a second signature.
+    return checker.getTypeAtLocation(e).getCallSignatures().some(({ declaration: method }) => method?.name?.text === "parse"
+      && ts.isInterfaceDeclaration(method.parent) && method.parent.name.text === "JSON" && !isProjectFile(method.getSourceFile()));
   };
 }
 
@@ -580,14 +587,17 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
   const isUntyped = (type) => (type.flags & UNTYPED) !== 0;
 
   const isParse = jsonParser(ts, checker, isProjectFile);
+  const libraryCall = libraryCalls(checker, isProjectFile);
 
   /** Whether `type` is one for any JSON: text, numbers, and arrays and
    * dictionaries of the type itself (`type Json = string | Json[] | { [key:
-   * string]: Json }`). It names no key. */
+   * string]: Json }`). It names no key. One of more types than the bound is
+   * taken for such a type, which only makes the value a read. */
   function isAnyJson(type) {
     const seen = new Set();
     let again = false;
     const isJson = (t) => {
+      if (seen.size > MAX_JSON_TYPES) return (again = true);
       if (t.isUnion()) {
         if (seen.has(t)) again = true;
         return seen.has(t) || (seen.add(t), t.types.every(isJson));
@@ -696,7 +706,8 @@ export function untypedValues(ts, checker, sources, isProjectFile) {
     } else if (ts.isCallOrNewExpression(node)) {
       const args = node.arguments ?? [];
       // `Object.assign(config, JSON.parse(text))`
-      if (isAssign(ts, node)) args.slice(1).forEach((arg) => put(symbolOf(args[0]), arg));
+      const { name: called, args: [target, ...others] } = libraryCall(node);
+      if (called === "Object.assign") others.forEach((arg) => put(symbolOf(target), arg));
       const parameters = checker.getResolvedSignature(node)?.declaration?.parameters ?? [];
       args.forEach((arg, i) => putInto(parameters[Math.min(i, parameters.length - 1)], arg));
       if (!ts.isPropertyAccessExpression(node.expression)) return;

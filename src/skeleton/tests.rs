@@ -2105,7 +2105,8 @@ fn runtime_functions_that_change_files_are_the_listed_rt_names() {
 }
 
 /// The top-level module of every runtime file (`src/js.rs`, `src/py.rs`,
-/// `src/c.rs`, `src/go.rs`; not `src/py/csv.rs`) is a reserved module name,
+/// `src/c.rs`, `src/go.rs`, `src/jvm.rs`; not `src/py/csv.rs`) is a reserved
+/// module name,
 /// so no project module of any language is written at a runtime file's
 /// path (issue #99, Momus on PR #100), whichever runtimes come later.
 #[test]
@@ -2114,6 +2115,7 @@ fn every_runtime_module_name_is_reserved() {
         .into_iter()
         .chain(RUNTIME_PY.iter().map(|(path, _)| *path))
         .chain(RUNTIME_GO.iter().map(|(path, _)| *path))
+        .chain(RUNTIME_JVM.iter().map(|(path, _)| *path))
         .collect();
     let mut top = Vec::new();
     for path in paths {
@@ -2128,7 +2130,7 @@ fn every_runtime_module_name_is_reserved() {
         }
     }
     top.sort();
-    assert_eq!(top, ["c", "go", "js", "py"]);
+    assert_eq!(top, ["c", "go", "js", "jvm", "py"]);
 }
 
 /// A project module named like any language's runtime module takes the
@@ -2151,7 +2153,7 @@ fn modules_named_like_a_runtime_take_another_name() {
         ("go", "go 1.27.5", "go", "_go"),
     ] {
         let go = lang == "go";
-        let modules: Vec<serde_json::Value> = ["js", "py", "c", "go"]
+        let modules: Vec<serde_json::Value> = ["js", "py", "c", "go", "jvm"]
             .iter()
             .map(|name| {
                 if go {
@@ -2167,7 +2169,7 @@ fn modules_named_like_a_runtime_take_another_name() {
         });
         let s = generate(&Program::from_json(&program.to_string()).unwrap(), "demo");
         let names: BTreeSet<&str> = s.modules.iter().map(|m| m.name.as_str()).collect();
-        for runtime in ["js", "py", "c", "go"] {
+        for runtime in ["js", "py", "c", "go", "jvm"] {
             assert!(!names.contains(runtime), "{lang}: {names:?}");
             assert!(
                 names.contains(format!("{runtime}{suffix}").as_str()),
@@ -4711,6 +4713,79 @@ fn error_classes_have_the_names_they_set() {
     assert_eq!(body("Named"), None);
 }
 
+/// Issue #226: `Exception` has a variant for each error class and no type
+/// parameters of its own, so `class Failure<T> extends Error` stood in
+/// `src/thrown.rs` without its argument (E0107) and the whole crate failed.
+/// It is refused with the reason, and so is a class that extends it, which
+/// has its fields. A plain error class and a generic class that is no error
+/// stay as they were.
+#[test]
+fn an_error_class_with_type_parameters_is_refused_with_the_reason() {
+    let value = || {
+        serde_json::json!({"name": "value", "ty": {"kind": "type_param", "name": "T"},
+            "optional": false, "readonly": false, "is_static": false, "private": false,
+            "initializer": null})
+    };
+    let error = |name: &str, line: usize, above: &[&str], fields| {
+        let mut class = ir_class(name, line, fields);
+        let chain: Vec<&str> = [name].into_iter().chain(above.iter().copied()).collect();
+        class["error_chain"] = serde_json::json!(chain);
+        class["extends"] = match above {
+            ["Failure", ..] => ir_applied("Failure", vec![ir_kind("number")]),
+            [parent, _, ..] => ir_named("a.ts", parent),
+            _ => serde_json::json!({"kind": "error"}),
+        };
+        class
+    };
+    let items = vec![
+        ir_generic(error("Failure", 1, &["Error"], vec![value()]), &["T"]),
+        error("Sub", 2, &["Failure", "Error"], vec![]),
+        error("Deep", 3, &["Sub", "Failure", "Error"], vec![]),
+        error("Plain", 4, &["Error"], vec![]),
+        ir_generic(ir_class("Holder", 5, vec![value()]), &["T"]),
+        ir_function(
+            "describe",
+            6,
+            ir_applied("Failure", vec![ir_kind("string")]),
+        ),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let refused = "타입 매개변수가 있는 오류 클래스는 지원하지 않습니다";
+    for note in [
+        format!("a.ts: Failure: 클래스 Failure: {refused}"),
+        format!("a.ts: Sub: 클래스 Sub: 상위 클래스 Failure: {refused}"),
+        format!("a.ts: Deep: 클래스 Deep: 상위 클래스 Failure: {refused}"),
+        format!(
+            "a.ts: describe의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 a: 클래스 Failure: {refused}"
+        ),
+    ] {
+        assert!(s.notes.contains(&note), "{note}\n{:?}", s.notes);
+    }
+    assert_eq!(s.notes.len(), 4, "{:?}", s.notes);
+    let files = s.render_alone().files;
+    let thrown = &files["src/thrown.rs"];
+    assert!(
+        thrown
+            .contains("pub enum Exception {\n    Plain(crate::a::Plain),\n    /// A runtime error"),
+        "{thrown}"
+    );
+    let code = &files["src/a.rs"];
+    for expect in [
+        "pub struct Plain {\n    pub name: String,\n    pub message: String,\n}",
+        "pub struct Holder<T> {\n    pub value: T,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    for gone in ["Failure", "Sub", "Deep"] {
+        assert!(
+            !code.contains(gone) && !thrown.contains(gone),
+            "{gone}\n{code}"
+        );
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// Issue #156: the method written in the source keeps `set_size`, and a
 /// class brings its static fields along where it is imported.
 #[test]
@@ -5867,6 +5942,56 @@ fn main_runs_statements_and_the_constants_between_them_in_source_order() {
         "{}",
         asked(&run.id)
     );
+}
+
+/// Issue #373: many constants may ask for one name (`one_two_six`,
+/// `oneTwo_six`, `oneTwoSix`). Each gets the next number that is free, in
+/// the order they are written; none counts up from 2 again.
+#[test]
+fn constants_that_ask_for_one_name_are_numbered_in_order() {
+    let number = || serde_json::json!({"kind": "number"});
+    let mut constants = Vec::new();
+    for way in 0..64 {
+        let mut name = "aa".to_string();
+        for (i, word) in ["bb", "cc", "dd", "ee", "ff", "gg"].iter().enumerate() {
+            if way >> i & 1 == 1 {
+                name += &names::pascal(word);
+            } else {
+                name += &format!("_{word}");
+            }
+        }
+        constants.push(name);
+    }
+    let mut items: Vec<_> = (1..)
+        .zip(&constants)
+        .map(|(line, name)| ir_const(name, line, number(), r#"{"mutated": true}"#))
+        .collect();
+    // A literal has the third of the names.
+    items.push(ir_const(
+        "AA_BB_CC_DD_EE_FF_GG_STATE3",
+        65,
+        number(),
+        r#"{"literal": 7}"#,
+    ));
+    let s = generate(&ir_main(items, &[], &[]), "app");
+    let given: Vec<(String, String)> = (s.slots.iter())
+        .filter(|slot| slot.kind == SlotKind::SharedConstant)
+        .map(|slot| (slot.name.clone(), slot.state_name()))
+        .collect();
+    let numbered = |name: &str, n: usize| match n {
+        1 => name.to_string(),
+        n => format!("{name}{n}"),
+    };
+    let want: Vec<(String, String)> = (1..=64)
+        .map(|i| {
+            let state = if i < 3 { i } else { i + 1 };
+            (
+                numbered("aa_bb_cc_dd_ee_ff_gg", i),
+                numbered("AA_BB_CC_DD_EE_FF_GG_STATE", state),
+            )
+        })
+        .collect();
+    assert_eq!(given, want);
 }
 
 /// Issues #240 and #252: the names the rules make (`_STATE`, `_CELL`,

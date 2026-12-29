@@ -18,12 +18,14 @@ import { classObjects } from "./objects.mjs";
 import { readsDates } from "./date_reads.mjs";
 import { isPackage, nodeOnly, requiredBy } from "./node_only.mjs";
 import { reachedUnits } from "./reach.mjs";
-import { isAssign, jsonParser, shownShapes, untypedValues } from "./json_shapes.mjs";
+import { runOrder } from "./order.mjs";
+import { sharedObjects } from "./shared_objects.mjs";
+import { jsonParser, shownShapes, untypedValues } from "./json_shapes.mjs";
 import { createdOrder } from "./key_order.mjs";
-import { isAccess, keyOf, wrapped } from "./syntax.mjs";
+import { libraryCalls } from "./library_calls.mjs";
+import { isAccess, keyOf, memberText, shortened, wrapped } from "./syntax.mjs";
 
 const SCHEMA_VERSION = 2;
-const EXCERPT_CHARS = 120;
 const MAX_TYPE_DEPTH = 24;
 /** Types read again, over the whole project, inside types written out
  * before: two places that each hold the next type double the output at
@@ -152,7 +154,12 @@ function relOf(sourceFile) {
   return path.relative(root, sourceFile.fileName).split(path.sep).join("/");
 }
 
-const isProjectFile = (sf) => sf !== undefined && !sf.isDeclarationFile && inside(sf.fileName, root);
+const isInProject = new Map(); // asked for every member of a type
+const isProjectFile = (sf) => {
+  if (sf === undefined) return false;
+  if (!isInProject.has(sf)) isInProject.set(sf, !sf.isDeclarationFile && inside(sf.fileName, root));
+  return isInProject.get(sf);
+};
 const isLibFile = (sf) => sf !== undefined && inside(sf.fileName, libDir);
 const isNodeFile = (sf) => sf !== undefined && sf.fileName === nodeTypes;
 
@@ -187,12 +194,12 @@ function markUnsupported(node, construct) {
     line: span.line,
     column: span.column,
     construct,
-    excerpt: [...firstLine].slice(0, EXCERPT_CHARS).join(""),
+    excerpt: shortened(firstLine),
   });
 }
 
 /** The source of an expression on one line, as much as a reason shows. */
-const excerptOf = (node) => [...node.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join("");
+const excerptOf = (node) => shortened(node.getText().replace(/\s+/g, " "));
 
 const hasModifier = (node, kind) => (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === kind);
 const isExported = (node) => hasModifier(node, ts.SyntaxKind.ExportKeyword);
@@ -652,6 +659,8 @@ const classItems = new Map();
 const extendedClasses = new Set();
 /** The getters for `name` and `message` in error classes. */
 const errorGetters = [];
+/** The error classes with type parameters (issue #226). */
+const genericErrors = [];
 /** The code that gives constants their first values (an initializer, with
  * the defaults of a pattern), and the constants it is for. */
 const constValues = [];
@@ -698,7 +707,12 @@ function resolvedDeclaration(call) {
   }
   const decl = withBody(checker.getResolvedSignature(call)?.declaration);
   if (decl && units.has(decl)) return decl;
-  return undefined;
+  // `const bump: Run = (store) => ..`: the signature is the one of `Run`.
+  const callee = bare(call.expression);
+  const named = ts.isCallExpression(call) && (ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee))
+    ? targetSymbol(checker.getSymbolAtLocation(callee))?.valueDeclaration : undefined;
+  const isConst = named !== undefined && ts.isVariableDeclaration(named) && (ts.getCombinedNodeFlags(named) & ts.NodeFlags.Const) !== 0;
+  return isConst && units.has(named.initializer) ? named.initializer : undefined;
 }
 
 /** The class a class declaration extends, when it is a project class. */
@@ -722,6 +736,8 @@ function constructionUnit(cls, depth = 0) {
 }
 
 const isJsonParse = jsonParser(ts, checker, isProjectFile);
+/** The function of `Object` or `Reflect` a call calls, by whatever name. */
+const libraryCall = libraryCalls(checker, isProjectFile);
 
 /** `JSON.parse(...)`, or a `...Sync` function of a runtime module that
  * throws on failure (`readFileSync` imported from `node:fs`, or called as
@@ -2143,7 +2159,9 @@ function staticField(e) {
  * `Shop[key]` where the type of `key` does not tell (issue #252). */
 function staticFields(e) {
   if (!isAccess(e)) return [];
-  const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(e) ? e.name : e.argumentExpression);
+  // In `Shop[this.key]` the symbol there is the one of `key`.
+  const key = ts.isPropertyAccessExpression(e) ? e.name : keyOf(e) === undefined ? undefined : e.argumentExpression;
+  const symbol = key && checker.getSymbolAtLocation(key);
   const decl = symbol?.valueDeclaration;
   if (decl && ts.isPropertyDeclaration(decl)) return constItems.has(decl) ? [decl] : [];
   return ts.isPropertyAccessExpression(e) && symbol !== undefined ? [] : fieldsOf(e.expression, e).filter((d) => constItems.has(d));
@@ -2171,14 +2189,10 @@ const staticFieldsAmong = (members) => members.map((member) => member?.valueDecl
 /** The static fields that `call` writes, of the class it is given:
  * `Object.assign(Shop, { count: 5 })`, `Reflect.set(Shop, key, 1)`. */
 function fieldsWritten(call) {
-  const callee = bare(call.expression);
-  if (!ts.isPropertyAccessExpression(callee) || call.arguments.length < 2) return [];
-  const { text: name } = callee.name;
-  const [owner, ...others] = call.arguments;
-  const byKey = (isGlobalName(callee.expression, "Object") && name === "defineProperty")
-    || (isGlobalName(callee.expression, "Reflect") && ["defineProperty", "deleteProperty", "set"].includes(name));
-  if (byKey) return fieldsOf(owner, others[0]);
-  if (!isGlobalName(callee.expression, "Object") || !["assign", "defineProperties"].includes(name)) return [];
+  const { name, args: [owner, ...others] } = libraryCall(call);
+  if (others.length === 0) return [];
+  if (["Object.defineProperty", "Reflect.defineProperty", "Reflect.deleteProperty", "Reflect.set"].includes(name)) return fieldsOf(owner, others[0]);
+  if (name !== "Object.assign" && name !== "Object.defineProperties") return [];
   // An object that is not written here may have any key.
   const objects = others.map(bare);
   const isWritten = objects.every((o) => ts.isObjectLiteralExpression(o) && o.properties.every((p) => p.name !== undefined));
@@ -2538,13 +2552,12 @@ function scanUnit(body, params, unit) {
   const setFields = (node, owner, fields) => {
     const on = bare(owner);
     const named = ts.isIdentifier(on) ? declarationOf(namedSymbol(on)) : undefined;
-    for (const field of fields) {
-      facts.constsMutated.add(field);
-      // `NotFound.count = 1` gives the class that extends the field's one
-      // of its own; `this` in a static method may be such a class.
-      if (extendedClasses.has(field.parent) && named !== field.parent) {
-        facts.staticSets.push({ node, below: named !== undefined && ts.isClassDeclaration(named) });
-      }
+    for (const field of fields) facts.constsMutated.add(field);
+    // `NotFound.count = 1` gives the class that extends the field's one of
+    // its own; `this` in a static method may be such a class. Once for the
+    // statement: `(NotFound as any)[key] = 1` may set any of the fields.
+    if (fields.some((field) => extendedClasses.has(field.parent) && named !== field.parent)) {
+      facts.staticSets.push({ node, below: named !== undefined && ts.isClassDeclaration(named) });
     }
   };
   // An assignment target, `++`/`--` operand or `delete` operand changes
@@ -2754,13 +2767,10 @@ function scanUnit(body, params, unit) {
           if (root !== undefined && isNodeFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
         }
         // `Object.assign(target, ...)` changes its first argument.
-        if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
-          && node.expression.expression.text === "Object" && node.expression.name.text === "assign"
-          && node.arguments.length > 0) {
-          changedIn(node.arguments[0]);
-        }
+        const { name, args: [changed] } = libraryCall(node);
+        if (name === "Object.assign" && changed !== undefined) changedIn(changed);
         const written = fieldsWritten(node).filter((d) => constItems.has(d));
-        if (written.length > 0) setFields(node, node.arguments[0], written);
+        if (written.length > 0) setFields(node, changed, written);
       }
     }
     ts.forEachChild(node, (child) => visit(child, caught));
@@ -3919,6 +3929,9 @@ function classItem(node, module, topLevel) {
     methods,
     snippet: snippetOf(node),
   };
+  // What a function throws is one Rust type for the whole program, with a
+  // variant for each error class and no place for a type argument.
+  if (item.type_params.length > 0 && item.error_chain.length > 0) genericErrors.push(node);
   classItems.set(node, item);
   module.items.push(item, ...statics);
 }
@@ -4259,9 +4272,10 @@ const copied = [];
 const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${spanOf(node).line} ${name}`);
 
 /** The function values of the program (issue #158). */
+const order = runOrder({ checker, runsAtOnce: (fn) => runsAtOnce(fn, true) });
 const callbacks = functionValues({
   ts, checker, units, assignments: ASSIGNMENTS, assignedBy, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
-  resolvedDeclaration, targetSymbol, unchangeable, parentClass, isProjectFile, isLibFile, markUnsupported, note: noteCopy, excerptOf,
+  resolvedDeclaration, targetSymbol, unchangeable, parentClass, isProjectFile, isLibFile, libraryCall, markUnsupported, note: noteCopy, excerptOf, order,
   isObject: (type) => byInterface.isObject(type),
   files: program.getSourceFiles().filter(isProjectFile),
 });
@@ -4511,11 +4525,12 @@ function partsOf(e) {
   // `const same = table.addRow(1)`, whose method returns `this`.
   if (own !== undefined && ts.isMethodDeclaration(own) && returnsThis(own)) return partsOf(e.expression.expression);
   if (own !== undefined) return handedOut(own, e.expression.expression);
+  const { name: called, args: [first] } = libraryCall(e);
+  if (first !== undefined && (called === "Object.values" || called === "Object.entries")) return copied(partsOf(first));
+  if (first !== undefined && called === "Object.assign") return partsOf(first);
   if (!ts.isPropertyAccessExpression(e.expression)) return [];
   const { expression: receiver, name: { text: method } } = e.expression;
-  if (e.arguments.length > 0 && ((isGlobalName(receiver, "Object") && ["values", "entries"].includes(method))
-    || (isGlobalName(receiver, "Array") && method === "from"))) return copied(partsOf(e.arguments[0]));
-  if (isGlobalName(receiver, "Object") && method === "assign" && e.arguments.length > 0) return partsOf(e.arguments[0]);
+  if (e.arguments.length > 0 && isGlobalName(receiver, "Array") && method === "from") return copied(partsOf(e.arguments[0]));
   if (SAME_METHODS.has(method)) return partsOf(receiver);
   if (["find", "findLast", "at", "get", "next"].includes(method)) return inside(partsOf(receiver), null);
   const taken = (parts) => parts.map((p) => ({ ...p, taken: true }));
@@ -4533,14 +4548,16 @@ function holdsLater(node) {
 }
 
 /** Whether `fn` is the callback of one of `CALLING_METHODS` and runs only
- * before that returns. An `async` one or a generator goes on later. */
-function runsAtOnce(fn) {
+ * before that returns. An `async` one or a generator goes on later. `isGuess`
+ * takes the name for it where the receiver has no type of an array
+ * (`process.argv.slice(2)`, a value of type `any`). */
+function runsAtOnce(fn, isGuess = false) {
   const call = fn.parent;
   if (hasModifier(fn, ts.SyntaxKind.AsyncKeyword) || fn.asteriskToken || !ts.isCallExpression(call) || call.arguments[0] !== fn
     || !ts.isPropertyAccessExpression(call.expression) || !CALLING_METHODS.has(call.expression.name.text)) return false;
   const receiver = checker.getTypeAtLocation(call.expression.expression);
   const collection = ["Map", "Set"].includes(receiver.symbol?.name) && isLibFile(receiver.symbol.declarations?.[0]?.getSourceFile());
-  return collection || checker.isArrayType(receiver) || checker.isTupleType(receiver);
+  return collection || checker.isArrayType(receiver) || checker.isTupleType(receiver) || (isGuess && ((receiver.flags & ts.TypeFlags.Any) !== 0 || checker.isArrayLikeType(receiver)));
 }
 
 /** Two top-level names for one object (`let tail = head`, `const { todos }
@@ -4553,6 +4570,17 @@ function runsAtOnce(fn) {
 function refuseSecondNames() {
   let links = [];
   const roots = new Map();
+  // `const { [key]: b } = Shop` names one of the fields, no one knows which:
+  // `b` goes with all of them. Such names share one set, for with a link
+  // from each name to each field 600 of both took 20 s.
+  const bundles = new Map();
+  const ids = new Map();
+  const bundleOf = (decls) => {
+    for (const decl of decls) if (!ids.has(decl)) ids.set(decl, ids.size);
+    const id = decls.map((decl) => ids.get(decl)).join();
+    if (!bundles.has(id)) bundles.set(id, new Set(decls));
+    return bundles.get(id);
+  };
   for (const value of constValues) {
     for (const { decl, sources } of value.names) {
       const type = checker.getTypeAtLocation(decl.name);
@@ -4563,12 +4591,13 @@ function refuseSecondNames() {
         // `const { items } = Shop` names the constant `Shop.items`.
         const fields = by === undefined ? [] : boundFields(by).filter((d) => constItems.has(d));
         const key = fields.length > 0 ? next : first;
-        for (const part of fields.length > 0 ? fields.map((root) => ({ root, copy: false })) : partsOf(from)) {
-          if ((part.copy && key === undefined) || part.root === decl) continue;
-          links.push({ decl, value, root: part.root, taken: part.taken, key: part.key ?? (part.key === null || part.copy ? null : key) });
+        const parts = fields.length > 0 ? [{ of: bundleOf(fields) }] : partsOf(from).filter((part) => part.root !== decl).map((part) => ({ ...part, of: bundleOf([part.root]) }));
+        for (const part of parts) {
+          if (part.copy && key === undefined) continue;
+          links.push({ decl, value, of: part.of, taken: part.taken, key: part.key ?? (part.key === null || part.copy ? null : key) });
           for (const code of fields.length > 0 ? [from, by] : [from]) {
             if (!roots.has(code)) roots.set(code, new Set());
-            roots.get(code).add(part.root);
+            for (const root of part.of) roots.get(code).add(root);
           }
         }
       }
@@ -4576,7 +4605,7 @@ function refuseSecondNames() {
   }
   // What the root lost has one name, unless another was there before.
   const shared = links.filter((l) => !l.taken);
-  links = links.filter((l) => !l.taken || shared.some((s) => s.root === l.root || s.decl === l.root));
+  links = links.filter((l) => !l.taken || shared.some((s) => [...l.of].some((root) => s.of.has(root) || s.decl === root)));
   if (links.length === 0) return;
   const used = new Set();
   // What code changes, `inside` in a member or an element; how deep a
@@ -4595,42 +4624,59 @@ function refuseSecondNames() {
   // Names of one object, joined. `data.rows` and `data.cols` are two when
   // nothing uses `data` itself.
   const second = new Set(links.map((l) => l.decl));
-  const whole = new Set(links.filter((l) => typeof l.key !== "string" || used.has(l.root) || second.has(l.root)).map((l) => l.root));
+  // The sets of roots, each once with every key it is linked by.
+  const linked = new Map();
+  for (const { of, key } of links) linked.set(of, (linked.get(of) ?? new Set()).add(key));
+  const whole = new Set();
+  for (const [of, keys] of linked) {
+    const isWhole = [...keys].some((key) => typeof key !== "string");
+    for (const root of of) if (isWhole || used.has(root) || second.has(root)) whole.add(root);
+  }
   const joined = new Map();
   const first = (x) => {
     while (joined.has(x)) x = joined.get(x);
     return x;
   };
-  const parts = new Map();
-  for (const { decl, root, key } of links) {
-    let to = root;
-    if (!whole.has(root)) {
-      if (!parts.has(root)) parts.set(root, new Map());
-      if (!parts.get(root).has(key)) parts.get(root).set(key, {});
-      to = parts.get(root).get(key);
-    }
-    const [a, b] = [first(decl), first(to)];
+  const join = (x, y) => {
+    const [a, b] = [first(x), first(y)];
     if (a !== b) joined.set(a, b);
-  }
+  };
+  const parts = new Map();
+  /** The one object of all that a link by `key` to one of the set names. */
+  const partOf = (of, key) => {
+    if (!parts.has(of)) parts.set(of, new Map());
+    if (!parts.get(of).has(key)) {
+      const [one, ...others] = [...of].map((root) => {
+        if (whole.has(root)) return root;
+        const single = bundleOf([root]);
+        if (single === of) return {};
+        return partOf(single, key);
+      });
+      for (const other of others) join(other, one);
+      parts.get(of).set(key, one);
+    }
+    return parts.get(of).get(key);
+  };
+  for (const { decl, of, key } of links) join(decl, partOf(of, key));
   const groups = new Map();
-  for (const decl of new Set(links.flatMap((l) => [l.decl, l.root]))) {
-    if (!groups.has(first(decl))) groups.set(first(decl), []);
-    groups.get(first(decl)).push(decl);
+  for (const decl of new Set([...second, ...[...linked.keys()].flatMap((of) => [...of])])) {
+    if (!groups.has(first(decl))) groups.set(first(decl), { names: new Set(), links: [] });
+    groups.get(first(decl)).names.add(decl);
   }
+  for (const link of links) groups.get(first(link.decl)).links.push(link);
   // The second names, and what one of them stands for as a whole.
-  const named = new Set(links.flatMap((l) => (l.key === undefined ? [l.decl, l.root] : [l.decl])));
+  const named = new Set(second);
+  for (const [of, keys] of linked) if (keys.has(undefined)) for (const root of of) named.add(root);
   const refused = new Set();
-  for (const group of groups.values()) {
-    if (group.filter((decl) => used.has(decl)).length < 2) continue;
-    const own = links.filter((l) => group.includes(l.decl));
-    const above = (code) => code !== undefined && own.every(({ value: { statement } }) =>
+  for (const { names, links: own } of groups.values()) {
+    if ([...names].filter((decl) => used.has(decl)).length < 2) continue;
+    const statements = new Set(own.map(({ value }) => value.statement));
+    const above = (code) => code !== undefined && [...statements].every((statement) =>
       statement.getSourceFile() === code.getSourceFile() && code.end <= statement.getStart());
     if (!changes.some(({ changed, inside, code }) => !above(code)
-      && group.some((decl) => inside.has(decl) || (changed.has(decl) && named.has(decl))))) continue;
-    for (const { value, root } of own) {
-      refused.add(value);
-      constItems.get(root).mutated = true;
-    }
+      && [...names].some((decl) => inside.has(decl) || (changed.has(decl) && named.has(decl))))) continue;
+    for (const { value } of own) refused.add(value);
+    for (const of of new Set(own.map((l) => l.of))) for (const root of of) constItems.get(root).mutated = true;
   }
   for (const { statement, items } of refused) {
     markUnsupported(statement, "second top-level name for an object that changes");
@@ -4987,9 +5033,9 @@ function jsonReads() {
       }
       // `Object.assign(config, JSON.parse(text))`: `config` gets the keys. A
       // literal there is a new object, of the type of the call.
-      if (isAssign(ts, node) && !ts.isObjectLiteralExpression(bare(node.arguments[0]))) {
-        const type = typeAt(node.arguments[0]);
-        for (const arg of node.arguments.slice(1)) if (isUntypedValue(arg)) add(arg, convert(type), type);
+      const { name, args: [target, ...others] } = libraryCall(node);
+      if (name === "Object.assign" && target !== undefined && !ts.isObjectLiteralExpression(bare(target))) {
+        for (const arg of others) if (isUntypedValue(arg)) add(arg, convert(typeAt(target)), typeAt(target));
       }
     }
     const isAny = ts.isExpression(node) && (typeAt(node).flags & ts.TypeFlags.Any) !== 0;
@@ -5091,10 +5137,35 @@ const classUses = [
     node, why: "a getter for the name or message of an error", what: "오류 클래스의 name이나 message를 정하는 getter",
     runs: named.has(node.parent),
   })),
+  ...genericErrors.map((node) => ({
+    node, why: "an error class with type parameters", what: "타입 매개변수가 있는 오류 클래스",
+    runs: named.has(node),
+  })),
 ];
 for (const { node, why, what, runs } of classUses) {
   if (runs) markUnsupported(node, `${CLASS_USE_OUTSIDE_V1} (${why})`);
   else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${what}(v1 범위 밖)이지만 진입점에서 그렇게 쓰는 곳을 찾지 못해 멈추지 않습니다`);
+}
+
+/** An object that two places hold, one of which changes it before the other
+ * is used (issue #272), read like local time: in Rust each has its own.
+ * `SHARED_OUTSIDE_V1 (<the object> is also <the other place>)`. */
+const SHARED_OUTSIDE_V1 = "shared object outside the v1 range";
+const shared = sharedObjects({
+  checker, sources: files.map((file) => program.getSourceFile(path.join(root, file))), units, constItems, handedOut: handedOutBy,
+  topLevelOf: partsOf, targetSymbol, unchangeable, isObject: (type) => byInterface.isObject(type), runs, order, found: callbacks.found,
+});
+/** `Service.store` for a member, `store` for a variable or a member of a type
+ * without a name. */
+function placeName(symbol) {
+  const at = symbol.valueDeclaration; // none for a member of a mapped type
+  const holder = at && ts.isParameter(at) ? at.parent.parent : at?.parent;
+  return shortened(at === undefined || ts.isVariableDeclaration(at) || holder.name?.text === undefined ? symbol.name : `${holder.name.text}${memberText(symbol.name)}`);
+}
+for (const { node, name, field, isRun, isAny } of shared) {
+  if (field === undefined && !isAny) callbacks.stopsAt(node, name);
+  else if (isRun) markUnsupported(node, `${SHARED_OUTSIDE_V1} (${excerptOf(name)} ${isAny ? "is one of too many objects" : `is also ${placeName(field)}`})`);
+  else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${excerptOf(name)}: 두 곳에 담겨 바뀌는 객체(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
 }
 
 /** Where the program prints more than one text (issue #268), and the shapes
