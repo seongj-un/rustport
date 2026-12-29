@@ -4878,6 +4878,13 @@ fn an_error_class_has_the_fields_and_the_constructor_of_those_above_it() {
         error("Moved", 11, &["Placed", "Error"], vec![]),
         hidden("Hides", 12, &["Error"]),
         hidden("HidesToo", 13, &["Hides", "Error"]),
+        // `declare message: string`: the constructor above takes no message.
+        error(
+            "Told",
+            14,
+            &["Named", "Error"],
+            vec![ir_class_field("message", text(), None)],
+        ),
     ];
     let program = Program::from_json(
         &serde_json::json!({
@@ -4961,6 +4968,11 @@ fn an_error_class_has_the_fields_and_the_constructor_of_those_above_it() {
         (
             "Moved",
             "pub fn new(message: &str, place: &ConstructorPlace) -> Self",
+            None,
+        ),
+        (
+            "Told",
+            "pub fn new(limit: f64) -> Result<Self, Exception>",
             None,
         ),
     ] {
@@ -5077,6 +5089,13 @@ fn a_python_exception_has_the_fields_its_init_gives_it() {
         ),
         dataclass(error("Data", 13, &["Exception"], vec![code(None)]), "code"),
         error("Same", 14, &["Data", "Exception"], vec![]),
+        // `message: str = "own"`, which hides `str(exc)` of the class above.
+        error(
+            "Own",
+            18,
+            &["AppError", "Exception"],
+            vec![ir_class_field("message", text(), Some("\"own\""))],
+        ),
         dataclass(
             error(
                 "More",
@@ -5110,6 +5129,7 @@ fn a_python_exception_has_the_fields_its_init_gives_it() {
             ),
         ),
         ("Fixed", app, None),
+        ("Own", app, None),
         ("Worded", app, None),
         ("Reworded", app, None),
         (

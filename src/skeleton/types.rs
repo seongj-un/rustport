@@ -1964,9 +1964,11 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             // A class attribute of Python hides the one above it, but not
             // what an `__init__` sets. In TypeScript the value written last
             // counts, and `code: number` without one may clear the field,
-            // as the program is compiled.
+            // as the program is compiled. An inherited constructor sets
+            // `name` and `message` without a word of them.
             let again =
-                line[at + 1..].iter().any(says) && (init.is_none() || self.python && inherits);
+                line[at + 1..].iter().any(says) || inherits && inherited.contains(&f.name.as_str());
+            let again = again && (init.is_none() || self.python && inherits);
             firsts.push(if line[..at].iter().any(says) {
                 FirstValue::Unclear
             } else if at > 0 && inherits {
