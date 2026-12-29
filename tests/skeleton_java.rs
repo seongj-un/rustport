@@ -5803,6 +5803,94 @@ done.and(closed)"#,
     );
 }
 
+/// The first statement of `main` tells the runtime which permission bits the
+/// original gives. A program that makes no folder may make none, however the
+/// one that makes them is written.
+#[test]
+fn a_program_makes_files_and_folders_only_where_java_does() {
+    let mut wrong = Vec::new();
+    let mut sealed = |body: &str, file: &str, folder: &str| {
+        let made = Made::from(&format!(
+            "import java.io.*;\nimport java.nio.file.*;\nimport java.util.*;\nimport java.util.function.*;\npublic class Main {{\n    interface Make {{ Object of(Path p) throws IOException; }}\n    interface Open {{ Object of(String name) throws IOException; }}\n    {body}\n    public static void main(String[] args) {{}}\n}}\n"
+        ));
+        let main = &made.rendered.files["src/main.rs"];
+        let start =
+            format!("\nfn main() {{\n    jvm::seal_mode_caps(Some({file}), Some({folder}));\n");
+        if !main.contains(&start) {
+            wrong.push(format!("{body}\n  {start}in\n{main}"));
+        }
+        let own = skeleton::java_outside(&made.program);
+        let unnamed: Vec<_> = own
+            .iter()
+            .filter(|u| u.construct.contains("does not name"))
+            .collect();
+        if !unnamed.is_empty() {
+            wrong.push(format!("{body}\n  {unnamed:?}"));
+        }
+    };
+    let none = [
+        "",
+        "static boolean f(File f) { return f.exists() && f.isDirectory(); }",
+        "static String f(Path p) throws IOException { return Files.readString(p); }",
+        "static Object f(File f) throws IOException { return new Scanner(f).next() + new FileReader(f).read(); }",
+        "static Object f(Writer w) { return new PrintWriter(w); }",
+        "static Object f() { return new PrintWriter(System.out, true); }",
+        "static Function<Writer, PrintWriter> f() { return PrintWriter::new; }",
+        // A method of the program with the same name.
+        "static class Tree { boolean mkdirs() { return true; } }\n    static boolean f() { return new Tree().mkdirs(); }",
+    ];
+    for body in none {
+        sealed(body, "0o0", "0o0");
+    }
+    let files = [
+        "static Object f() throws IOException { return new FileWriter(\"x\"); }",
+        "static Object f() throws IOException { return new FileOutputStream(new File(\"x\"), true); }",
+        "static Object f() throws IOException { return new PrintWriter(\"x\"); }",
+        "static Object f(File f) throws IOException { return new PrintWriter(f); }",
+        "static Object f(File f) throws IOException { return f.createNewFile(); }",
+        "static Object f(Path p) throws IOException { return Files.createFile(p); }",
+        "static Object f(Path p) throws IOException { return Files.write(p, new byte[0]); }",
+        "static Object f(Path p) throws IOException { return Files.write(p, List.of(\"a\")); }",
+        "static Object f(Path p) throws IOException { return Files.writeString(p, \"\"); }",
+        "static Object f(Path p) throws IOException { return Files.newBufferedWriter(p); }",
+        "static Open f() { return PrintWriter::new; }",
+        "static Open f() { return FileWriter::new; }",
+        "static Make f() { return p -> Files.writeString(p, \"\"); }",
+    ];
+    for body in files {
+        sealed(body, "0o666", "0o0");
+    }
+    let folders = [
+        "static boolean f() { return new File(\"x\").mkdir(); }",
+        "static Predicate<File> f() { return File::mkdirs; }",
+        "static Predicate<File> f() { return File::mkdir; }",
+        "static Make f() { return Files::createDirectories; }",
+        "static Make f() { return Files::createDirectory; }",
+        "static void f(List<File> all) { all.forEach(f -> f.mkdir()); }",
+        "static Object f(Path p) throws IOException { return Files.createDirectory(p); }",
+        "static Object f(Path p) throws IOException { return Files.createDirectories(p); }",
+        "static final boolean MADE = new File(\"x\").mkdirs();",
+        "static boolean made;\n    static { made = new File(\"x\").mkdir(); }",
+        "static class Log { final boolean made = new File(\"x\").mkdir(); }",
+        "static class Log { Log() { new File(\"x\").mkdir(); } }",
+        "record Log(File f) { Log { f.mkdir(); } }",
+        "interface Log { default void make(File f) { f.mkdir(); } }",
+        "enum Log { A { void make(File f) { f.mkdir(); } }; void make(File f) { } }",
+        "enum Log { A(new File(\"x\").mkdir()); Log(boolean made) { } }",
+        "static Runnable f(File f) { return new Runnable() { public void run() { f.mkdirs(); } }; }",
+        "static int f(File f, int n) { return switch (n) { case 1 -> { f.mkdirs(); yield 2; } default -> 3; }; }",
+    ];
+    for body in folders {
+        sealed(body, "0o0", "0o777");
+    }
+    sealed(
+        "static void f(File f) throws IOException { f.mkdir(); new FileWriter(\"x\").close(); }",
+        "0o666",
+        "0o777",
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The sample goes through the rules as a whole, and compiles. The runtime
 /// does not have all it needs yet: this list gets shorter as it grows.
 #[test]
