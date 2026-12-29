@@ -6018,6 +6018,59 @@ Ok(())"#,
     );
 }
 
+/// The rules put the name of a type or of a constant before that of its
+/// method, where the object decides which code runs.
+#[test]
+fn no_name_that_the_rules_put_together_starts_as_what_changes_files_does() {
+    let made = Made::good(
+        r#"
+public class Main {
+    static class Rt {
+        int write(int n) { return n; }
+        int mkdir() { return 7; }
+    }
+    static class Loud extends Rt {
+        @Override int write(int n) { return super.write(n) + 1; }
+    }
+    enum Mode {
+        RT { @Override int open() { return 2; } },
+        OFF;
+        int open() { return 0; }
+    }
+    public static void main(String[] args) {
+        Rt loud = new Loud();
+        System.out.println(new Rt().write(3) + " " + loud.write(3) + " " + loud.mkdir());
+        System.out.println(Mode.RT.open() + " " + Mode.OFF.open());
+    }
+}
+"#,
+    );
+    let named = |s: &&Slot| skeleton::RUNTIME_JVM_WRITES.contains(&s.name.as_str());
+    let same: Vec<&str> = made
+        .skeleton
+        .slots
+        .iter()
+        .filter(named)
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(same, [] as [&str; 0]);
+    let built = made.built(&[
+        ("Rt::n_rt_write", "n"),
+        ("Rt::mkdir", "7"),
+        ("Loud::write", "self.super_write(n) + 1"),
+        ("Mode::n_rt_open", "2"),
+        ("Mode::mode_open", "0"),
+        (
+            "Main::main",
+            r#"let loud: Rt = Loud::new().into();
+jvm::system::out_println(&jvm::concat!(Rt::new().write(3), " ", loud.write(3), " ", loud.mkdir()));
+jvm::system::out_println(&jvm::concat!(Mode::Rt.open(), " ", Mode::Off.open()));"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(built.prints(""), "3 4 7\n2 0\n");
+}
+
 /// What makes files in the initialiser of a field or in a block is told
 /// where its source is: in each constructor that runs it.
 #[test]

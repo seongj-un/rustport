@@ -340,7 +340,7 @@ pub(super) fn value(java: &str) -> String {
 /// Not a name of the runtime's functions that change files, which start with
 /// `rt_` and which a function that changes none may not have: `rtWrite` for a
 /// `String` is `n_rt_write_string`.
-fn apart(name: String) -> String {
+pub(super) fn apart(name: String) -> String {
     match name.starts_with("rt_") {
         true => format!("n_{}", name.trim_end_matches('_')),
         false => name,
