@@ -9430,8 +9430,48 @@ def type_aliases(modules):
     }
 
 
+def seen_below(program, observed):
+    """What the objects of the classes that extend an error class showed of
+    its fields: (file, class) -> field -> type names. A program often makes
+    only `NotFound(AppError)`, never `AppError`, and `observe.py` records an
+    object by its own class, so the type of the `code` that `AppError` sets
+    was not known (issue #388). A name that a class sets itself is its own
+    and goes no further up."""
+    below = {}
+    classes = program.classes.items()
+    for (rel, name), item in sorted(classes, key=lambda entry: -len(entry[1]["error_chain"])):
+        extends = item["extends"] or {}
+        above = (extends.get("file"), extends.get("name"))
+        if not item["error_chain"] or above not in program.classes:
+            continue
+        own = {field["name"] for field in item["fields"]}
+        up = below.setdefault(above, {})
+        for seen in (observed.classes.get(f"{rel}:{name}", {}), below.get((rel, name), {})):
+            for attr in seen.keys() - own:
+                up[attr] = sorted({*up.get(attr, []), *seen[attr]})
+    return below
+
+
+JSON_KINDS = ("int", "float", "num", "string", "boolean", "null", "literal", "array", "map")
+
+
+def is_mixed(ty):
+    """Whether `ty` is or holds a union the rules have no type for: of
+    values of several kinds that are not all JSON's."""
+    if isinstance(ty, list):
+        return any(is_mixed(part) for part in ty)
+    if not isinstance(ty, dict):
+        return False
+    if ty.get("kind") == "union":
+        some = [part for part in ty["types"] if part.get("kind") != "null"]
+        if len(some) > 1 and any(part.get("kind") not in JSON_KINDS for part in some):
+            return True
+    return any(is_mixed(part) for part in ty.values())
+
+
 def apply_observations(program, observed, scopes, modules):
     notes = program.notes
+    below = seen_below(program, observed)
     # A hint `Pair` and an observed `tuple[float, float]` are compared as
     # the same type.
     aliases = type_aliases(modules)
@@ -9442,7 +9482,10 @@ def apply_observations(program, observed, scopes, modules):
         if seen is None:
             # A generated constructor is no function of the run: its
             # parameters get what was seen in the fields below.
-            fields = observed.classes.get(f"{rel}:{unit.cls[1]}", {}) if unit.node is None else {}
+            fields = {}
+            if unit.node is None:
+                name = unit.cls[1]
+                fields = {**below.get((rel, name), {}), **observed.classes.get(f"{rel}:{name}", {})}
             missing = [p["name"] for p in fn["params"] if is_unknown(p["ty"]) and not fields.get(p["name"])]
             if missing or is_unknown(fn["returns"]):
                 notes.append(f"{rel}: {qualname}: 타입 힌트도 실행 중 관찰도 없어 모델이 시그니처를 정합니다")
@@ -9488,9 +9531,14 @@ def apply_observations(program, observed, scopes, modules):
     for (rel, name), item in program.classes.items():
         seen = observed.classes.get(f"{rel}:{name}", {})
         for field in item["fields"]:
-            names = seen.get(field["name"], [])
+            own = seen.get(field["name"], [])
+            up = below.get((rel, name), {}).get(field["name"], [])
+            names = sorted({*own, *up}) if up else own
             if not names:
                 continue
+            if own and len(names) > len(own) and is_mixed(observed.ty(names, scopes[rel])) and not is_mixed(observed.ty(own, scopes[rel])):
+                notes.append(f"{rel}: {name}.{field['name']}: 상속한 클래스의 객체에서 본 타입까지 합치면({', '.join(names)}) 옮길 수 없어 이 클래스의 객체에서 본 타입만 씁니다")
+                names = own
             if item.get("named_tuple") and field["initializer"] == "None" and is_unknown(field["ty"]) and "None" not in names:
                 names = [*names, "None"]  # The default that no run took.
             ty = observed.ty(names, scopes[rel])
