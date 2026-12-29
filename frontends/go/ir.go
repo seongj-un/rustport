@@ -90,6 +90,7 @@ type TypeAlias struct {
 	Defined    bool      `json:"defined,omitempty"`
 	Methods    []*Method `json:"methods,omitempty"`
 	ByEffect   bool      `json:"by_effect,omitempty"` // as in Class
+	InPlace    bool      `json:"in_place,omitempty"`  // as in Class
 }
 
 type Interface struct {
@@ -126,6 +127,9 @@ type Class struct {
 	// ByEffect: the receivers of its methods are what the methods do with
 	// the value, not what the source says (byEffect, issue #231).
 	ByEffect bool `json:"by_effect,omitempty"`
+	// InPlace: some value of it has no pointer that its methods could take
+	// (x.inPlace, issue #231).
+	InPlace bool `json:"in_place,omitempty"`
 }
 
 type ClassField struct {

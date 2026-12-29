@@ -130,6 +130,7 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
   - 시험: 런타임의 `number_keys_compare_as_map_does`, `edge`의 `keyed`(-0/+0, NaN 두 개, 2^53과 2^53+2, -2^70, 1e300, 비정규 수, 빈 Map, 문자열 키는 `type`으로 되돌아감)
 - **예외**: core가 `Exception`을 돌려주면 애드온이 `[1, [name, message]]`로 답하고, 스텁이 원본을 실행해 원본의 예외를 던집니다. 이름이나 메시지가 원본과 다르면 core 실패입니다.
 - 그 밖의 타입(클래스 인스턴스, 튜플, `Record`, 다른 유니온, 함수, `Set`, 리터럴 타입, `any`, `unknown`)은 경계를 넘지 않습니다.
+- 매개변수나 반환값 하나에 든 타입은 4,096개까지, 프로젝트의 함수를 모두 합쳐 524,288개까지입니다(issue #170). 이름 있는 interface도 쓰는 자리마다 필드까지 풀어 읽기 때문입니다. 전에는 다음 것을 다섯 필드에 담는 interface 14개가 `suggest`의 메모리를 다 썼습니다. 값 하나가 넘으면 `boundary`에 "안에 든 타입이 너무 많습니다(값 하나에 4096개까지)"라고 적습니다. 전체가 넘으면 그 함수와, 남은 양에 들어가지 않는 뒤의 함수에 "함수들이 주고받는 값에 든 타입이 너무 많습니다(모두 합쳐 524288개까지)"라고 적습니다. 경계를 넘지 못한 함수가 읽은 것은 전체에 세지 않습니다(`a_shape_is_read_from_a_limited_number_of_types`).
 
 값은 napi의 변환 대신 원시 N-API 호출로 읽고 만듭니다(`src/partial/ts/bind/conv.rs`). napi의 변환은 문자열을 UTF-8로 읽어 짝 없는 대리 문자를 U+FFFD로 바꾸고, 선언된 타입에 아무 객체나 받고, getter와 프록시 트랩을 실행하기 때문입니다.
 

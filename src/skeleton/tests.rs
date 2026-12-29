@@ -2785,8 +2785,8 @@ fn declarations(s: &Skeleton) -> String {
 /// a step of the same list.
 ///
 /// On a stack of 512 KiB, a sixteenth of the main thread's: that chain
-/// and the same through a union, 120 interfaces each (needed more than
-/// 1 MiB), and one type as deep as the reader of the intermediate
+/// and the same through a union, 60 interfaces each (needed more than
+/// 512 KiB), and one type as deep as the reader of the intermediate
 /// representation takes, 128 levels of JSON: 119 arrays, map values or
 /// function returns and 59 tuples (needed more than 512 KiB) and 39
 /// unnamed objects. What is left on the stack per level is going through
@@ -2829,8 +2829,8 @@ fn types_written_out_inside_each_other_stay_off_the_stack() {
         ir_program("typescript", "a.ts", items)
     };
     let programs = [
-        ("intersections", chain(120, false)),
-        ("unions", chain(120, true)),
+        ("intersections", chain(60, false)),
+        ("unions", chain(60, true)),
         (
             "arrays",
             deep(
@@ -2867,23 +2867,23 @@ fn types_written_out_inside_each_other_stay_off_the_stack() {
     let skeletons: Vec<Skeleton> = on_a_stack_of(512, || {
         programs
             .iter()
-            .map(|(_, program)| generate(program, "demo"))
+            .map(|(_, program)| generate_partial(program, "demo"))
             .collect()
     });
     let count = |s: &Skeleton, what: &str| s.modules[0].header.matches(what).count();
     for ((name, _), s) in programs.iter().zip(&skeletons) {
         assert!(s.notes.is_empty(), "{name}: {}", s.notes[0]);
     }
-    // E<i> writes out the 119 - i interfaces after it, each under a name
-    // one letter longer: 120 * 119 / 2 unnamed structs and the 120.
-    assert_eq!(count(&skeletons[0], "pub struct "), 120 * 119 / 2 + 120);
+    // E<i> writes out the 59 - i interfaces after it, each under a name
+    // one letter longer: 60 * 59 / 2 unnamed structs and the 60.
+    assert_eq!(count(&skeletons[0], "pub struct "), 60 * 59 / 2 + 60);
     let longest = format!(
         "pub struct E0{}F {{\n    pub v: f64,\n    pub x: f64,\n}}",
-        "Ff".repeat(59)
+        "Ff".repeat(29)
     );
     assert!(skeletons[0].modules[0].header.contains(&longest));
-    assert_eq!(count(&skeletons[1], "pub enum "), 120 * 119 / 2);
-    assert_eq!(count(&skeletons[1], "pub struct "), 120);
+    assert_eq!(count(&skeletons[1], "pub enum "), 60 * 59 / 2);
+    assert_eq!(count(&skeletons[1], "pub struct "), 60);
     let field = |s: &Skeleton| {
         let header = &s.modules[0].header;
         let from = header.find("    pub v: ").expect("the field");
@@ -2955,7 +2955,7 @@ fn unnamed_types_that_double_stop_at_the_limit() {
     // 40 interfaces would be 2^41 structs.
     let long = doubling(40);
     assert!(
-        long.modules[0].header.len() < 4 * super::types::UNNAMED_BYTES,
+        long.modules[0].header.len() < super::types::UNNAMED_BYTES + 100_000,
         "{}",
         long.modules[0].header.len()
     );
@@ -2968,38 +2968,413 @@ fn unnamed_types_that_double_stop_at_the_limit() {
     );
 }
 
-/// Issue #137: the unnamed types of a program may take `UNNAMED_BYTES` of
-/// makeup and name together, and not one byte more.
-#[test]
-fn the_unnamed_types_of_a_program_have_a_limit() {
-    let refused = |extra: usize| {
-        // `struct:a.ts:a:<name>:Number` is what the one unnamed struct
-        // is made of, and `HoldV` where its name comes from.
-        let around = "struct:a.ts:a:".len() + ":Number".len() + "HoldV".len();
-        let name = "x".repeat(super::types::UNNAMED_BYTES - around + extra);
-        let ty = ir_object(vec![ir_field(&name, serde_json::json!({"kind": "number"}))]);
-        let items = vec![ir_interface("Hold", 1, vec![ir_field("v", ty)])];
-        let s = generate(&ir_program("typescript", "a.ts", items), "demo");
-        let declared = s.modules[0].header.contains("pub struct HoldV {");
-        assert_eq!(declared, s.notes.is_empty());
-        !declared
-    };
-    assert!(!refused(0));
-    assert!(refused(1));
+/// The code of the type `name` in a header, as the rules wrote it.
+fn code_of<'s>(s: &'s Skeleton, name: &str) -> &'s str {
+    let header = &s.modules[0].header;
+    let at = header.find(name).unwrap_or_else(|| panic!("{name}"));
+    let from = header[..at].rfind("#[derive").expect("its derives");
+    let to = header[at..]
+        .find("#[derive")
+        .map_or(header.len(), |n| at + n);
+    header[from..to].trim_end()
 }
 
-/// Issue #137: `type A0 = B0 & C0; type B0 = A1 & { .. }; type C0 = A1 & ..`
-/// reads A1 twice, A2 four times and so on: the parts one intersection
-/// reads have a limit, held at both sides of it here.
+/// Issues #137 and #170: the unnamed types of a program may take
+/// `UNNAMED_BYTES` of code, and not one byte more: a struct and a union. Once
+/// one does not fit no other is written, a small one either, and a named
+/// type is not counted.
 #[test]
-fn an_intersection_reads_a_limited_number_of_parts() {
-    let object =
-        |name: &str| ir_object(vec![ir_field(name, serde_json::json!({"kind": "number"}))]);
+fn the_unnamed_types_of_a_program_have_a_limit() {
+    let number = || ir_kind("number");
+    let structure = |name: &str| ir_object(vec![ir_field(name, number())]);
+    // Only one variant has the field, so its name is there once.
+    let union = |name: &str| {
+        let one = vec![ir_field("k", ir_literal("a")), ir_field(name, number())];
+        let other = vec![ir_field("k", ir_literal("b"))];
+        ir_union(vec![ir_object(one), ir_object(other)])
+    };
+    let of = |ty: serde_json::Value| {
+        let small = ir_object(vec![ir_field("y", number())]);
+        let items = vec![
+            ir_interface("Hold", 1, vec![ir_field("v", ty)]),
+            ir_interface("Next", 2, vec![ir_field("w", small)]),
+            ir_interface("Named", 3, vec![ir_field("n", number())]),
+        ];
+        generate(&ir_program("typescript", "a.ts", items), "demo")
+    };
+    let reason =
+        "이름 없는 타입이 너무 많습니다(코드로 768KiB까지). 타입에 이름을 지으면 한 번만 씁니다";
+    let (hold, next) = (
+        format!("a.ts: Hold: 필드 v: {reason}"),
+        format!("a.ts: Next: 필드 w: {reason}"),
+    );
+    type Made<'m> = &'m dyn Fn(&str) -> serde_json::Value;
+    for (make, name) in [
+        (&structure as Made, "pub struct HoldV {"),
+        (&union, "pub enum HoldV {"),
+    ] {
+        // Its code ends in a new line, and the name of the field is the rest.
+        let around = code_of(&of(make("x")), name).len() + 1 - "x".len();
+        let with = |bytes: usize| of(make(&"x".repeat(bytes - around)));
+        let most = with(super::types::UNNAMED_BYTES);
+        assert_eq!(most.notes, std::slice::from_ref(&next));
+        assert!(most.modules[0].header.contains(name));
+        let more = with(super::types::UNNAMED_BYTES + 1);
+        assert_eq!(more.notes, [hold.clone(), next.clone()]);
+        assert!(!more.modules[0].header.contains("Hold"));
+        assert!(code_of(&more, "pub struct Named {").len() > 1);
+        // The small one fits next to one that leaves room for it.
+        let small = code_of(&of(make("x")), "pub struct NextW {").len() + 1;
+        let both = with(super::types::UNNAMED_BYTES - small);
+        assert_eq!(both.notes, Vec::<String>::new());
+        assert_eq!(
+            with(super::types::UNNAMED_BYTES - small + 1).notes,
+            std::slice::from_ref(&next)
+        );
+    }
+}
+
+/// Review of PR #399: what the unnamed types are told apart by has a limit
+/// of its own, since it can be long where the code is short. The text of an
+/// object and the name of its place fit at the limit and not one byte past
+/// it, and once they do not no other type is written.
+#[test]
+fn what_unnamed_types_are_told_apart_by_has_a_limit() {
+    let values = vec![ir_literal("one"), ir_literal("two")];
+    let held = ir_object(vec![ir_field("k", ir_union(values))]);
+    let small = ir_object(vec![ir_field("y", ir_kind("number"))]);
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_interface("Hold", 1, vec![ir_field("v", held.clone())]),
+            ir_interface("Next", 2, vec![ir_field("w", small.clone())]),
+        ],
+    );
+    let bytes = |ty: &serde_json::Value, place: &str| {
+        let ty: crate::ir::Type = serde_json::from_value(ty.clone()).unwrap();
+        let crate::ir::Type::Object { fields } = ty else {
+            panic!("an object");
+        };
+        let field = &fields[0];
+        let text = format!("struct:a.ts:a:{}:{:?}", field.name, field.ty);
+        text.len() + super::types::PLACE_HELD * place.len()
+    };
+    let (hold, next) = (bytes(&held, "HoldV"), bytes(&small, "NextW"));
+    let reason = "이름 없는 타입이 너무 많습니다(구성과 자리 이름의 메모리로 0MiB까지). 타입에 이름을 지으면 한 번만 씁니다";
+    let v = format!("필드 v: {reason}");
+    let w = format!("필드 w: {reason}");
+    for (most, refused) in [
+        (hold + next, [None, None]),
+        (hold + next - 1, [None, Some(&w)]),
+        (hold, [None, Some(&w)]),
+        (hold - 1, [Some(&v), Some(&w)]),
+    ] {
+        let modules = BTreeMap::from([("a.ts".to_string(), "a".to_string())]);
+        let mut types = Types::new(&program, modules);
+        types.unnamed_text_most = most;
+        types.declare_all();
+        let found = ["Hold", "Next"].map(|name| {
+            let declared = &types.declared[&("a.ts".to_string(), name.to_string())];
+            declared.result.clone().unwrap().err()
+        });
+        assert_eq!(found.each_ref().map(Option::as_ref), refused, "{most}");
+        let written = types.decls.values().flatten().count();
+        let kept = refused.iter().filter(|r| r.is_none()).count();
+        assert_eq!(written, 2 * kept, "{most}");
+    }
+}
+
+/// Review of PR #399: once no unnamed type fits, a place is refused before
+/// its fields are read. An intersection of 400 interfaces of 10 fields fills
+/// the limit at some ten places; at the ones after them its 4000 fields were
+/// read only to refuse it, and 1600 places took seven times as long as 20.
+/// An intersection that is no object keeps its own reason.
+#[test]
+fn a_place_past_the_limit_is_refused_before_its_fields_are_read() {
+    let of = |places: usize| {
+        let mut items = Vec::new();
+        for i in 0..400 {
+            let fields = (0..10).map(|k| ir_field(&format!("f{i}k{k}"), ir_kind("number")));
+            items.push(ir_interface(&format!("I{i}"), i + 1, fields.collect()));
+        }
+        let all = (0..400).map(|i| ir_named("a.ts", &format!("I{i}")));
+        let all: Vec<_> = all.collect();
+        let all = serde_json::json!({"kind": "intersection", "types": all});
+        items.push(ir_alias("All", 401, all));
+        for i in 0..places {
+            let own = ir_object(vec![ir_field(&format!("x{i}"), ir_kind("number"))]);
+            let types = [ir_named("a.ts", "All"), own];
+            let ty = serde_json::json!({"kind": "intersection", "types": types});
+            items.push(ir_interface(
+                &format!("H{i}"),
+                402 + i,
+                vec![ir_field("f", ty)],
+            ));
+        }
+        let brand = ir_object(vec![ir_field("brand", ir_literal("Id"))]);
+        let id = serde_json::json!({"kind": "intersection", "types": [ir_kind("string"), brand]});
+        items.push(ir_interface("Last", 5000, vec![ir_field("id", id)]));
+        ir_program("typescript", "a.ts", items)
+    };
+    let ((few_took, few), (many_took, many)) = part_and_whole(&of(20), 1, &of(1600), 3);
+    let times = format!("20 places {few_took:.3}s, 1600 {many_took:.3}s");
+    eprintln!("{times}");
+    assert!(many_took < 3.5 * few_took, "{times}");
+    for s in [&few, &many] {
+        let reasons = reasons(s);
+        assert!(reasons["H19"].contains("이름 없는 타입이 너무 많습니다"));
+        assert!(!reasons.contains_key("H0"));
+        assert_eq!(reasons["Last"], "필드 id: 객체가 아닌 타입의 교차 타입");
+    }
+    assert_eq!(reasons(&many).len(), reasons(&few).len() + 1580);
+}
+
+/// The fields that error classes inherit have a limit (issue #388), and so
+/// have the unnamed types in them, which each class writes again. Both start
+/// again with the declarations: here each is filled to more than half when
+/// `Late` is refused, which left something behind, and all is there after
+/// the second time around.
+#[test]
+fn the_limits_start_again_with_the_declarations() {
+    let fields = (0..100).map(|i| {
+        let name = format!("f{i}{}", "x".repeat(130));
+        let object = ir_object(vec![ir_field("y", ir_kind("number"))]);
+        let ty = if i < 30 { object } else { ir_kind("number") };
+        ir_class_field(&name, ty, None)
+    });
+    let app = ir_error("App", 1, ("a.ts", &["Error"]), fields.collect());
+    let mut items = vec![app];
+    items.extend((0..60).map(|i| {
+        let above: &[&str] = &["App", "Error"];
+        ir_error(&format!("E{i}"), i + 2, ("a.ts", above), vec![])
+    }));
+    let behind = ir_object(vec![ir_field("z", ir_kind("number"))]);
+    let late = vec![
+        ir_field("behind", behind),
+        ir_field("big", ir_kind("bigint")),
+    ];
+    items.push(ir_interface("Late", 100, late));
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    let unnamed: usize = (header.split("#[derive").skip(1))
+        .filter(|code| code.contains("pub y: f64,"))
+        .map(|code| "#[derive".len() + code.len())
+        .sum();
+    assert!(2 * unnamed > super::types::UNNAMED_BYTES, "{unnamed}");
+    let inherited = 60 * 100 * (40 + 3 * 130);
+    assert!(2 * inherited > super::types::INHERITED_BYTES);
+    assert_eq!(reasons(&s)["Late"], "필드 big: bigint");
+    let limits = s.notes.iter().filter(|note| note.contains("너무 많"));
+    assert_eq!(limits.collect::<Vec<_>>(), Vec::<&String>::new());
+    assert_eq!(header.matches("pub y: f64,").count(), 61 * 30);
+    assert!(!header.contains("LateBehind"));
+}
+
+/// Issue #170: an object is made of all that is inside it and writes only
+/// its own fields. Counted by the first, a public program with objects deep
+/// inside each other took 154% of the limit for 26% of it in code. Here 60
+/// interfaces hold objects 24 deep: 10 MB by what they are made of, 0.5 MB
+/// of code.
+#[test]
+fn an_unnamed_type_counts_as_the_code_it_writes() {
+    let items = (0..60)
+        .map(|i| {
+            let mut ty = ir_kind("number");
+            for depth in 0..24 {
+                let mut fields: Vec<_> = (0..8)
+                    .map(|k| ir_field(&format!("property{k}"), ir_kind("string")))
+                    .collect();
+                fields.push(ir_field(&format!("in{depth}"), ty));
+                ty = ir_object(fields);
+            }
+            ir_interface(&format!("Q{i}"), i + 1, vec![ir_field("v", ty)])
+        })
+        .collect();
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    assert_eq!(s.notes, Vec::<String>::new());
+    let header = &s.modules[0].header;
+    assert_eq!(header.matches("pub struct ").count(), 60 + 60 * 24);
+    assert!(header.len() < super::types::UNNAMED_BYTES);
+}
+
+/// Issue #170: a union of two interfaces is made of two names and writes
+/// their fields once per value of the tag. Counted by the names, one of 40
+/// values and 40 fields behind eight interfaces that each hold the next one
+/// twice (a source of 1550 bytes) took all memory. A union far past the
+/// limit is refused before it is made: 2000 values of 2000 fields are four
+/// million.
+///
+/// The survey of a partial conversion takes more than a crate that is built
+/// does: the types of a whole project, of which a few go to the crate.
+#[test]
+fn a_union_counts_as_the_code_it_writes() {
+    let number = || ir_kind("number");
+    let items = |levels: usize, values: usize, fields: usize| {
+        let mut items: Vec<_> = (0..levels)
+            .map(|i| {
+                let held = |field: &str, own: &str| {
+                    let next = ir_named("a.ts", &format!("E{}", i + 1));
+                    let own = ir_object(vec![ir_field(own, number())]);
+                    let ty = serde_json::json!({"kind": "intersection", "types": [next, own]});
+                    ir_field(field, ty)
+                };
+                ir_interface(
+                    &format!("E{i}"),
+                    i + 1,
+                    vec![held("a", "x"), held("b", "y")],
+                )
+            })
+            .collect();
+        let union = ir_union(vec![ir_named("a.ts", "M"), ir_named("a.ts", "N")]);
+        items.push(ir_interface(
+            &format!("E{levels}"),
+            levels + 1,
+            vec![ir_field("v", union)],
+        ));
+        let member = |name: &str, line: usize, tags: Vec<serde_json::Value>| {
+            let mut all = vec![ir_field("k", ir_union(tags))];
+            all.extend((0..fields).map(|i| ir_field(&format!("f{i}"), number())));
+            ir_interface(name, line, all)
+        };
+        let tags = (0..values).map(|v| ir_literal(&v.to_string())).collect();
+        items.push(member("M", levels + 2, tags));
+        items.push(member("N", levels + 3, vec![ir_literal("z")]));
+        ir_program("typescript", "a.ts", items)
+    };
+    let of = |levels, values, fields| generate(&items(levels, values, fields), "demo");
+    let refused = |s: &Skeleton, name: &str| {
+        s.notes.iter().any(|n| {
+            n.starts_with(&format!("a.ts: {name}: "))
+                && n.contains("이름 없는 타입이 너무 많습니다")
+        })
+    };
+    let s = of(8, 40, 40);
+    let header = &s.modules[0].header;
+    assert!(
+        header.len() < super::types::UNNAMED_BYTES + 100_000,
+        "{}",
+        header.len()
+    );
+    assert!(refused(&s, "E0"), "{:?}", s.notes);
+    // E0 took all of it, so nothing was left for the ones after it.
+    assert!(refused(&s, "E8"), "{:?}", s.notes);
+    assert!(header.contains("pub struct M {"));
+
+    let s = of(0, 200, 200);
+    assert!(refused(&s, "E0"), "{:?}", s.notes);
+    let survey = generate_partial(&items(0, 200, 200), "demo");
+    assert_eq!(survey.notes, Vec::<String>::new());
+    let core = generate_core(&items(0, 200, 200), "demo");
+    assert!(refused(&core, "E0"), "{:?}", core.notes);
+
+    let s = of(0, 2000, 2000);
+    assert_eq!(s.notes.len(), 1, "{:?}", s.notes);
+    assert!(refused(&s, "E0"), "{:?}", s.notes);
+    assert!(s.modules[0].header.contains("pub struct M {"));
+}
+
+/// Issues #137 and #170: a part of an intersection is read once, at its last
+/// place. `type A0 = B0 & C0; type B0 = A1 & { .. }; type C0 = A1 & ..` read
+/// A1 twice, A2 four times and so on, and an interface of 1000 fields named
+/// 4000 times took 63 s. A field stands where the last part with its name
+/// has it, with that part's type.
+#[test]
+fn a_part_of_an_intersection_is_read_once() {
+    let object = |fields: &[&str]| {
+        ir_object(
+            fields
+                .iter()
+                .map(|f| ir_field(f, ir_kind("number")))
+                .collect(),
+        )
+    };
     let all_of =
         |types: Vec<serde_json::Value>| serde_json::json!({"kind": "intersection", "types": types});
+    let named = |name: &str| ir_named("a.ts", name);
+    let text = |name: &str| ir_object(vec![ir_field(name, ir_kind("string"))]);
+    let of = |items| generate(&ir_program("typescript", "a.ts", items), "demo");
+
+    let interface = ir_interface(
+        "I",
+        1,
+        vec![
+            ir_field("a", ir_kind("number")),
+            ir_field("b", ir_kind("number")),
+        ],
+    );
+    let s = of(vec![
+        interface,
+        ir_alias("Again", 2, all_of(vec![named("I"), text("a"), named("I")])),
+        ir_alias(
+            "Last",
+            3,
+            all_of(vec![named("I"), object(&["c"]), text("a")]),
+        ),
+        ir_alias("Same", 4, named("Last")),
+        ir_alias(
+            "Alias",
+            5,
+            all_of(vec![named("Same"), text("c"), named("Last"), text("b")]),
+        ),
+    ]);
+    assert_eq!(s.notes, Vec::<String>::new());
+    for expect in [
+        "pub struct Again {\n    pub a: f64,\n    pub b: f64,\n}",
+        "pub struct Last {\n    pub b: f64,\n    pub c: f64,\n    pub a: String,\n}",
+        "pub struct Alias {\n    pub c: f64,\n    pub a: String,\n    pub b: String,\n}",
+    ] {
+        let header = &s.modules[0].header;
+        assert!(header.contains(expect), "{expect}\n{header}");
+    }
+
+    let mut items = Vec::new();
+    for i in 0..40 {
+        let next = || named(&format!("A{}", i + 1));
+        let here = |name: &str| named(&format!("{name}{i}"));
+        items.push(ir_alias(
+            &format!("A{i}"),
+            3 * i + 1,
+            all_of(vec![here("B"), here("C")]),
+        ));
+        items.push(ir_alias(
+            &format!("B{i}"),
+            3 * i + 2,
+            all_of(vec![next(), object(&["b"])]),
+        ));
+        items.push(ir_alias(
+            &format!("C{i}"),
+            3 * i + 3,
+            all_of(vec![next(), object(&["c"])]),
+        ));
+    }
+    items.push(ir_alias("A40", 121, object(&["v"])));
+    let s = of(items);
+    assert_eq!(s.notes, Vec::<String>::new());
+    let first = "pub struct A0 {\n    pub b: f64,\n    pub v: f64,\n    pub c: f64,\n}";
+    assert!(s.modules[0].header.contains(first));
+
+    // An alias inside itself has no fields to give, at any place.
+    for types in [
+        vec![named("Loop"), object(&["x"])],
+        vec![object(&["x"]), named("Loop")],
+    ] {
+        let s = of(vec![ir_alias("Loop", 1, all_of(types))]);
+        assert_eq!(
+            s.notes,
+            ["a.ts: Loop: 타입 Loop: 자기 자신을 가리키는 별칭 Loop"]
+        );
+    }
+}
+
+/// The parts one intersection reads have a limit, held at both sides of it.
+#[test]
+fn an_intersection_reads_a_limited_number_of_parts() {
+    let object = || ir_object(vec![ir_field("x", ir_kind("number"))]);
     // The intersection is a part itself.
     let wide = |parts: usize| {
-        let ty = all_of((1..parts).map(|_| object("x")).collect());
+        let types: Vec<_> = (1..parts).map(|_| object()).collect();
+        let ty = serde_json::json!({"kind": "intersection", "types": types});
         generate(
             &ir_program("typescript", "a.ts", vec![ir_alias("Wide", 1, ty)]),
             "demo",
@@ -3017,41 +3392,6 @@ fn an_intersection_reads_a_limited_number_of_parts() {
     assert!(!past.modules[0].header.contains("pub struct Wide"));
     let reason = "교차 타입 하나가 읽는 타입이 너무 많습니다";
     assert!(past.notes[0].contains(reason), "{:?}", past.notes);
-
-    let mut items = Vec::new();
-    for i in 0..40 {
-        let next = || ir_named("a.ts", &format!("A{}", i + 1));
-        let here = |name: &str| ir_named("a.ts", &format!("{name}{i}"));
-        items.push(ir_alias(
-            &format!("A{i}"),
-            3 * i + 1,
-            all_of(vec![here("B"), here("C")]),
-        ));
-        items.push(ir_alias(
-            &format!("B{i}"),
-            3 * i + 2,
-            all_of(vec![next(), object("b")]),
-        ));
-        items.push(ir_alias(
-            &format!("C{i}"),
-            3 * i + 3,
-            all_of(vec![next(), object("c")]),
-        ));
-    }
-    items.push(ir_alias("A40", 121, object("v")));
-    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
-    let header = &s.modules[0].header;
-    assert!(
-        header.contains("pub struct A35 {\n    pub b: f64,\n    pub v: f64,\n    pub c: f64,\n}")
-    );
-    assert!(!header.contains("pub struct A0 {"));
-    assert!(
-        s.notes
-            .iter()
-            .any(|n| n.starts_with("a.ts: A0: ") && n.contains(reason)),
-        "{:?}",
-        s.notes.first()
-    );
 }
 
 /// Issue #137: `auto()` after the largest `i64` is one no `i64` holds. The
@@ -3712,6 +4052,78 @@ fn a_type_parameter_keeps_its_name_when_declarations_start_over() {
     );
 }
 
+/// Issue #170: an unnamed object type is told apart by the text of its
+/// fields, `name:type` with `,` between two and `?` after an optional name.
+/// A name with those letters in it read as other fields: the one field
+/// `"a:String,b": number` as `a: string; b: number`, and `"a?": string` as
+/// `a?: string`. At a place of the same name (`AbQ.r` and `Ab.q_r` are both
+/// `AbQr`) the second type took the struct of the first, with other fields.
+/// Two types that are made of the same fields still share one.
+#[test]
+fn a_property_name_with_the_marks_between_fields_is_one_field() {
+    let text = || ir_kind("string");
+    let number = || ir_kind("number");
+    let optional = |name: &str| {
+        let mut field = ir_field(name, text());
+        field["optional"] = true.into();
+        field
+    };
+    let holder = |name: &str, line: usize, field: &str, fields| {
+        ir_interface(name, line, vec![ir_field(field, ir_object(fields))])
+    };
+    let items = vec![
+        holder(
+            "AbQ",
+            1,
+            "r",
+            vec![ir_field("a", text()), ir_field("b", number())],
+        ),
+        holder("Ab", 2, "q_r", vec![ir_field("a:String,b", number())]),
+        holder("OpQ", 3, "r", vec![optional("a")]),
+        holder("Op", 4, "q_r", vec![ir_field("a?", text())]),
+        holder(
+            "EsQ",
+            5,
+            "r",
+            vec![ir_field("a\\", text()), ir_field("b", number())],
+        ),
+        holder("Es", 6, "q_r", vec![ir_field("a\\:String,b", number())]),
+        // The same fields at a place of the same name: one struct.
+        holder(
+            "CdQ",
+            7,
+            "r",
+            vec![ir_field("a", text()), ir_field("b:c", number())],
+        ),
+        holder(
+            "Cd",
+            8,
+            "q_r",
+            vec![ir_field("a", text()), ir_field("b:c", number())],
+        ),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    assert_eq!(s.notes, Vec::<String>::new());
+    let code = declarations(&s);
+    for expect in [
+        "pub struct AbQr {\n    pub a: String,\n    pub b: f64,\n}",
+        "pub struct AbQ {\n    pub r: AbQr,\n}",
+        "pub struct AbQr2 {\n    #[serde(rename = \"a:String,b\")]\n    pub a_string_b: f64,\n}",
+        "pub struct Ab {\n    pub q_r: AbQr2,\n}",
+        "pub struct OpQr {\n    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub a: Option<String>,\n}",
+        "pub struct OpQr2 {\n    #[serde(rename = \"a?\")]\n    pub a: String,\n}",
+        "pub struct Op {\n    pub q_r: OpQr2,\n}",
+        "pub struct Es {\n    pub q_r: EsQr2,\n}",
+        "pub struct CdQ {\n    pub r: CdQr,\n}",
+        "pub struct Cd {\n    pub q_r: CdQr,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    assert!(!code.contains("CdQr2"), "{code}");
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// Issue #227: the reason for parameters nothing uses stands at every type
 /// and function that names the alias, so it names the first three. With
 /// all of them a source of 190 KB gave about 108 MB of notes.
@@ -3834,6 +4246,166 @@ fn a_refused_type_is_found_by_a_name_with_a_combining_mark() {
         !code.contains("Player") && code.contains("pub struct Card {"),
         "{code}"
     );
+}
+
+/// Issue #227: an interface that stands for objects of a class is refused
+/// with the class, and a class that holds an object by it with the
+/// interface. The first of the two was found one time around later, so of
+/// classes that hold each other's interfaces every round refused one, and
+/// 400 of them in one program took ten times as long as in ten. Now all go
+/// in one round, with the reasons they had.
+#[test]
+fn classes_behind_a_refused_one_are_refused_in_one_round() {
+    let chain = |n: usize| {
+        let method = ir_method("go", vec![], "void", serde_json::json!({}));
+        let mut items = Vec::new();
+        for i in 0..n {
+            let mut step = ir_interface(&format!("T{i}"), 2 * i + 1, vec![]);
+            step["methods"] = serde_json::json!([method]);
+            step["objects"] = serde_json::json!({
+                "classes": [{"name": format!("C{i}"), "file": "a.ts"}], "changed": []});
+            let held = match i {
+                0 => ir_class_field("big", ir_kind("bigint"), None),
+                _ => ir_class_field("t", ir_named("a.ts", &format!("T{}", i - 1)), None),
+            };
+            let mut class = ir_class(&format!("C{i}"), 2 * i + 2, vec![held]);
+            class["methods"] = serde_json::json!([method]);
+            items.extend([step, class]);
+        }
+        ir_program("typescript", "a.ts", items)
+    };
+    let s = generate(&chain(12), "demo");
+    let reasons = reasons(&s);
+    assert_eq!(reasons.len(), 24);
+    let first = "interface T0: 클래스 C0: 필드 big: bigint";
+    assert_eq!(reasons["T0"], first);
+    assert_eq!(reasons["C1"], format!("필드 t: {first}"));
+    assert_eq!(
+        reasons["T2"],
+        format!("interface T2: 클래스 C2: 필드 t: interface T1: 클래스 C1: 필드 t: {first}")
+    );
+    assert!(!s.modules[0].header.contains("pub "));
+
+    let ((part_took, _), (whole_took, _)) = part_and_whole(&chain(40), 10, &chain(400), 3);
+    let times = format!("10 times 40 {part_took:.3}s, 400 {whole_took:.3}s");
+    eprintln!("{times}");
+    assert!(whole_took < 4.5 * part_took, "{times}");
+}
+
+/// Review of PR #399: an interface whose method takes or gives an object of
+/// a refused one was refused one round later too, so nine of them in a row
+/// passed the limit of rounds and every type of the program was refused, the
+/// `Point` next to them as well. Now they go in one round, with the reasons
+/// they had.
+#[test]
+fn interfaces_behind_a_refused_one_in_a_method_leave_the_rest() {
+    for takes in [true, false] {
+        let method = |i: usize| {
+            let none = serde_json::json!({});
+            let other = || ir_named("a.ts", &format!("T{}", i - 1));
+            match (i, takes) {
+                (0, _) => ir_method("go", vec![], "void", none),
+                (_, true) => ir_method("go", vec![("t", other(), none.clone())], "void", none),
+                (_, false) => {
+                    let gives = serde_json::json!({"returns": other()});
+                    ir_method("go", vec![], "void", gives)
+                }
+            }
+        };
+        let mut items = Vec::new();
+        for i in 0..12 {
+            let mut step = ir_interface(&format!("T{i}"), 2 * i + 1, vec![]);
+            step["methods"] = serde_json::json!([method(i)]);
+            step["objects"] = serde_json::json!({
+                "classes": [{"name": format!("C{i}"), "file": "a.ts"}], "changed": []});
+            let held = ir_kind(if i == 0 { "bigint" } else { "number" });
+            let held = vec![ir_class_field("n", held, None)];
+            let mut class = ir_class(&format!("C{i}"), 2 * i + 2, held);
+            class["methods"] = serde_json::json!([method(i)]);
+            items.extend([step, class]);
+        }
+        let point = vec![ir_field("x", ir_kind("number"))];
+        items.push(ir_interface("Point", 25, point));
+        items.push(ir_function("norm", 26, ir_named("a.ts", "Point")));
+        let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+        let first = "interface T0: 클래스 C0: 필드 n: bigint";
+        let place = if takes {
+            "매개변수 t"
+        } else {
+            "반환 타입"
+        };
+        let reasons = reasons(&s);
+        assert_eq!(reasons["C0"], "필드 n: bigint");
+        assert_eq!(reasons["T0"], first);
+        assert_eq!(
+            reasons["T1"],
+            format!("interface T1: 메서드 go: {place}: {first}")
+        );
+        assert_eq!(
+            reasons["T2"],
+            format!("interface T2: 메서드 go: {place}: {}", reasons["T1"])
+        );
+        let header = &s.modules[0].header;
+        assert!(header.contains("pub struct Point {"), "{:?}", s.notes);
+        assert!(header.contains("pub struct C11 {"), "{:?}", s.notes);
+        assert!(!header.contains("pub trait "));
+        let norm = s.slots.iter().find(|slot| slot.ts_name == "norm").unwrap();
+        assert_eq!(norm.signature.as_deref(), Some("pub fn norm(a: &Point)"));
+    }
+}
+
+/// Issue #227: how often the declarations are made again without the
+/// refused ones has a limit. Past it every type left is refused, so nothing
+/// names a type that is nowhere; a program within it is as before.
+#[test]
+fn declarations_are_made_again_a_limited_number_of_times() {
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_interface(
+                "Team",
+                1,
+                vec![
+                    ir_field("players", ir_array(ir_named("a.ts", "Player"))),
+                    ir_field("budget", ir_kind("bigint")),
+                ],
+            ),
+            ir_interface("Player", 2, vec![ir_field("team", ir_or_null("Team"))]),
+            ir_interface("Card", 3, vec![ir_field("n", ir_kind("number"))]),
+        ],
+    );
+    for (rounds, card) in [
+        (
+            0,
+            Some("거절한 타입을 빼고 다시 선언한 횟수가 너무 많습니다(0번까지)"),
+        ),
+        (1, None),
+    ] {
+        let modules = BTreeMap::from([("a.ts".to_string(), "a".to_string())]);
+        let mut types = Types::new(&program, modules);
+        types.declare_within(rounds);
+        let reason = |name: &str| {
+            let declared = &types.declared[&("a.ts".to_string(), name.to_string())];
+            declared.result.clone().unwrap().err()
+        };
+        assert_eq!(reason("Team").as_deref(), Some("필드 budget: bigint"));
+        assert_eq!(
+            reason("Player").as_deref(),
+            Some("필드 team: 필드 budget: bigint")
+        );
+        assert_eq!(reason("Card").as_deref(), card);
+        let codes: Vec<String> = (types.decls.values().flatten())
+            .map(|decl| decl.code(false))
+            .collect();
+        match card {
+            Some(_) => assert_eq!(codes, Vec::<String>::new()),
+            None => assert!(
+                codes.len() == 1 && codes[0].contains("pub struct Card {"),
+                "{codes:?}"
+            ),
+        }
+    }
 }
 
 /// Issue #220: an unnamed type in a generic declaration is a struct or an
