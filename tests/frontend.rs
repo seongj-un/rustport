@@ -6932,6 +6932,71 @@ const store: Store = { todos: [{ done: false }], cols: [] };
     }
 }
 
+/// Issue #278 with the function types of issue #158: a function known only by
+/// its type may be what changes the part that a function gave, and a function
+/// in a table changes its own parameter so.
+#[test]
+fn a_part_of_an_argument_is_changed_by_way_of_a_function_type() {
+    let base = "type Row = { n: number };
+type Store = { rows: Row[] };
+type Change = (store: Store) => void;
+function byId(rows: Row[], n: number): Row { return rows.find((r) => r.n === n)!; }
+function open(rows: Row[]): Row[] { return rows.filter((r) => r.n > 0); }
+";
+    for (text, changed, from) in [
+        // The type is what the part is given to.
+        (
+            "function go(store: Store, f: (r: Row) => void): void { f(byId(store.rows, 1)); }
+go({ rows: [{ n: 1 }] }, (r) => { r.n = 9; });
+",
+            true,
+            "byId",
+        ),
+        (
+            "function go(store: Store, f: (r: Row) => void): void { open(store.rows).forEach(f); }
+go({ rows: [{ n: 1 }] }, (r) => { r.n = 9; });
+",
+            true,
+            "open",
+        ),
+        (
+            "function go(store: Store, f: (r: Row) => number): void { f(byId(store.rows, 1)); }
+go({ rows: [{ n: 1 }] }, (r) => r.n);
+",
+            false,
+            "",
+        ),
+        // A function of the type changes a part of what it is given.
+        (
+            "const TABLE: Record<string, Change> = { up: (s) => { byId(s.rows, 1).n = 9; } };
+function go(store: Store): void { TABLE[\"up\"]!(store); }
+go({ rows: [{ n: 1 }] });
+",
+            true,
+            "byId",
+        ),
+        (
+            "const TABLE: Record<string, Change> = { up: (s) => { console.log(byId(s.rows, 1).n); } };
+function go(store: Store): void { TABLE[\"up\"]!(store); }
+go({ rows: [{ n: 1 }] });
+",
+            false,
+            "",
+        ),
+    ] {
+        let program = read_main(&format!("{base}{text}"));
+        assert_eq!(listed(&program), [], "{text}");
+        let go = function_of(&program, "go");
+        assert_eq!(go.params[0].mutated, changed, "{text}");
+        let copies = program.copy_changes.iter();
+        let found: Vec<_> = copies
+            .map(|c| (c.from.as_str(), c.of_params.join(" ")))
+            .collect();
+        let want = [(from, "rows".to_string())];
+        assert_eq!(found, &want[..usize::from(changed)], "{text}");
+    }
+}
+
 /// Issue #278, for a method called through an interface (issue #157): told
 /// only where the method of each class gives a part of the argument.
 #[test]

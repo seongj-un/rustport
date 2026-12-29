@@ -4492,12 +4492,14 @@ function passesToChange(facts, who) {
 // What changes a part of a parameter that a function gave changes what the
 // function was called with (`const t = byId(todos, 1); t.done = true;`).
 const handedOutSurely = handOuts(true);
-for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFacts]) {
+const calleeNumbers = new Map(); // a function type (`callbacks.called`) has no place in a file
+for (const facts of [...[...units.values(), ...callbacks.literals()].map((u) => u.facts), ...topLevelFacts]) {
   // What was walked for each way to change something: all uses share it.
   const walked = new Map();
   const passed = new Map();
   for (const { v, callee, index } of facts.givenUses) {
-    const way = callee && `${callee.getSourceFile().fileName}:${callee.pos}:${index}`;
+    if (!calleeNumbers.has(callee)) calleeNumbers.set(callee, calleeNumbers.size);
+    const way = `${calleeNumbers.get(callee)}:${index}`;
     if (!walked.has(way)) walked.set(way, new Map());
     for (const part of changedArguments(v, walked.get(way))) {
       if (callee === undefined) tellChange(facts, part);
