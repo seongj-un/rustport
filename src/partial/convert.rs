@@ -300,7 +300,7 @@ pub fn plan_for(
     // file that defines it, an import inside the function included.
     let reads = reads_of(&bundle, &facts.functions);
     let pruned = core_crate::prune_with_constants(&input.program, &keep, &record_classes, &reads);
-    let core = skeleton::generate_partial(&pruned, bind_py::CORE_LIB);
+    let core = skeleton::generate_core(&pruned, bind_py::CORE_LIB);
     let records = records::records(&facts, &core);
     let slots: BTreeMap<(&str, &str), &skeleton::Slot> = core
         .slots

@@ -83,14 +83,24 @@ func (x *extractor) scanCall(p *pkg, f *file, call *ast.CallExpr) {
 // long: a generic function that returns a struct of two T makes the text of
 // its type twice as long at each call of its own result (issue #326).
 func shortType(t types.Type) string {
+	return outerType(t, 8)
+}
+
+// outerType is shortType with at most depth `*` and `[]` before the rest of
+// a long type: with all of them each use of a type of 80,000 `[]` took the
+// time of their square (issue #343).
+func outerType(t types.Type, depth int) string {
 	if left := 64; fewParts(t, &left) {
 		return types.TypeString(t, func(q *types.Package) string { return q.Name() })
 	}
+	if depth == 0 {
+		return "..."
+	}
 	switch t := types.Unalias(t).(type) {
 	case *types.Pointer:
-		return "*" + shortType(t.Elem())
+		return "*" + outerType(t.Elem(), depth-1)
 	case *types.Slice:
-		return "[]" + shortType(t.Elem())
+		return "[]" + outerType(t.Elem(), depth-1)
 	case *types.Named:
 		return t.Obj().Pkg().Name() + "." + t.Obj().Name() + "[...]"
 	case *types.Struct:

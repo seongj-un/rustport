@@ -153,7 +153,8 @@ struct Gen<'p> {
     pointed: BTreeSet<Key>,
     /// The types of [`Gen::by_effect`] whose methods may be called again
     /// while one runs that reads or writes the value
-    /// ([`Gen::lends_itself`]).
+    /// ([`Gen::lends_itself`]), which are behind a pointer wherever they
+    /// are. The frontend stops the others that need it (`inplace.go`).
     lent: BTreeSet<Key>,
     /// The types that implement more than [`MAX_SHARED`] shared
     /// interfaces, whose trait blocks are not written.
@@ -1400,11 +1401,18 @@ impl<'p> Gen<'p> {
                 .map(|(key, _)| key.clone()),
         );
         for key in &self.by_effect {
-            // A variable that is the value itself has no pointer to give.
-            let pointer = registries
-                .get(key)
-                .copied()
-                .unwrap_or_else(|| self.in_shared.contains(key));
+            // A variable or a field that is the value itself has no pointer
+            // to give.
+            let in_place = match self.items.get(key) {
+                Some(Item::Class(c)) => c.in_place,
+                Some(Item::TypeAlias(t)) => t.in_place,
+                _ => false,
+            };
+            let pointer = !in_place
+                && registries
+                    .get(key)
+                    .copied()
+                    .unwrap_or_else(|| self.in_shared.contains(key));
             let traits = self.impls.get(key).map_or(&[][..], Vec::as_slice);
             if pointer && !self.crowded.contains(key) && self.lends_itself(key, traits) {
                 self.lent.insert(key.clone());
