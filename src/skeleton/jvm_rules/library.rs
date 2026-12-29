@@ -681,6 +681,7 @@ mod tests {
             "java.lang.System.arraycopy(Object,int,Object,int,int)",
             "java.io.BufferedReader.new(Reader,int)",
             "java.util.Scanner.new(String)",
+            "java.util.Scanner.new(File)",
             "java.util.Scanner.nextInt()",
         ] {
             assert!(has(member), "{member}");
@@ -695,7 +696,6 @@ mod tests {
             "java.lang.Math.log(double)",
             "java.lang.String.chars()",
             "java.lang.String.replaceAll(String,String)",
-            "java.util.Scanner.new(File)",
             "java.util.stream.Stream.map(Function)",
             "java.lang.IndexOutOfBoundsException.new(int)",
             "nothing",
@@ -767,10 +767,7 @@ mod tests {
                 "java.lang.String.new(char[],int,int) from_char_array_range",
                 "java.lang.StringBuilder.append(CharSequence,int,int) append_range",
                 "java.lang.StringBuilder.indexOf(String,int) index_of_from",
-                "java.lang.Throwable.new(String,String,String) for_files",
                 "java.lang.Throwable.new(int) for_index",
-                "java.util.Scanner.new(File) from_file",
-                "java.util.Scanner.new(Path) from_file",
             ]
         );
     }
