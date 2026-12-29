@@ -10,6 +10,7 @@ import org.jetbrains.kotlin.ir.IrElement;
 import org.jetbrains.kotlin.ir.IrStatement;
 import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer;
 import org.jetbrains.kotlin.ir.declarations.IrClass;
+import org.jetbrains.kotlin.ir.declarations.IrConstructor;
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration;
 import org.jetbrains.kotlin.ir.declarations.IrEnumEntry;
 import org.jetbrains.kotlin.ir.declarations.IrFunction;
@@ -93,10 +94,16 @@ final class Flow {
     private final Map<Project.FieldInfo, Shapes.Shape> fields = new HashMap<>();
     private final Map<IrFunction, Shapes.Shape> results = new HashMap<>();
     private final Map<IrClass, Shapes.Shape> selves = new HashMap<>();
+    /** The objects that are made of each generic class, as one of it. */
+    private final Map<IrClass, List<Shapes.Shape>> objects = new HashMap<>();
+    /** The type parameters of classes that code gives a value for without knowing of which object. */
+    private final Set<IrTypeParameter> ofAll = new HashSet<>();
     /** The hash code of a class that computes its own. */
     private final Map<Project.TypeInfo, Integer> ownHash = new HashMap<>();
     private Unit unit;
     private Project.MethodInfo method;
+    /** The class whose code is read. */
+    private IrClass around;
 
     Flow(Project project, Construction construction) {
         this.project = project;
@@ -113,11 +120,13 @@ final class Flow {
         project.declared.forEach(t -> construction.readEarly(t).forEach(early::isEarly));
         for (Unit each : project.units) {
             asksToWrite.scan(each.tree);
+            shapes.isUnsafe |= each.text.contains("UnsafeVariance") || each.text.contains("VARIANCE_CONFLICT");
         }
         for (Unit each : project.units) {
             unit = each;
             each.tree.getDeclarations().forEach(this::declaration);
         }
+        objects.forEach((type, all) -> all.forEach(one -> toAll(type, one)));
         for (Hashed each : hashed) {
             if (graph.has(each.keys(), Graph.HASH)) {
                 graph.mark(each.collection(), Graph.ORDER, each.name() + " by the " + graph.why(each.keys(), Graph.HASH));
@@ -192,7 +201,16 @@ final class Flow {
     }
 
     Shapes.Shape field(Project.FieldInfo field) {
-        return fields.computeIfAbsent(field, f -> shapes.fresh(f.type));
+        Shapes.Shape known = fields.get(field);
+        if (known == null) {
+            known = shapes.fresh(field.type);
+            fields.put(field, known);
+            if (field.owner.tree != null && !field.isStatic) {
+                // What the field was made with sees what goes into any object: the keys of a HashMap<K, ..>.
+                shapes.enter(known, env(self(field.owner.tree), field.owner.tree));
+            }
+        }
+        return known;
     }
 
     Shapes.Shape result(IrFunction function) {
@@ -218,12 +236,13 @@ final class Flow {
                 List<IrValueParameter> own = info.tree.getParameters();
                 List<IrValueParameter> above = over.getParameters();
                 if (project.isProject(over)) {
+                    Map<IrTypeParameter, Shapes.Shape> env = above(type, over);
                     for (int i = 0; i < Math.min(own.size(), above.size()); i++) {
                         if (own.get(i) != info.tree.getDispatchReceiverParameter()) {
-                            both(declared(own.get(i)), declared(above.get(i)));
+                            unify(declared(own.get(i)), declared(above.get(i)), env);
                         }
                     }
-                    both(result(info.tree), result(over));
+                    unify(result(info.tree), result(over), env);
                     early.overrides(info.tree, over);
                 } else if (over.getParent() instanceof IrClass in && type.tree != null) {
                     Shapes.Shape at = shapes.superOf(type.tree, types.name(in));
@@ -237,6 +256,17 @@ final class Flow {
                 }
             }
         }
+    }
+
+    /** What the class of the type gives for the type parameters of the class above it that has the method. */
+    private Map<IrTypeParameter, Shapes.Shape> above(Project.TypeInfo type, IrSimpleFunction over) {
+        Shapes.Shape at = type.tree == null || !(over.getParent() instanceof IrClass in) ? null : shapes.superOf(type.tree, types.name(in));
+        return at == null ? Shapes.NOTHING : shapes.env(at, (IrClass) over.getParent());
+    }
+
+    private void unify(Shapes.Shape own, Shapes.Shape above, Map<IrTypeParameter, Shapes.Shape> env) {
+        both(own, shapes.used(above, env));
+        shapes.enter(above, env);
     }
 
     private void both(Shapes.Shape one, Shapes.Shape other) {
@@ -270,12 +300,17 @@ final class Flow {
     }
 
     private void holds(Project.TypeInfo data, int node, int marks) {
-        for (Project.FieldInfo field : data.components()) {
-            Shapes.Shape shape = field(field);
-            graph.edge(shape.node(), node, marks);
-            int inside = graph.node();
-            shapes.show(shape, inside);
-            graph.edge(inside, node, marks);
+        List<IrTypeParameter> params = Shapes.parameters(data.tree);
+        data.components().forEach(c -> holds(field(c), node, marks, params));
+    }
+
+    /** What the class has for its type parameters, each object shows as its own. */
+    private void holds(Shapes.Shape part, int node, int marks, List<IrTypeParameter> params) {
+        if (part.type() == null || !params.contains(Types.parameter(part.type()))) {
+            graph.edge(part.node(), node, marks);
+            for (Shapes.Shape arg : part.args()) {
+                holds(arg, node, marks, params);
+            }
         }
     }
 
@@ -442,10 +477,13 @@ final class Flow {
 
     private void declaration(IrDeclaration tree) {
         if (tree instanceof IrClass type) {
-            Project.MethodInfo around = method;
+            Project.MethodInfo outerMethod = method;
+            IrClass outer = around;
             method = null;
+            around = type;
             type.getDeclarations().forEach(this::declaration);
-            method = around;
+            method = outerMethod;
+            around = outer;
         } else if (tree instanceof IrFunction function) {
             function(function);
         } else if (tree instanceof IrProperty property && !property.isFakeOverride()) {
@@ -481,7 +519,7 @@ final class Flow {
         if (info != null && info.isAdded) {
             return;
         }
-        Project.MethodInfo around = method;
+        Project.MethodInfo outer = method;
         method = info != null ? info : method;
         for (IrValueParameter param : function.getParameters()) {
             if (param.getDefaultValue() != null) {
@@ -490,7 +528,7 @@ final class Flow {
             }
         }
         body(function.getBody());
-        method = around;
+        method = outer;
     }
 
     private void body(IrBody body) {
@@ -702,11 +740,11 @@ final class Flow {
         int next = 0;
         for (IrValueParameter param : asked.getParameters()) {
             if (param != asked.getDispatchReceiverParameter() && next < function.args().length - 1) {
-                shapes.flow(info != null ? declared(param) : shapes.fresh(param.getType(), env), function.args()[next++]);
+                shapes.flow(info != null ? shapes.used(declared(param), env) : shapes.fresh(param.getType(), env), function.args()[next++]);
             }
         }
         Shapes.Shape result = function.args()[function.args().length - 1];
-        shapes.flow(result, info != null ? result(asked) : shapes.fresh(asked.getReturnType(), env));
+        shapes.flow(result, info != null ? shapes.used(result(asked), env) : shapes.fresh(asked.getReturnType(), env));
     }
 
     private Shapes.Shape elements(IrVararg all) {
@@ -755,17 +793,18 @@ final class Flow {
             args.add(each == null ? null : value(each));
         }
         Project.Access access = project.access(tree);
+        int self = called.getDispatchReceiverParameter() == null ? -1 : 0;
         if (access != null) {
+            Map<IrTypeParameter, Shapes.Shape> env = self == 0 ? env(args.get(0), access.field().owner.tree) : Shapes.NOTHING;
             if (access.sets()) {
-                shapes.flow(args.get(args.size() - 1), field(access.field()));
+                give(args.get(args.size() - 1), field(access.field()), env);
                 early.goes(tree.getArguments().get(args.size() - 1), access.field());
                 return null;
             }
-            Shapes.Shape field = field(access.field());
+            Shapes.Shape field = shapes.used(field(access.field()), env);
             // A lazy value: what the function gives.
-            return access.field().isLazy() ? libraryObject(field.args()[0]) : field;
+            return access.field().isLazy() ? libraryObject(field.args()[0]) : known(field, tree);
         }
-        int self = called.getDispatchReceiverParameter() == null ? -1 : 0;
         if (self == 0) {
             needs(tree, tree.getArguments().get(0), args.get(0));
         }
@@ -785,21 +824,22 @@ final class Flow {
             return uses.call(tree, called, args);
         }
         IrFunction target = Project.target(called);
+        Shapes.Shape made = tree instanceof IrConstructorCall ? shapes.fresh(tree.getType()) : null;
+        Map<IrTypeParameter, Shapes.Shape> env = env(tree, target, made, args);
         for (int i = self + 1; i < Math.min(args.size(), target.getParameters().size()); i++) {
-            shapes.flow(args.get(i), declared(target.getParameters().get(i)));
+            give(args.get(i), declared(target.getParameters().get(i)), env);
             if (Early.checks(target)) {
                 needs(tree, tree.getArguments().get(i), args.get(i));
             } else {
                 early.goes(tree.getArguments().get(i), target.getParameters().get(i));
             }
         }
-        if (tree instanceof IrConstructorCall) {
-            Shapes.Shape made = shapes.fresh(tree.getType());
-            shapes.flow(self(IrUtilsKt.getParentAsClass(called)), made);
+        if (made != null) {
+            graph.edge(self(IrUtilsKt.getParentAsClass(called)).node(), made.node());
             return made;
         }
         if (info != null && info.isAdded) {
-            return added(tree, info, args);
+            return added(tree, info, args, env);
         }
         if (info != null) {
             for (IrSimpleFunction given : info.givenByLibrary) {
@@ -809,27 +849,113 @@ final class Flow {
                 }
             }
         }
-        // What the type arguments of the call make of the result: only its structure, the places are one for all calls.
-        Shapes.Shape result = result(target);
-        if (Types.parameter(target.getReturnType()) == null) {
-            return result;
+        // A HashSet<T> that the function made is in the order of what the caller puts in.
+        shapes.enter(result(target), env);
+        return known(shapes.used(result(target), env), tree);
+    }
+
+    /** What the type parameters of a function, and of the class of its object, stand for in one call. */
+    private Map<IrTypeParameter, Shapes.Shape> env(IrFunctionAccessExpression tree, IrFunction target, Shapes.Shape made, List<Shapes.Shape> args) {
+        Map<IrTypeParameter, Shapes.Shape> env = new HashMap<>();
+        IrClass of = target.getParent() instanceof IrClass in ? in : null;
+        if (target instanceof IrConstructor) {
+            // In the code of a class: the constructor of the one above, or another one of its own.
+            Shapes.Shape object = made != null ? made : of == around ? self(of) : shapes.superOf(around, types.name(of));
+            env.putAll(object == null ? Shapes.NOTHING : shapes.env(object, of));
+            shapes.bounds(Shapes.parameters(of), env);
+            if (object != null && object != selves.get(of) && !env.isEmpty()) {
+                shapes.enter(self(of), env);
+                objects.computeIfAbsent(of, t -> new ArrayList<>()).add(object);
+            }
+            if (of.isInner() && of.getParent() instanceof IrClass outer && target.getDispatchReceiverParameter() != null) {
+                // The outer object is made with the same.
+                env(args.get(0), outer).forEach((param, known) -> {
+                    if (env.containsKey(param)) {
+                        both(known, env.get(param));
+                    }
+                });
+            }
+            return env;
         }
-        Shapes.Shape known = shapes.fresh(tree.getType());
-        shapes.flow(result, known);
+        if (target.getDispatchReceiverParameter() != null) {
+            env.putAll(env(args.get(0), of));
+        }
+        List<IrTypeParameter> own = target.getTypeParameters();
+        for (int i = 0; i < own.size(); i++) {
+            env.put(own.get(i), shapes.fresh(tree.getTypeArguments().get(i)));
+        }
+        shapes.bounds(own, env);
+        return env;
+    }
+
+    /** What the type parameters of the class stand for in one object of it. */
+    private Map<IrTypeParameter, Shapes.Shape> env(Shapes.Shape on, IrClass of) {
+        List<IrTypeParameter> params = of == null ? List.of() : Shapes.parameters(of);
+        if (params.isEmpty()) {
+            return Shapes.NOTHING;
+        }
+        Map<IrTypeParameter, Shapes.Shape> env = on == null ? new HashMap<>() : shapes.env(on, of);
+        Shapes.Shape self = self(of);
+        for (int i = 0; i < params.size(); i++) {
+            Shapes.Shape known = env.get(params.get(i));
+            if (known == null) {
+                // The type of the object does not say: it can be any one of the class.
+                ofAll.add(params.get(i));
+                env.put(params.get(i), self.args()[i]);
+            } else if (known.type() == null) {
+                Shapes.Shape any = shapes.fresh(null);
+                shapes.flow(known, any);
+                shapes.flow(self.args()[i], any);
+                env.put(params.get(i), any);
+            }
+        }
+        return env;
+    }
+
+    /** What code gives to an object it does not know goes to all of them. */
+    private void toAll(IrClass type, Shapes.Shape one) {
+        List<IrTypeParameter> params = Shapes.parameters(type);
+        Map<IrTypeParameter, Shapes.Shape> env = shapes.env(one, type);
+        for (int i = 0; i < params.size(); i++) {
+            if (ofAll.contains(params.get(i))) {
+                shapes.flow(self(type).args()[i], env.get(params.get(i)));
+            }
+        }
+    }
+
+    /** A value goes to a place of generic code. */
+    private void give(Shapes.Shape value, Shapes.Shape place, Map<IrTypeParameter, Shapes.Shape> env) {
+        shapes.flow(value, shapes.used(place, env));
+        shapes.enter(place, env);
+    }
+
+    /** A value of generic code where the use says what it is: then it has places for its parts. */
+    private Shapes.Shape known(Shapes.Shape shape, IrExpression use) {
+        IrTypeParameter param = shape.type() == null ? null : Types.parameter(shape.type());
+        if (param == null || param == Types.parameter(use.getType())) {
+            return shape;
+        }
+        Shapes.Shape known = shapes.fresh(use.getType());
+        both(shape, known);
         return known;
     }
 
     /** What Kotlin adds to a data class or an enum. */
-    private Shapes.Shape added(IrFunctionAccessExpression tree, Project.MethodInfo info, List<Shapes.Shape> args) {
+    private Shapes.Shape added(IrFunctionAccessExpression tree, Project.MethodInfo info, List<Shapes.Shape> args,
+            Map<IrTypeParameter, Shapes.Shape> env) {
         List<Project.FieldInfo> parts = info.owner.components();
         if (info.name.matches("component\\d+")) {
-            return field(parts.get(Integer.parseInt(info.name.substring("component".length())) - 1));
+            Project.FieldInfo part = parts.get(Integer.parseInt(info.name.substring("component".length())) - 1);
+            return known(shapes.used(field(part), env), tree);
         }
         if (info.name.equals("copy")) {
             for (int i = 1; i < args.size(); i++) {
-                shapes.flow(args.get(i), field(parts.get(i - 1)));
+                give(args.get(i), field(parts.get(i - 1)), env);
             }
-            return self(info.owner.tree);
+            Shapes.Shape copy = shapes.fresh(tree.getType());
+            both(args.get(0), copy);
+            graph.edge(self(info.owner.tree).node(), copy.node());
+            return copy;
         }
         if (info.name.equals("toString")) {
             text(tree, args.get(0));

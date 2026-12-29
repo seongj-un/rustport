@@ -52,6 +52,8 @@ final class Shapes {
 
     /** Whether some code puts a value into a List or a Map: it asks whether it is one that can be changed. */
     boolean areAllWritten;
+    /** Whether a class of the project may take a value of an {@code out T}, or give one of an {@code in T}. */
+    boolean isUnsafe;
 
     Shapes(Project project) {
         this.project = project;
@@ -106,14 +108,93 @@ final class Shapes {
         return name == null || name.equals(Types.OBJECT);
     }
 
+    /** The type parameters that a type of the class has arguments for, in their order: after its own those of the classes around an inner one. */
+    static List<IrTypeParameter> parameters(IrClass type) {
+        if (!type.isInner() || !(type.getParent() instanceof IrClass around)) {
+            return type.getTypeParameters();
+        }
+        List<IrTypeParameter> all = new ArrayList<>(type.getTypeParameters());
+        all.addAll(parameters(around));
+        return all;
+    }
+
     /** The type parameters of the class of a value with their places; {@code self} has them for its class or one below. */
     Map<IrTypeParameter, Shape> env(Shape self, IrClass of) {
         Shape at = asSuper(self, of);
+        return at == null ? new HashMap<>() : arguments(at, of);
+    }
+
+    private static Map<IrTypeParameter, Shape> arguments(Shape shape, IrClass of) {
+        List<IrTypeParameter> params = parameters(of);
         Map<IrTypeParameter, Shape> env = new HashMap<>();
-        for (int i = 0; at != null && i < at.args.length && i < of.getTypeParameters().size(); i++) {
-            env.put(of.getTypeParameters().get(i), at.args[i]);
+        for (int i = 0; i < Math.min(shape.args.length, params.size()); i++) {
+            env.put(params.get(i), shape.args[i]);
         }
         return env;
+    }
+
+    // Generic code has one place for each thing it declares. What a type
+    // parameter stands for is apart in each use of it: a value of a T comes
+    // from one of the same use, so nothing goes from the code to a use there.
+
+    /** What the type parameter that the type of the place is stands for; null when it is none, or not known. */
+    private static Shape standsFor(Shape place, Map<IrTypeParameter, Shape> env) {
+        IrTypeParameter param = place.type == null ? null : Types.parameter(place.type);
+        return param == null ? null : env.get(param);
+    }
+
+    /** The place in one use: with what {@code env} has where the declaration has a type parameter. */
+    Shape used(Shape place, Map<IrTypeParameter, Shape> env) {
+        Shape known = standsFor(place, env);
+        if (known != null) {
+            return known;
+        }
+        Shape[] args = new Shape[place.args.length];
+        boolean isSame = true;
+        for (int i = 0; i < args.length; i++) {
+            args[i] = used(place.args[i], env);
+            isSame &= args[i] == place.args[i];
+        }
+        return isSame ? place : new Shape(place.type, place.node, args, place.inside);
+    }
+
+    /** The code sees at the place what its type parameters stand for in one use. */
+    void enter(Shape place, Map<IrTypeParameter, Shape> env) {
+        Shape known = standsFor(place, env);
+        if (known == null) {
+            for (Shape arg : place.args) {
+                enter(arg, env);
+            }
+        } else if (known != place) {
+            onto(known, place);
+            // Of C : MutableCollection<T>, the code puts a T into it.
+            Shape at = place.args.length == 0 ? null : asSuper(known, Types.classOf(Types.bound(place.type)));
+            for (int i = 0; at != null && i < Math.min(at.args.length, place.args.length); i++) {
+                Shape asked = used(place.args[i], env);
+                flow(at.args[i], asked);
+                flow(asked, at.args[i]);
+                enter(place.args[i], env);
+            }
+        }
+    }
+
+    /** {@code U : T}: a value of a U may go where a T does. */
+    void bounds(List<IrTypeParameter> params, Map<IrTypeParameter, Shape> env) {
+        for (IrTypeParameter each : params) {
+            for (IrType bound : each.getSuperTypes()) {
+                if (Types.parameter(bound) != null) {
+                    flow(env.get(each), env.get(Types.parameter(bound)));
+                }
+            }
+        }
+    }
+
+    /** What the value and its parts have, at a place that does not tell them apart. */
+    private void onto(Shape from, Shape to) {
+        graph.edge(from.node, to.node);
+        show(from, to.node);
+        graph.edge(from.inside, to.inside);
+        hold(from, to.inside);
     }
 
     /** The value as one of a class above its own; null when it is none. */
@@ -133,16 +214,14 @@ final class Shapes {
         if (!types.above(from).contains(name)) {
             return null;
         }
-        Map<IrTypeParameter, Shape> env = new HashMap<>();
-        for (int i = 0; i < shape.args.length && i < from.getTypeParameters().size(); i++) {
-            env.put(from.getTypeParameters().get(i), shape.args[i]);
-        }
+        Map<IrTypeParameter, Shape> env = arguments(shape, from);
         for (IrType each : from.getSuperTypes()) {
             IrClass above = Types.classOf(each);
             if (above != null && types.above(above).contains(name)) {
                 Shape found = asSuper(fresh(each, env).at(shape.node), target);
-                if (found != null && project.type(from) != null) {
-                    link(superOf(from, name), found);
+                Shape inCode = found == null || project.type(from) == null ? null : superOf(from, name);
+                for (int i = 0; inCode != null && i < Math.min(inCode.args.length, found.args.length); i++) {
+                    link(inCode.args[i], found.args[i], parameters(from));
                 }
                 return found;
             }
@@ -181,11 +260,19 @@ final class Shapes {
         return null;
     }
 
-    /** The arguments of two values of one class are the same places. */
-    private void link(Shape one, Shape other) {
-        for (int i = 0; one != null && i < Math.min(one.args.length, other.args.length); i++) {
-            flow(one.args[i], other.args[i]);
-            flow(other.args[i], one.args[i]);
+    /** What the code of a class says it is above, and what one object of it is there, are the same but for the {@code params} of the class. */
+    private void link(Shape inCode, Shape one, List<IrTypeParameter> params) {
+        if (inCode.type != null && params.contains(Types.parameter(inCode.type))) {
+            onto(one, inCode);
+        } else if (inCode.args.length == 0 || inCode.args.length != one.args.length) {
+            flow(inCode, one);
+            flow(one, inCode);
+        } else {
+            graph.edge(inCode.node, one.node);
+            graph.edge(one.node, inCode.node);
+            for (int i = 0; i < one.args.length; i++) {
+                link(inCode.args[i], one.args[i], params);
+            }
         }
     }
 
@@ -232,11 +319,12 @@ final class Shapes {
         for (int i = 0; i < Math.min(from.args.length, to.args.length); i++) {
             Variance variance = type == null || i >= type.getTypeParameters().size() ? Variance.INVARIANT
                     : type.getTypeParameters().get(i).getVariance();
-            if (variance != Variance.IN_VARIANCE) {
+            boolean isBoth = isUnsafe && type != null && project.type(type) != null;
+            if (variance != Variance.IN_VARIANCE || isBoth) {
                 flow(from.args[i], to.args[i]);
             }
             // Through a list that can be changed, a value goes both ways.
-            if (variance != Variance.OUT_VARIANCE || areAllWritten && (onlyGives(from.type) || onlyGives(to.type))) {
+            if (variance != Variance.OUT_VARIANCE || isBoth || areAllWritten && (onlyGives(from.type) || onlyGives(to.type))) {
                 flow(to.args[i], from.args[i]);
             }
         }

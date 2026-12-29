@@ -162,6 +162,7 @@ Kotlin 프런트엔드(issue #345)는 위의 "Java 필드"를 같은 뜻으로 �
   - `sets`(기본 생성자): 필드이기도 한 매개변수(`class Row(val name: String)`). 필드에 넣는 코드가 원문에 없습니다.
   - `leaks_this`(생성자): 뜻은 Java와 같습니다. 접근자를 직접 쓴 프로퍼티나 추상 프로퍼티를 읽는 것은 메서드를 부르는 것이고, 필드만 있는 프로퍼티를 읽는 것은 아닙니다. `by lazy`의 람다는 생성자가 그 값을 읽을 때만 셉니다. 객체를 쓰지 않는 `object : ..`와 람다는 세지 않습니다(Java에서는 이름 없는 클래스가 언제나 바깥 객체를 가집니다).
   - 기본값이 있는 매개변수는 원문을 `default`에 적습니다. 인자를 빼고 부르는 메서드(`shout$default`)는 적지 않습니다.
+- 실행마다 달라지는 글, 순서, 해시 코드는 Java처럼 값을 따라가 찾고, 쓰는 자리를 `unsupported`에 적습니다. 타입 매개변수가 뜻하는 것은 쓰는 곳마다 따로 봅니다: `Box(list).v.add(x)`로 넣은 값은 `list`에도 있고, `Box<Sure>`는 다른 곳의 `Box<Odd>` 때문에 멈추지 않습니다. 타입 매개변수가 없는 자리(`val all: MutableList<Val>`)와 `is Box<*>`로 되찾은 값은 프로그램에 자리가 하나라서, 그곳을 쓰는 다른 코드도 함께 멈출 수 있습니다.
 - `raises`와 `traps`는 Java와 같습니다. Kotlin에는 검사하는 예외가 없으므로 `declared_throws`는 `@Throws`가 적은 것입니다. `inline` 함수와 표준 라이브러리에 준 람다는 부른 자리에서 도는 것으로 셉니다.
 - 타입
   - 원문의 `?`는 언제나 `jvm_nullable`입니다(null이 오지 않아도). JDK가 준 값처럼 Kotlin이 null인지 모르는 타입은 Java와 같은 값 흐름으로 정합니다. 원문에 `?`가 없어도 값을 넣기 전에 읽을 수 있는 필드에는 붙습니다. `lateinit`는 언제나 그렇고, 읽는 곳에 `UninitializedPropertyAccessException`이 붙습니다.

@@ -601,6 +601,69 @@ fn what_differs_from_run_to_run_stops_as_in_java() {
     );
 }
 
+/// A text and an order that differ from run to run go with a value into a
+/// type parameter below another one, into an object of an inner class, and
+/// along with an object whose type is not known until `is Box<*>`, `as
+/// Box<*>` or a declaration with parts names it again. Each way has a class
+/// of its own.
+#[test]
+fn a_text_and_an_order_go_through_every_type_that_holds_them_as_in_java() {
+    let (java, kotlin) = assert_twins(
+        "shown",
+        &[
+            fills!("Box", "v: T", "v"),
+            (
+                "Chain",
+                "  .first: Chain.Node? mutated",
+                "  .first: Chain.Node? mutated\n  each: first",
+            ),
+            (
+                "Chain.Node",
+                "  Node(v: T) void",
+                "  Node(v: T) void fills v",
+            ),
+            fills!("Base", "v: T", "v"),
+            fills!("Case", "v: T", "v"),
+            fills!("Shelf", "v: T", "v"),
+            fills!("Plain", "v: T", "v"),
+            ("Full", "record Full", "data Full of held"),
+            (
+                "Full",
+                "  Full(held: T) void implicit",
+                "  Full(held: T) void fills held",
+            ),
+            // Nobody has an object of the class of a file.
+            ("Main", "class Main identity", "class Main file"),
+            // `Map.of` refuses a key it has already, `mapOf` does not.
+            (
+                "Main",
+                "  sure() void traps IllegalArgumentException IndexOutOfBoundsException",
+                "  sure() void traps IndexOutOfBoundsException",
+            ),
+        ],
+    );
+    let text = |of: &str| format!("text that differs from run to run (toString of {of})");
+    let order = "order that differs from run to run (HashSet by the enum Color)";
+    let ways = [
+        text("InWith"),
+        text("InNode"),
+        text("InLow"),
+        text("InCast"),
+        text("InList"),
+        text("InDeep"),
+        text("InFull"),
+        text("InMap"),
+        order.to_string(),
+        text("InUp"),
+    ];
+    let why = |program: &Program| -> Vec<String> {
+        let all = program.unsupported.iter();
+        all.map(|u| u.construct.clone()).collect()
+    };
+    assert_eq!(why(&java), ways);
+    assert_eq!(why(&kotlin), ways);
+}
+
 /// What a function writes: the call, the path, the options and the bits.
 fn writes(program: &Program, class: &str) -> Vec<String> {
     let Item::Class(class) = item(program, class) else {
@@ -1254,6 +1317,107 @@ fn a_text_and_an_order_are_followed_by_every_way() {
             assert!(is_there, "{}: {raises:?}", module.file);
         }
     }
+}
+
+/// What a type parameter stands for is apart in each use of generic code: a
+/// value put into a list that came out of a generic field or function is in
+/// the list it was before (`Box(list).v.add(x)`), and what one use holds
+/// does not stop another. Each line of `generic.txt` is a program of its
+/// own, with a function where a text or an order differs from run to run and
+/// one of the same code where nothing does. A `*` is behind the names where
+/// both share a place that has no type parameter, so both stop.
+#[test]
+fn generic_code_keeps_what_each_use_holds() {
+    let colors = "listOf(Color.RED, Color.GREEN)";
+    let sets = [format!("HashSet({colors})"), format!("ArrayList({colors})")];
+    let mut files = vec![(
+        "Base.kt".to_string(),
+        "package base\n\ninterface Val\n\nclass Odd : Val\n\nclass Sure : Val {\n    override fun toString(): String = \"sure\"\n}\n\nenum class Color { RED, GREEN }\n\nclass Key\n".to_string(),
+    )];
+    let mut main = String::from("fun main() {\n");
+    let mut ways = Vec::new();
+    for line in include_str!("fixtures/kotlin/generic.txt").lines() {
+        let (name, code) = line.split_once(": ").unwrap();
+        let (declared, body) = code.split_once(" -- ").unwrap_or(("", code));
+        let (name, is_shared) = match name.strip_suffix('*') {
+            Some(name) => (name, true),
+            None => (name, false),
+        };
+        // $V: a value, $H: a collection, $K: a key and $Q its type, $A: anything.
+        let of = |value: &str, set: &str, key: &str, ty: &str, any: &str| {
+            let body = body.replace("$V", value).replace("$H", set);
+            let body = body.replace("$K", key).replace("$Q", ty);
+            body.replace("$A", any)
+        };
+        let differs = of("Odd()", &sets[0], "Key()", "Key", "Odd()");
+        let same = of("Sure()", &sets[1], "1", "Int", "\"x\"");
+        files.push((
+            format!("{name}.kt"),
+            format!("package g_{name}\n\nimport base.*\n\n{declared}\nfun differs() {{ {differs} }}\nfun same() {{ {same} }}\n"),
+        ));
+        main.push_str(&format!("    g_{name}.differs()\n    g_{name}.same()\n"));
+        ways.push((format!("{name}.kt"), is_shared, code));
+    }
+    files.push(("Main.kt".to_string(), main + "}\n"));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let program = read_files(&files);
+    assert_eq!(ways.len(), 276);
+    let (mut missed, mut wrong) = (Vec::new(), Vec::new());
+    for (file, is_shared, code) in &ways {
+        let stops = program.unsupported.iter().filter(|u| u.file == *file);
+        let stops: Vec<(u32, &str)> = stops.map(|u| (u.line, u.construct.as_str())).collect();
+        let is_known = |why: &str| {
+            why.starts_with("text that differs from run to run (")
+                || why.starts_with("order that differs from run to run (")
+                || why.starts_with("hash code that differs from run to run (")
+        };
+        if stops.is_empty() {
+            missed.push(format!("{file}: {code}"));
+        }
+        // Line 5 has what is declared, 6 what differs and 7 what does not.
+        let is_same_stopped = stops.iter().any(|(line, _)| *line == 7);
+        if stops.iter().any(|(_, why)| !is_known(why)) || is_same_stopped != *is_shared {
+            wrong.push(format!("{file}: {stops:?}\n{code}"));
+        }
+    }
+    assert!(missed.is_empty(), "not found:\n{}", missed.join("\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Behind a cast that the JVM does not check, nothing says that the list is
+/// the one from before: the cast stops.
+#[test]
+fn a_value_put_in_behind_an_unchecked_cast_stops_at_the_cast() {
+    let program = read(
+        r#"class Odd
+
+class Box<T>(var v: T)
+
+fun main() {
+    val b = Box(mutableListOf<Odd>())
+    val o: Any = b
+    (o as Box<MutableList<Odd>>).v.add(Odd())
+    println(b.v.size)
+    val l = mutableListOf<Odd>()
+    val p: Any = l
+    if (p is MutableList<*>) (p as MutableList<Odd>).add(Odd())
+    println(l.size)
+}
+"#,
+    );
+    assert_eq!(
+        unsupported(&program),
+        [
+            (
+                8,
+                "cast that the JVM does not check (Box<java.util.List<Odd>>)"
+            ),
+            (12, "cast that the JVM does not check (java.util.List<Odd>)"),
+        ]
+    );
 }
 
 const MAIN: &str = "fun main() {}\n";
