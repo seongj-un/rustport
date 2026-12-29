@@ -719,9 +719,11 @@ pub(super) const RESERVED_TYPE_NAMES: &[&str] = &[
 /// interfaces took more than 2 GB (issue #137). What is past the limit is
 /// refused with the reason.
 ///
-/// It is what `cargo check` takes: rustc holds up to 2 MiB per KB of
-/// structs, and a build may hold 2 GiB ([`crate::sandbox`]). With 8 MiB a
-/// skeleton within the limit failed there (issue #170: from about 1 MB on).
+/// It is what `cargo check` takes of most shapes: rustc holds up to 2 MiB
+/// per KB of structs, and a build may hold 2 GiB ([`crate::sandbox`]). With
+/// 8 MiB a skeleton within the limit failed there (issue #170: from about 1
+/// MB on with fields of one letter). Structs read from JSON and fields of a
+/// type parameter take more and can still fail within it (docs/convert.md).
 pub(super) const UNNAMED_BYTES: usize = 768 << 10;
 
 /// The same for the survey of a partial conversion, which no compiler
