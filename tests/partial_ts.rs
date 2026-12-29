@@ -2008,6 +2008,167 @@ export function throughNamespace(n: number): string { return consts.homeText + S
     }
 }
 
+/// Issue #314 (the security review of PR #361): the outside modules a file
+/// passes on whole are one list, which every name only they can give and
+/// every use of such a name share. What a function names of them is what
+/// it was when each use had a list of its own: the list alone (`before`
+/// and `after` the functions that add to it, so none of those changed
+/// it), named twice, with a module that is not in it (`one.ts` passes a
+/// single module on, so its names are that module's), with one that is,
+/// with the list of another file, and the same through the initializers
+/// of the constants a function reads.
+#[test]
+fn ts_facts_merge_the_outside_modules_of_names_passed_on_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("merged").join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("both.ts"),
+        "export * from \"node:url\";\nexport * from \"node:os\";\n",
+    );
+    write(
+        &src.join("more.ts"),
+        "export * from \"node:os\";\nexport * from \"node:fs\";\n",
+    );
+    write(&src.join("one.ts"), "export * from \"node:zlib\";\n");
+    write(
+        &src.join("core.ts"),
+        r#"import { fileURLToPath as direct } from "node:url";
+import { fileURLToPath as either, pathToFileURL as back } from "./both.ts";
+import { homedir as more } from "./more.ts";
+import { gzipSync as one } from "./one.ts";
+
+const where = `${either("file:///x")}`;
+const there = `${more()}`;
+
+export function before(u: string): string { return either(u); }
+export function twice(u: string): string { return either(back(u).href); }
+export function withOne(u: string): string { return either(u) + String(one(u)); }
+export function withItsOwn(u: string): string { return either(u) + direct(u); }
+export function twoLists(u: string): string { return either(u) + more(); }
+export function read(p: string): boolean { return p === where; }
+export function readBoth(p: string): boolean { return p === where || p === there; }
+export function readAndOne(p: string): boolean { return p === where || String(one(p)) === p; }
+export function after(u: string): string { return back(u).href; }
+export function none(n: number): number { return n + 1; }
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let external = |name: &str| {
+        let id = format!("core.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        f.unwrap_or_else(|| panic!("{id}")).external.join(",")
+    };
+    for (name, modules) in [
+        ("before", "os,url"),
+        ("twice", "os,url"),
+        ("withOne", "os,url,zlib"),
+        ("withItsOwn", "os,url"),
+        ("twoLists", "fs,os,url"),
+        ("read", "os,url"),
+        ("readBoth", "fs,os,url"),
+        ("readAndOne", "os,url,zlib"),
+        ("after", "os,url"),
+        ("none", ""),
+    ] {
+        assert_eq!(external(name), modules, "{name}");
+    }
+}
+
+/// The names only outside modules passed on whole can give, at their worst
+/// (issue #314, the security review of PR #361): `stars.ts` passes `k`
+/// outside modules on, and of the names only they can give, one is called
+/// `uses` times by one function, `names` are called once each by another,
+/// and `consts` set a constant each that a third function compares with.
+fn passed_on_whole_shapes(src: &Path, k: usize, uses: usize, names: usize, consts: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut stars = String::new();
+    for i in 0..k {
+        stars.push_str(&format!("export * from \"m{i}\";\n"));
+    }
+    write(&src.join("stars.ts"), &stars);
+    let mut often = String::from(
+        "import { n } from \"./stars.ts\";\nexport function often(p: string): void {\n",
+    );
+    for _ in 0..uses {
+        often.push_str("  n(p);\n");
+    }
+    often.push_str("}\n");
+    write(&src.join("uses.ts"), &often);
+    let mut each = String::from("import {");
+    for i in 0..names {
+        each.push_str(&format!(" n{i},"));
+    }
+    each.push_str(" } from \"./stars.ts\";\nexport function each(p: string): void {\n");
+    for i in 0..names {
+        each.push_str(&format!("  n{i}(p);\n"));
+    }
+    each.push_str("}\n");
+    write(&src.join("names.ts"), &each);
+    let mut same = String::from("import {");
+    for i in 0..consts {
+        same.push_str(&format!(" v{i},"));
+    }
+    same.push_str(" } from \"./stars.ts\";\n");
+    for i in 0..consts {
+        same.push_str(&format!("const c{i} = `${{v{i}()}}`;\n"));
+    }
+    same.push_str("export function same(p: string): number {\n  let hits = 0;\n");
+    for i in 0..consts {
+        same.push_str(&format!("  if (p === c{i}) hits += 1;\n"));
+    }
+    same.push_str("  return hits;\n}\n");
+    write(&src.join("consts.ts"), &same);
+}
+
+/// The facts of `passed_on_whole_shapes` take time in proportion to its
+/// size: four times the modules, uses, names and constants (3000, 60,000,
+/// 500 and 500) take less than eight times as long, halfway between work in
+/// proportion (four times) and modules times uses or names (sixteen times).
+/// Nearer to four a CI runner decides (`in_proportion` in
+/// tests/partial_py.rs). Each of the three functions names every module, in
+/// order and each once. The modules were listed again for each name, and the
+/// list was sorted again at each use.
+#[test]
+fn ts_facts_of_3000_modules_passed_on_whole_read_in_time() {
+    let took = timed(8.0, 0.0, || {
+        let mut took = Vec::new();
+        for k in [750usize, 3000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            let consts = k / 6;
+            passed_on_whole_shapes(&src, k, 20 * k, k / 6, consts);
+            let mut modules: Vec<String> = (0..k).map(|i| format!("m{i}")).collect();
+            modules.sort();
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            took.push(started.elapsed().as_secs_f64());
+            let f = |id: &str| {
+                let f = facts.facts.functions.iter().find(|f| f.id == id);
+                f.unwrap_or_else(|| panic!("{id}"))
+            };
+            for id in ["uses.ts:often", "names.ts:each", "consts.ts:same"] {
+                assert_eq!(f(id).external, modules, "k={k}: {id}");
+            }
+            let same = f("consts.ts:same");
+            assert_eq!(same.reads_state.len(), consts, "k={k}");
+            assert_eq!(same.reads_state[0], "consts.ts:c0", "k={k}");
+            assert!(
+                same.writes_state.is_empty(),
+                "k={k}: {:?}",
+                same.writes_state
+            );
+        }
+        took
+    });
+    assert!(
+        took[1] < 8.0 * took[0],
+        "750 modules {:.2}s, 3000 modules {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// Issue #353: `partial_facts.mjs` takes a core to be able to write these
 /// members of `node:path` and nothing else of an outside module. That
 /// list is the script's own, in JavaScript, so it is held here against
