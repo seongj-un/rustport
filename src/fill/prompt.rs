@@ -379,6 +379,7 @@ already goes on and takes one of the close() with it (e.add_suppressed(&closing)
 the close() goes on. Only after the last close() run catch and finally.
 - Java works out operands and arguments from left to right, each once. Put them in `let`s where Rust \
 would do it in another order or borrows too long.
+- `assert` does nothing, as java runs without -ea: leave it out, its condition and message too.
 - Static initialization is the rules': never call class_init(). Where the crate has hello and hello_body, \
 call hello, which runs the initialization of its class first.
 - A constructor does in order what Java's does: super(..), then the first values of the fields and the \

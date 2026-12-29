@@ -50,6 +50,7 @@ fn the_java_system_prompt_holds_the_rules_of_the_bodies() {
         "wrapping_add, wrapping_sub, wrapping_mul and wrapping_neg",
         "jvm::div(a, b)? and jvm::rem(a, b)?",
         "count UTF-16 units",
+        "`assert` does nothing",
         "never call class_init()",
         "hello and hello_body, call hello",
         "Overloads have their parameter types in their names (add_int)",
