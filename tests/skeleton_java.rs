@@ -1065,6 +1065,136 @@ fn a_constructor_of_an_exception_says_what_it_ends_in() {
     );
 }
 
+/// Java makes one object of an exception, whichever constructor runs. Here
+/// `with_super` of the class below makes a new one of what the constructor
+/// above gives, so that one may not use the object: JDK 25 prints `lost 0`
+/// and `true true` for the first program, which would be `app` and `false
+/// false`.
+#[test]
+fn an_exception_with_others_below_it_does_not_use_itself_too_early() {
+    let stops = |classes: &str, made: &str| {
+        let made = Made::from(&format!(
+            r#"
+import java.util.*;
+public class Main {{
+    static final List<Object> ALL = new ArrayList<>();
+    static Object keep(Object o) {{ ALL.add(o); return o; }}
+{classes}
+    public static void main(String[] args) {{
+        Object e = {made};
+        System.out.println(ALL.contains(e) + " " + (ALL.get(0) instanceof Lost));
+    }}
+}}
+"#
+        ));
+        made.stops()
+    };
+    let stop = |line: usize, class: &str| {
+        format!(
+            "Main.java:{line}: a constructor that uses the object it makes, in an exception with others below it (Main.{class})"
+        )
+    };
+    let app = r#"    static class App extends Exception {
+        App() { super("app"); ALL.add(this); System.out.println(name()); }
+        String name() { return "app"; }
+    }
+    static class Lost extends App {
+        final int code;
+        Lost() { super(); code = 3; }
+        @Override String name() { return "lost " + code; }
+    }"#;
+    assert_eq!(stops(app, "new Lost()"), [stop(7, "App")]);
+    // The start of a field, a block, and a constructor further up.
+    let field = "    static class App extends Exception { final Object me = keep(this); }
+    static class Lost extends App { }";
+    assert_eq!(stops(field, "new Lost()"), [stop(6, "App")]);
+    let block = "    static class App extends Exception { { keep(this); } }
+    static class Lost extends App { }";
+    assert_eq!(stops(block, "new Lost()"), [stop(6, "App")]);
+    let above = "    static class Top extends Exception { Top() { keep(this); } }
+    static class App extends Top { App(int code) { } }
+    static class Lost extends App { Lost() { super(3); } }";
+    assert_eq!(stops(above, "new Lost()"), [stop(6, "Top"), stop(7, "App")]);
+    // One that is made with a body is below it too.
+    let body = "    static class Lost extends Exception { Lost() { keep(this); } int code() { return 1; } }";
+    assert_eq!(
+        stops(body, "new Lost() { @Override int code() { return 2; } }"),
+        [stop(6, "Lost")]
+    );
+}
+
+/// One below which there is none can use itself, and one that only sets its
+/// fields can have others below it.
+#[test]
+fn an_exception_uses_itself_where_none_is_below_it() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static final List<Object> ALL = new ArrayList<>();
+    static class Base extends Exception {
+        final int code;
+        int twice;
+        Base(int code) { super("base " + code); this.code = code; twice = this.code * 2; }
+        int twice() { return twice; }
+    }
+    static class Over extends Base {
+        Over(int n) { super(n); ALL.add(this); }
+        @Override int twice() { return -super.twice(); }
+    }
+    static class Leaf extends Exception {
+        final int n;
+        Leaf(int n) { super("leaf"); this.n = n; ALL.add(this); System.out.println(text()); }
+        String text() { return "n" + n; }
+    }
+    public static void main(String[] args) {
+        Over over = new Over(4);
+        Leaf leaf = new Leaf(3);
+        System.out.println((ALL.get(0) == over) + " " + (ALL.get(0) instanceof Over) + " " + over.twice() + " " + over.code + " " + over.getMessage());
+        System.out.println((ALL.get(1) == leaf) + " " + ALL.size());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let over = Over::new(4);
+let leaf = Leaf::new(3);
+let all = Main::all();
+let first = all.get(0).or_throw();
+let is_over = first.downcast::<jvm::Throwable>().is_some_and(|e| Over::catch(&e).is_some());
+jvm::system::out_println(&jvm::concat!(jvm::Object::same(&first, &jvm::v(&over)), " ", is_over, " ", over.twice(), " ", Base::from(over.clone()).fields.code, " ", over.get_message()));
+jvm::system::out_println(&jvm::concat!(jvm::Object::same(&all.get(1).or_throw(), &jvm::v(&leaf)), " ", all.size()));"#,
+        ),
+        ("Main::init_all", "jvm::ArrayList::new()"),
+        (
+            "Base::new",
+            r#"let made = jvm::Throwable::new("java.lang.Exception", jvm::concat!("base ", code));
+Base::with_super(made, BaseFields { code, twice: code * 2 })"#,
+        ),
+        ("Base::base_twice", "self.fields.twice"),
+        (
+            "Over::new",
+            r#"let e = Over::with_super(Base::new(n));
+Main::all().add(jvm::v(&e));
+e"#,
+        ),
+        ("Over::twice", "-self.super_twice()"),
+        (
+            "Leaf::new",
+            r#"let made = jvm::Throwable::new("java.lang.Exception", "leaf");
+let e = Leaf::with_super(made, LeafFields { n });
+Main::all().add(jvm::v(&e));
+jvm::system::out_println(&e.text());
+e"#,
+        ),
+        ("Leaf::text", r#"jvm::concat!("n", self.fields.n)"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "n3\ntrue true -8 4 base 4\ntrue 2\n");
+}
+
 /// An answer that gives an exception of the program as a whole value, as for
 /// any other class, would compile and be caught by no `catch` of its class.
 /// Only `with_super` and `catch` make what is in it.
