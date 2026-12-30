@@ -173,6 +173,11 @@ public class JvmLines extends JvmFiles {
         }
     }
 
+    /** Lines that note themselves, and when they are closed. */
+    static Stream<String> closing() {
+        return Stream.of("a", "b", "c").onClose(() -> note("!")).peek(JvmLines::note);
+    }
+
     static int rest(Iterator<String> it) {
         int n = 0;
         for (; it.hasNext(); n++) it.next();
@@ -304,6 +309,31 @@ public class JvmLines extends JvmFiles {
                 throw new UncheckedIOException(e);
             }
         }).limit(6).toList()));
+        // A stream that is used already is closed too.
+        kase("a flatMap of a file that is read", () -> used("long", s -> {
+            Iterator<String> it = s.iterator();
+            it.next();
+            return result(() -> Stream.of(1).flatMap(x -> s).count()) + result(() -> "" + rest(it));
+        }) + used("long", s -> {
+            Iterator<String> it = s.iterator();
+            it.next();
+            return result(() -> Stream.of(1).collect(Collectors.flatMapping(x -> s, Collectors.counting()))) + result(() -> "" + rest(it));
+        }));
+        kase("a flatMap closes what it is given", () -> all(
+            () -> Stream.of(1, 2).flatMap(x -> closing()).toList(),
+            () -> Stream.of(1, 2).flatMap(x -> closing()).limit(4).toList(),
+            () -> Stream.of(1, 2).flatMap(x -> closing().limit(2)).sorted().toList(),
+            () -> Stream.of(1, 2).flatMap(x -> closing().skip(9)).findFirst(),
+            () -> taken(Stream.of(1, 2).flatMap(x -> closing()).iterator()),
+            () -> Stream.of(1, 2).flatMap(x -> closing().map(y -> List.of(y).get(x))).count(),
+            () -> Stream.of(1, 2).flatMap(x -> closing()).map(y -> List.of(y).get(1)).toList(),
+            () -> Stream.of(1, 2).flatMap(x -> closing()).sorted((a, b) -> List.of(a).get(1).length()).toList(),
+            () -> Stream.of(1, 2).flatMap(x -> closing().sorted((a, b) -> List.of(a).get(1).length())).count(),
+            () -> Stream.of(1, 2).flatMap(x -> Stream.of(3, 4).flatMap(y -> closing())).count(),
+            () -> IntStream.of(1, 2).flatMap(x -> closing().mapToInt(String::length)).sum(),
+            () -> Stream.of(1, 2).flatMap(x -> Stream.concat(closing(), closing())).anyMatch("b"::equals),
+            () -> Stream.of(1, 2).collect(Collectors.flatMapping(x -> closing(), Collectors.toList())),
+            () -> Stream.of(1, 2).collect(Collectors.flatMapping(x -> closing().map(y -> List.of(y).get(x)), Collectors.toList()))));
         kase("lines that end where the room ends", () -> {
             StringBuilder b = new StringBuilder();
             for (int n = 8190; n < 8194; n++) {

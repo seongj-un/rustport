@@ -12,6 +12,7 @@ use super::files::Folder;
 use super::io::{brief, broken_pipe, pick, pipe};
 use super::streams::{Got, below, call, note, text};
 use super::{Cases, Digest, Rng, js, jvm, res, rs};
+use jvm::collectors::{counting, flat_mapping, to_list};
 use jvm::{
     BufferedReader, Comparator, InputStreamReader, IntStream, Iterator, JString, List, Object,
     Optional, Path, Stream, StringReader, Throwable, files, for_tests,
@@ -286,6 +287,12 @@ fn rest(it: &Iterator<JString>) -> Result<i32, Throwable> {
     Ok(n)
 }
 
+/// Lines that note themselves, and when they are closed.
+fn closing() -> Lines {
+    let lines = BufferedReader::new(StringReader::new("a\nb\nc"));
+    for_tests::lines_closing(&lines, || _ = note("", js("!"))).peek(noted)
+}
+
 /// How many lines come after the next one when `closed` is closed then.
 fn after(s: &Lines, closed: &Lines) -> Got {
     let it = s.iterator();
@@ -482,6 +489,70 @@ fn the_lines_of_a_file_match_the_jdk() {
             };
             Ok(text(&s.flat_map(more).limit(6)?.to_list()?))
         })
+    });
+    let is_used = |end: fn(Stream<'static, i32>, Lines) -> Got| {
+        used(&folder, "long", |s| {
+            let it = s.iterator();
+            it.next()?;
+            let of = call(|| end(Stream::of([1]), s.clone()));
+            Ok(of + &call(|| Ok(rest(&it)?.to_string())))
+        })
+    };
+    c.case("a flatMap of a file that is read", || {
+        is_used(|one, s| Ok(text(&one.flat_map(move |_| Ok(s.clone())).count()?)))
+            + &is_used(|one, s| {
+                let count = flat_mapping(move |_| Ok(s.clone()), &counting());
+                Ok(text(&one.collect(&count)?))
+            })
+    });
+    c.case("a flatMap closes what it is given", || {
+        let s = || Stream::of([1, 2]);
+        let flat = || s().flat_map(|_| Ok(closing()));
+        let fails = |x: JString| List::of([x]).get(1);
+        let failing = || Comparator::new(move |a: JString, _| Ok(fails(a)?.length()));
+        let at = |x: i32| closing().map(move |y| List::of([y]).get(x));
+        all([
+            &|| Ok(text(&flat().to_list()?)),
+            &|| Ok(text(&flat().limit(4)?.to_list()?)),
+            &|| {
+                let two = s().flat_map(|_| closing().limit(2));
+                Ok(text(&two.sorted().to_list()?))
+            },
+            &|| {
+                let none = s().flat_map(|_| closing().skip(9));
+                Ok(text(&none.find_first()?))
+            },
+            &|| taken(&flat().iterator()),
+            &|| Ok(text(&s().flat_map(move |x| Ok(at(x))).count()?)),
+            &|| Ok(text(&flat().map(fails).to_list()?)),
+            &|| Ok(text(&flat().sorted_by(&failing()).to_list()?)),
+            &|| {
+                let sorted = s().flat_map(move |_| Ok(closing().sorted_by(&failing())));
+                Ok(text(&sorted.count()?))
+            },
+            &|| {
+                let inner = |_| Ok(Stream::of([3, 4]).flat_map(|_| Ok(closing())));
+                Ok(text(&s().flat_map(inner).count()?))
+            },
+            &|| {
+                let lengths = |_| Ok(closing().map_to_int(|x| Ok(x.length())));
+                Ok(text(&IntStream::of([1, 2]).flat_map(lengths).sum()?))
+            },
+            &|| {
+                let twice = s().flat_map(|_| Ok(Stream::concat(&closing(), &closing())));
+                Ok(text(&twice.any_match(|x| Ok(x == "b"))?))
+            },
+            &|| {
+                Ok(text(
+                    &s().collect(&flat_mapping(|_| Ok(closing()), &to_list()))?,
+                ))
+            },
+            &|| {
+                Ok(text(
+                    &s().collect(&flat_mapping(move |x| Ok(at(x)), &to_list()))?,
+                ))
+            },
+        ])
     });
     c.case("lines that end where the room ends", || {
         let mut b = String::new();

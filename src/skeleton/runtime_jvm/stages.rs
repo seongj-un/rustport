@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 
 use super::exceptions::illegal_argument;
 use super::pipeline::{
-    Facts, How, LONGEST, Link, Order, Pipe, Rules, Sink, Size, Step, Varied, check_length,
+    Closing, Facts, How, LONGEST, Link, Order, Pipe, Rules, Sink, Size, Step, Varied, check_length,
 };
 use super::{Comparator, HashSet, Object, Set, Throwable, sorting, unsupported};
 
@@ -338,14 +338,14 @@ where
     }
 
     fn accept(&mut self, x: A) -> Step {
-        let inner = (self.change)(x)?;
+        let inner = Closing((self.change)(x)?);
         let FlatSink {
             next, how, done, ..
         } = self;
         if !how.short {
-            return inner.each(how, |x| next.accept(x));
+            return inner.0.each(how, |x| next.accept(x));
         }
-        inner.until(how, |x| {
+        inner.0.until(how, |x| {
             if !*done {
                 next.accept(x)?;
                 *done = next.done();

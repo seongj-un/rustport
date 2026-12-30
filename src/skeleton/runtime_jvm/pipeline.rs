@@ -390,6 +390,16 @@ pub(super) struct Pipe<'a, T> {
     used: Rc<Cell<bool>>,
 }
 
+/// A stream that `flatMap` was given: it is closed once it is used, also
+/// after an exception.
+pub(super) struct Closing<'a, T: 'static>(pub(super) Pipe<'a, T>);
+
+impl<T: 'static> Drop for Closing<'_, T> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 impl<T> Clone for Pipe<'_, T> {
     fn clone(&self) -> Self {
         Pipe {

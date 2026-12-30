@@ -14,7 +14,7 @@ use super::fixed_list::Fixed;
 use super::map::{By, Came, Groups};
 use super::object::is_one;
 use super::partition::partition;
-use super::pipeline::{How, Varied};
+use super::pipeline::{Closing, How, Varied};
 use super::stages::better;
 use super::{
     ArrayList, Collection, Collector, Comparator, DoubleSummaryStatistics, HashMap, HashSet,
@@ -522,7 +522,8 @@ pub fn flat_mapping<'a, T: Object, U: Object, R: 'a>(
             if varied.get() {
                 how.varied.set(true);
             }
-            change(x)?.0.each(how, |x| to.add(x))
+            let inner = Closing(change(x)?.0);
+            inner.0.each(how, |x| to.add(x))
         },
         |(to, ..)| to.finish(),
     )
