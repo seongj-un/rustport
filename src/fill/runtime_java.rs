@@ -1211,6 +1211,8 @@ mod tests {
         let mut seen = 0;
         for after in text.split("jvm::").skip(1) {
             let end = after.find(|c| !part(c) && c != ':').unwrap();
+            // The colon of the sentence is no part of the name.
+            let end = after[..end].trim_end_matches(':').len();
             let path: Vec<&str> = after[..end].split("::").filter(|p| !p.is_empty()).collect();
             let name = path.last().unwrap();
             let there = if after[end..].starts_with('!') {
