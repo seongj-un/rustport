@@ -482,6 +482,9 @@ final class LibraryUse {
             } else if (name.equals("removeIf") || name.equals("replaceAll") ? !isQuiet(trees) : !ORDER_FREE.contains(name)) {
                 flow.order(site, receiver);
             }
+        } else if (name.equals("flatMapping") && args.get(0).args().length > 0 && Loud.isLoud(project, flow, trees)) {
+            // As for flatMap: the elements come in the order of the streams that the function gives.
+            flow.order(site, args.get(0).args()[args.get(0).args().length - 1]);
         }
         for (int i = 0; i < args.size(); i++) {
             Shapes.Shape arg = args.get(i);

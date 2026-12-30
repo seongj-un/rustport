@@ -4828,16 +4828,31 @@ fn a_function_of_a_stream_changes_only_what_it_made() {
     file("Others", 0, others.map(String::from).to_vec(), true);
     // The streams that a function gives have an order too.
     let flat = |of: &str, end: &str| format!("List.of(1, 2).stream().flatMap(x -> {of}){end}");
+    let collected = |of: &str, down: &str| {
+        format!(
+            "List.of(1, 2).stream().collect(Collectors.flatMapping(x -> {of}.stream(), {down}))"
+        )
+    };
     let order = [
         flat("Set.of(1, 2, x + 3).stream()", ".toList().size()"),
         flat("Set.of(1, 2, x + 3).stream().map(y -> y + x)", ".findFirst().get()"),
         "IntStream.range(0, 2).flatMap(x -> Set.of(1, 2, x + 3).stream().mapToInt(y -> y)).limit(2).sum()".into(),
+        collected("Set.of(1, 2, x + 3)", "Collectors.filtering((Integer y) -> list.add(y), Collectors.counting())"),
+        collected("Set.of(1, 2, x + 3)", "Collectors.mapping((Integer y) -> { System.out.println(y); return y; }, Collectors.counting())"),
     ];
     file("Flat", 0, order.to_vec(), true);
     let none = [
         flat("Set.of(1, 2, x + 3).stream()", ".count()"),
         flat("Set.of(1, 2, x + 3).stream()", ".sorted().toList().size()"),
         flat("List.of(1, 2, x + 3).stream()", ".toList().size()"),
+        collected(
+            "Set.of(1, 2, x + 3)",
+            "Collectors.filtering((Integer y) -> y > 1, Collectors.counting())",
+        ),
+        collected(
+            "List.of(1, 2, x + 3)",
+            "Collectors.filtering((Integer y) -> list.add(y), Collectors.counting())",
+        ),
     ];
     file("Level", 0, none.to_vec(), false);
     let main = r#"import java.util.*;
