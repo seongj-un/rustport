@@ -141,6 +141,14 @@ impl<'p> Decl<'p> {
         snippet(self.item)
     }
 
+    /// Whether a method of its own calls `super.java(..)`. The body of a
+    /// constant of an enum is a type with methods of its own.
+    pub fn asks_super(&self, java: &str) -> bool {
+        let code = self.methods.iter().filter_map(|m| m.func);
+        code.map(|f| source::tokens(&f.snippet.source, 1))
+            .any(|tokens| supers(&tokens).get(java).is_some_and(|n| n.contains("")))
+    }
+
     /// The start of a line of its source, as long as the frontend shows one
     /// (`EXCERPT` in `frontends/java/Source.java`).
     pub fn excerpt(&self, line: u32) -> String {
@@ -166,6 +174,19 @@ pub(super) fn snippet(item: &Item) -> &ir::Snippet {
         Item::Interface(i) => &i.snippet,
         _ => unreachable!("Java has classes and interfaces"),
     }
+}
+
+/// [`Decl::of_super`] of a piece of the source.
+fn supers<'s>(tokens: &[Token<'s>]) -> BTreeMap<&'s str, BTreeSet<&'s str>> {
+    let mut found: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (i, w) in tokens.windows(3).enumerate() {
+        if w[0].is("super") && w[1].is(".") {
+            let before = tokens[..i].last_chunk::<2>();
+            let named = before.filter(|b| b[1].is(".")).map_or("", |b| b[0].text);
+            found.entry(w[2].text).or_default().insert(named);
+        }
+    }
+    found
 }
 
 /// Whether the types of the method name a type parameter.
@@ -227,14 +248,7 @@ impl<'p> Decls<'p> {
                 decls.by_name.insert((file, name), decls.all.len());
                 let source = snippet(item);
                 let tokens = source::tokens(&source.source, source.span.line);
-                let mut of_super: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-                for (i, w) in tokens.windows(3).enumerate() {
-                    if w[0].is("super") && w[1].is(".") {
-                        let before = tokens[..i].last_chunk::<2>();
-                        let named = before.filter(|b| b[1].is(".")).map_or("", |b| b[0].text);
-                        of_super.entry(w[2].text).or_default().insert(named);
-                    }
-                }
+                let of_super = supers(&tokens);
                 let steps = jvm.static_init.iter();
                 let mut decl = Decl {
                     item,

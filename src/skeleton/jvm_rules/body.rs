@@ -94,7 +94,7 @@ impl<'p> Gen<'p> {
             );
         }
         if is_abstract {
-            return Ok(());
+            return self.super_calls(id, (id, at));
         }
         let guarded = is_static && self.guards(id);
         let code = match (asks, guarded) {

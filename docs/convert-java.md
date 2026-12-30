@@ -61,6 +61,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - `Copy`인 Rust enum과 `impl jvm::Enum`입니다. 필드가 있으면 상수마다 필드 묶음(`OpFields`)을 처음 쓸 때 만들고 `Deref`로 읽습니다.
 - 몸이 있는 상수(`PLUS { int apply(..) { .. } }`)의 메서드는 열거형의 `plus_apply`이고, `apply`는 규칙이 `match self`로 씁니다.
+- 열거형의 메서드에서 부른 `super.toString()`은 `java.lang.Enum`의 것이라 상수의 이름이고, 상수의 몸에서 부른 것은 그 열거형의 `toString()`입니다. 어느 쪽이든 규칙이 쓴 `super_to_string()`입니다. 한 열거형(`Shape`)에 둘이 다 있으면 앞의 것은 `enum_super_to_string()`, 뒤의 것은 `shape_super_to_string()`입니다.
 
 ### 상속과 인터페이스
 

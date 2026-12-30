@@ -692,6 +692,11 @@ impl<'p> Gen<'p> {
     /// another one, which `self.describe()` is. `Shape.super.describe()` has
     /// that name too, unless the class also calls the method of another one
     /// above it: then it is `shape_super_describe`.
+    ///
+    /// The plain `super` in a method of an enum is `java.lang.Enum`, of which
+    /// it can override `toString()` alone: that gives the name of the
+    /// constant. In the body of a constant `super` is the enum. With both
+    /// there are `enum_super_to_string` and `shape_super_to_string`.
     pub(super) fn super_calls(&mut self, id: Id, at: (Id, usize)) -> Result<(), String> {
         let m = &self.decls[at.0].methods[at.1];
         let (own, java, signature) = (m.group, m.java, &m.signature);
@@ -699,17 +704,22 @@ impl<'p> Gen<'p> {
         let Some(named) = named.filter(|_| !m.is_static) else {
             return Ok(());
         };
+        let is_enum = self.decls[id].jvm.kind == JvmKind::Enum;
+        let constants = &self.decls[id].subs;
+        let of_enum = is_enum && constants.iter().any(|c| self.decls[*c].asks_super(java));
+        let of_java = is_enum
+            && signature == "toString()"
+            && (self.decls[id].asks_super(java) || named.iter().any(|n| !n.is_empty()));
         // Whose `super` it is, and where the code of its method is.
         let mut calls: BTreeMap<Option<Id>, (Id, usize)> = BTreeMap::new();
         for name in named {
             let interface = self.decls.super_interface(id, name)?;
             let there = interface.and_then(|i| self.decls.group_in(i, signature));
             let group = there.unwrap_or(own);
-            // The plain `super` is the superclass and never an interface. In
-            // the body of an enum constant it is the enum, which has that code.
-            let class = match self.decls[id].jvm.kind {
-                JvmKind::Enum => Some(id),
-                _ => self.decls.superclass(id),
+            // The plain `super` is the superclass and never an interface.
+            let class = match is_enum {
+                true => (of_enum && name.is_empty()).then_some(id),
+                false => self.decls.superclass(id),
             };
             let above = interface.or(class);
             let code = above.and_then(|a| self.decls.implementation(a, group));
@@ -720,24 +730,34 @@ impl<'p> Gen<'p> {
         let one = all && calls.values().collect::<BTreeSet<_>>().len() == 1;
         for (interface, code) in calls {
             let interface = interface.filter(|_| !one);
-            self.super_call(id, at, interface, code)?;
+            let whose = interface.or(of_java.then_some(id));
+            self.super_call(id, at, whose, code)?;
             if one {
                 break;
             }
+        }
+        if of_java {
+            let sig = self.seen(id, at)?.sig;
+            let sig = Sig {
+                returns: "jvm::JString".into(),
+                raises: false,
+                ..sig
+            };
+            let whose = of_enum.then_some("Enum");
+            self.put_super(id, at, whose, &sig, "jvm::Enum::name(self).into()");
         }
         Ok(())
     }
 
     /// One of the functions of [`Gen::super_calls`], which runs `code`; it has
-    /// the name of the interface when that is there.
+    /// the name of the type `whose` when that is there.
     fn super_call(
         &mut self,
         id: Id,
         at: (Id, usize),
-        interface: Option<Id>,
+        whose: Option<Id>,
         code: (Id, usize),
     ) -> Result<(), String> {
-        let java = self.decls[at.0].methods[at.1].java;
         let seen = self.seen(id, at)?;
         let to = self.seen(id, code)?;
         let up = self.names.path(&self.decls, &self.module(id), code.0, "");
@@ -753,8 +773,17 @@ impl<'p> Gen<'p> {
             returns: to.returns.clone(),
         };
         let body = self.hand_on(id, &of, &self.code_name(code), &from, &to)?;
+        let whose = whose.and_then(|i| self.decls[i].simple());
+        self.put_super(id, at, whose, &from.sig, &body);
+        Ok(())
+    }
+
+    /// `super_describe` in `id`, or `shape_super_describe` when it says
+    /// `whose` it is.
+    fn put_super(&mut self, id: Id, at: (Id, usize), whose: Option<&str>, sig: &Sig, body: &str) {
+        let java = self.decls[at.0].methods[at.1].java;
+        let named = &self.names.methods[at.0][at.1];
         let of_type = self.names.of_type(&self.decls, id);
-        let whose = interface.and_then(|i| self.decls[i].simple());
         let (before, java) = match whose {
             Some(whose) => (
                 format!("{}_", names::snake_plain(whose)),
@@ -765,14 +794,13 @@ impl<'p> Gen<'p> {
                 format!("{}.super.{java}", self.decls[id].name),
             ),
         };
-        let name = format!("{before}super_{}", names::bare(&seen.name));
+        let name = format!("{before}super_{}", names::bare(named));
         let name = names::unique(name, |n| of_type.contains(n));
         let ty = self.names.types[id].clone();
         self.put(
             id,
-            Put::rule(&ty, &name, &java, from.sig.text(true, &name, true), &body),
+            Put::rule(&ty, &name, &java, sig.text(true, &name, true), body),
         );
-        Ok(())
     }
 
     /// A type that a lambda can be, or a class with type arguments of its

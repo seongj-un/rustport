@@ -5772,6 +5772,174 @@ public class Main {
     assert_eq!(printed, "ann 1onon\n");
 }
 
+/// `super.toString()` in a method of an enum is that of `java.lang.Enum`, the
+/// name of the constant, whatever the enum's own `toString()` says.
+#[test]
+fn the_super_of_an_enum_gives_the_name_of_the_constant() {
+    let made = Made::good(
+        r#"
+public class Main {
+    enum Paint {
+        RED, BLUE;
+        String key() { return super.toString(); }
+        @Override public String toString() { return name().toLowerCase(); }
+        class Pot { String of() { return Paint.super.toString() + Paint.this; } }
+    }
+    interface Named { default String text() { return "n"; } }
+    enum Level implements Named {
+        LOW, HIGH;
+        int compareTo(String o) { return super.compareTo(valueOf(o)); }
+        boolean equals(String o) { return super.equals(valueOf(o)); }
+        @Override public String text() { return Named.super.text() + super.toString(); }
+        @Override public String toString() { return "l"; }
+    }
+    enum Color {
+        RED, DARK_BLUE;
+        @Override public String toString() { return super.toString().toLowerCase(); }
+    }
+    public static void main(String[] args) {
+        System.out.println(Paint.RED.key() + Paint.RED + " " + Paint.BLUE.new Pot().of());
+        System.out.println(Level.HIGH.compareTo("LOW") + " " + Level.LOW.equals("LOW") + " " + Level.HIGH.text() + Level.HIGH);
+        System.out.println(Color.DARK_BLUE);
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let print = |x: jvm::JString| jvm::system::out_println(&x);
+let (low, high) = (Level::Low, Level::High);
+print(jvm::concat!(Paint::Red.key(), Paint::Red, " ", Pot::new(Paint::Blue).of()));
+print(jvm::concat!(high.compare_to(&"LOW".into()), " ", low.equals_string(&"LOW".into()), " ", high.text(), high));
+print(jvm::concat!(Color::DarkBlue));"#,
+        ),
+        ("Paint::key", "self.super_to_string()"),
+        (
+            "Paint::to_string",
+            "jvm::JString::from(jvm::Enum::name(self)).to_lower_case()",
+        ),
+        (
+            "Pot::of",
+            "jvm::concat!(self.outer.super_to_string(), self.outer)",
+        ),
+        ("Named::named_text", r#""n".into()"#),
+        (
+            "Level::compare_to",
+            r#"let other: Level = jvm::enums::value_of(o).or_throw();
+jvm::Enum::ordinal(self) - jvm::Enum::ordinal(&other)"#,
+        ),
+        (
+            "Level::equals_string",
+            "*self == jvm::enums::value_of::<Level>(o).or_throw()",
+        ),
+        (
+            "Level::text",
+            "jvm::concat!(self.super_text(), self.super_to_string())",
+        ),
+        ("Level::to_string", r#""l".into()"#),
+        ("Color::to_string", "self.super_to_string().to_lower_case()"),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "REDred BLUEblue\n1 true nHIGHl\ndark_blue\n");
+    // The other methods of `java.lang.Enum` are final: `super.compareTo(..)`
+    // is none of the enum's own.
+    let main = made.file("main_java");
+    for own in ["super_compare_to", "super_equals"] {
+        assert!(!main.contains(own), "{own} in\n{main}");
+    }
+}
+
+/// The `super` in the body of a constant is the enum and that in a method of
+/// the enum is `java.lang.Enum`: an enum with both has a function for each.
+#[test]
+fn the_two_supers_in_an_enum_are_two_functions() {
+    let made = Made::good(
+        r#"
+public class Main {
+    enum Shape {
+        ROUND { @Override public String toString() { return "r" + super.toString(); } },
+        FLAT;
+        @Override public String toString() { return "s" + super.toString(); }
+    }
+    enum Key {
+        RED { @Override public String toString() { return "r"; } },
+        BLUE { @Override public String toString() { return "b"; } };
+        String key() { return super.toString(); }
+        @Override public abstract String toString();
+    }
+    public static void main(String[] args) {
+        System.out.println(Shape.ROUND + " " + Shape.FLAT);
+        System.out.println(Key.RED + Key.RED.key() + Key.BLUE.key());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"jvm::system::out_println(&jvm::concat!(Shape::Round, " ", Shape::Flat));
+jvm::system::out_println(&jvm::concat!(Key::Red, Key::Red.key(), Key::Blue.key()));"#,
+        ),
+        (
+            "Shape::round_to_string",
+            r#"jvm::concat!("r", self.shape_super_to_string())"#,
+        ),
+        (
+            "Shape::shape_to_string",
+            r#"jvm::concat!("s", self.enum_super_to_string())"#,
+        ),
+        ("Key::red_to_string", r#""r".into()"#),
+        ("Key::blue_to_string", r#""b".into()"#),
+        ("Key::key", "self.super_to_string()"),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "rsROUND sFLAT\nrREDBLUE\n");
+}
+
+/// A class that makes a method abstract again can still call the one above it.
+#[test]
+fn an_abstract_method_leaves_the_one_that_super_calls() {
+    let made = Made::good(
+        r#"
+public class Main {
+    static class A { String f() { return "a"; } }
+    static abstract class B extends A {
+        @Override abstract String f();
+        String g() { return super.f() + f(); }
+    }
+    static class C extends B { @Override String f() { return "c"; } }
+    interface I { default String h() { return "i"; } }
+    interface J extends I {
+        @Override String h();
+        default String k() { return I.super.h() + h(); }
+    }
+    static class D implements J { @Override public String h() { return "d"; } }
+    public static void main(String[] args) {
+        A a = new C();
+        I i = new D();
+        System.out.println(new C().g() + new D().k() + a.f() + i.h() + new A().f());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let (a, i): (A, I) = (C::new().into(), D::new().into());
+jvm::system::out_println(&jvm::concat!(C::new().g(), D::new().k(), a.f(), i.h(), A::new().f()));"#,
+        ),
+        ("A::a_f", r#""a".into()"#),
+        ("B::g", "jvm::concat!(self.super_f(), self.f())"),
+        ("C::f", r#""c".into()"#),
+        ("I::i_h", r#""i".into()"#),
+        ("J::k", "jvm::concat!(self.super_h(), self.h())"),
+        ("D::h", r#""d".into()"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "acidcda\n");
+}
+
 /// `equals(Q)` alone is not the `equals` that an `Option` has too, and
 /// `is_some` would say something else of one.
 #[test]
