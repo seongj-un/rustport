@@ -5645,32 +5645,28 @@ jvm::system::out_println(&jvm::concat!(made.who_object(&Some(7)), ask(made.clone
     );
 }
 
-/// `who(Object)` of a class answers for the `who(T)` of an interface it does
-/// not know: what comes in is an `Object` there.
+/// `who(Object)` of a class answers for a `who(T)`: what comes in is an
+/// `Object` there.
 #[test]
 fn an_object_can_stand_for_a_type_parameter() {
     let made = Made::good(
         r#"
 import java.util.*;
 public class Main {
-    interface Named<T> { default String who(T x) { return "N" + x; } }
-    static class Base { public String who(Object x) { return "obj" + x; } }
-    static class Won extends Base implements Named<String> { }
-    static class Count extends Base implements Named<Integer> { }
-    static class Many extends Base implements Named<List<String>> { }
-    static class Kept extends Base implements Named<Object> { }
-    interface Two<T> { default String two(T x, T y) { return "D" + x + y; } }
-    static class Pair { public String two(Object x, Object y) { return "two" + x + y; } }
-    static class Both extends Pair implements Two<Integer> { }
-    static class Texts extends Pair implements Two<String> { }
-    static <T> String ask(Named<T> n, T x) { return n.who(x); }
+    interface Named { <T> String who(T x); <T> String two(T x, T y); }
+    static class Base implements Named {
+        @Override public String who(Object x) { return "obj" + x; }
+        @Override public String two(Object x, Object y) { return "two" + x + y; }
+    }
+    interface Typed<T> { default String kind(T x) { return "N" + x; } }
+    static class Kind { public String kind(Object x) { return "K" + x; } }
+    static class Kept extends Kind implements Typed<Object> { }
+    static <T> String ask(Typed<T> n, T x) { return n.kind(x); }
+    static String all(Named n, Map<String, Integer> map) {
+        return n.who("a") + n.who(2) + n.who(List.of("b")) + n.who(map.get("k")) + n.two(4, 5) + n.two("p", "q");
+    }
     public static void main(String[] args) {
-        Map<String, Integer> map = new HashMap<>();
-        System.out.println(ask(new Won(), "a") + ask(new Count(), 2) + ask(new Many(), List.of("b")) + ask(new Kept(), 3));
-        System.out.println(ask(new Count(), map.get("k")) + new Won().who("c"));
-        Two<Integer> both = new Both();
-        Two<String> texts = new Texts();
-        System.out.println(both.two(4, 5) + texts.two("p", "q"));
+        System.out.println(all(new Base(), new HashMap<>()) + " " + ask(new Kept(), 3) + new Kept().kind("c"));
     }
 }
 "#,
@@ -5679,36 +5675,144 @@ public class Main {
         (
             "Main::main",
             r#"let map: jvm::Map<jvm::JString, i32> = jvm::HashMap::new();
-let none = map.get(&"k".into());
-let count = |n: Option<i32>| Main::ask(&Count::new().into(), &n);
-let list = jvm::List::of(["b".into()]);
-jvm::system::out_println(&jvm::concat!(Main::ask(&Won::new().into(), &"a".into()), count(Some(2)), Main::ask(&Many::new().into(), &list), Main::ask(&Kept::new().into(), &jvm::v(&3))));
-jvm::system::out_println(&jvm::concat!(count(none), Won::new().who(&Some(jvm::v("c")))));
-let (both, texts): (Two<i32>, Two<jvm::JString>) = (Both::new().into(), Texts::new().into());
-jvm::system::out_println(&jvm::concat!(both.two(&4, &5), texts.two(&"p".into(), &"q".into())));"#,
+let kept = Main::ask(&Kept::new().into(), &jvm::v(&3));
+jvm::system::out_println(&jvm::concat!(Main::all(&Base::new().into(), &map), " ", kept, Kept::new().kind(&Some(jvm::v("c")))));"#,
         ),
-        ("Main::ask", "n.who(x)"),
-        ("Named::named_who", r#"jvm::concat!("N", x)"#),
+        (
+            "Main::all",
+            r#"let none: Option<i32> = map.get(&"k".into());
+let text = |x: &str| jvm::JString::from(x);
+let list = jvm::List::of([text("b")]);
+let of_one = jvm::concat!(n.who(&Some(text("a"))), n.who(&Some(2)), n.who(&Some(list)), n.who(&none));
+jvm::concat!(of_one, n.two(&4, &5), n.two(&text("p"), &text("q")))"#,
+        ),
+        ("Main::ask", "n.kind(x)"),
+        ("Typed::typed_kind", r#"jvm::concat!("N", x)"#),
+        ("Kind::kind", r#"jvm::concat!("K", x)"#),
         ("Base::who", r#"jvm::concat!("obj", x)"#),
-        ("Two::two_two", r#"jvm::concat!("D", x, y)"#),
-        ("Pair::two", r#"jvm::concat!("two", x, y)"#),
+        ("Base::two", r#"jvm::concat!("two", x, y)"#),
     ]);
     // What JDK 25 prints.
-    assert_eq!(printed, "objaobj2obj[b]obj3\nobjnullobjc\ntwo45twopq\n");
-    // Nothing tells `Pair` of the `null` that comes in here.
+    assert_eq!(printed, "objaobj2obj[b]objnulltwo45twopq K3Kc\n");
+}
+
+/// Of the methods that an interface and a class it does not know have by one
+/// name, a call by the interface is one of the class only where the two have
+/// the same types: the JVM tells `String who(Object)` from `Object who(T)`.
+/// The frontend stops where nothing but the JVM takes the two for one.
+#[test]
+fn a_method_that_gives_another_type_stops() {
+    let program = |classes: &str, main: &str| {
+        format!(
+            r#"
+public class Main {{
+    interface Named<T> {{ default Object who(T x) {{ return "N" + x; }} }}
+    static class Base {{ public String who(Object x) {{ return "obj" + x; }} }}
+    static class Any extends Base implements Named<Object> {{ }}
+    interface Area {{ double area(); }}
+    static abstract class Shape {{ public abstract double area(); }}
+    static abstract class Flat extends Shape implements Area {{ }}
+    static class Square extends Flat {{ @Override public double area() {{ return 4; }} }}
+    static class Low extends Square implements Area {{ }}
+    {classes}
+    static <T> Object ask(Named<T> n, T x) {{ return n.who(x); }}
+    static String tell(Base base, Object x) {{ return base.who(x); }}
+    public static void main(String[] args) {{
+        Area area = new Low();
+        System.out.println({main}ask(new Any(), "b") + " " + tell(new Any(), "d") + " " + area.area());
+    }}
+}}
+"#
+        )
+    };
+    let made = Made::good(&program("", ""));
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let any = |x: &str| jvm::v(&jvm::JString::from(x));
+let area: Area = Low::new().into();
+let asked = Main::ask(&Any::new().into(), &any("b"));
+jvm::system::out_println(&jvm::concat!(asked, " ", Main::tell(&Any::new().into(), &any("d")), " ", area.area()));"#,
+        ),
+        ("Main::ask", "n.who(x)"),
+        ("Main::tell", "base.who(&Some(x.clone()))"),
+        ("Named::named_who", r#"jvm::v(&jvm::concat!("N", x))"#),
+        ("Base::who", r#"jvm::concat!("obj", x)"#),
+        ("Square::area", "4.0"),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "objb objd 4.0\n");
+    // It prints `Na` for this one.
+    let won = "static class Won extends Base implements Named<String> { }";
+    let made = Made::from(&program(won, r#"ask(new Won(), "a") + " " + "#));
+    let differ = "Main.java:11: the class Main.Won with the method who of Main.Base and that of Main.Named, which differ in what they give";
+    assert_eq!(made.stops(), [differ]);
+    // It calls that of `Base`, but the compiler has not said so.
     let made = Made::from(
         r#"
 public class Main {
     interface Two<T> { default String two(T x) { return "D" + x; } }
     static class Pair { public String two(Object x) { return "two" + x; } }
     static class Both extends Pair implements Two<Integer> { }
-    static String of(Two<Integer> both, java.util.Map<String, Integer> map) { return both.two(map.get("k")); }
-    public static void main(String[] args) { of(new Both(), new java.util.HashMap<>()); }
+    public static void main(String[] args) { Two<Integer> both = new Both(); System.out.println(both.two(1)); }
 }
 "#,
     );
-    let maybe = "Main.java:3: a method whose parameter x may be null for one whose may not";
-    assert_eq!(made.stops(), [maybe]);
+    let runs = "Main.java:5: a method of a superclass that takes the place of one of an interface only when it runs (Main.Pair.two(java.lang.Object) for Main.Two.two(java.lang.Object))";
+    assert_eq!(made.stops(), [runs]);
+}
+
+/// A method can have a name of its own for the type parameter of the one that
+/// it answers for, also where `null` can come in.
+#[test]
+fn a_null_goes_to_another_name_of_a_type_parameter() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Show { <T> String show(T x); }
+    static class P implements Show {
+        @Override public String show(Object x) { return x == null ? "nil" : "v" + x; }
+    }
+    static class Q implements Show {
+        @Override public <U> String show(U x) { return x == null ? "NIL" : "V" + x; }
+    }
+    static class Base { public <A> String show(A x) { return "B" + x; } }
+    static class Won extends Base implements Show { }
+    static String ask(Show s, Map<String, Integer> map) {
+        return s.show(map.get("k")) + s.show(map.get("j")) + s.show("t");
+    }
+    public static void main(String[] args) {
+        Map<String, Integer> map = new HashMap<>(Map.of("j", 5));
+        System.out.println(ask(new P(), map) + " " + ask(new Q(), map) + " " + ask(new Won(), map));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let map: jvm::Map<jvm::JString, i32> = jvm::HashMap::new();
+map.put("j".into(), 5);
+let ask = |s: Show| Main::ask(&s, &map);
+jvm::system::out_println(&jvm::concat!(ask(P::new().into()), " ", ask(Q::new().into()), " ", ask(Won::new().into())));"#,
+        ),
+        (
+            "Main::ask",
+            r#"jvm::concat!(s.show(&map.get(&"k".into())), s.show(&map.get(&"j".into())), s.show(&Some(jvm::JString::from("t"))))"#,
+        ),
+        (
+            "P::show",
+            r#"if x.is_none() { "nil".into() } else { jvm::concat!("v", x) }"#,
+        ),
+        (
+            "Q::show",
+            r#"if x.is_none() { "NIL".into() } else { jvm::concat!("V", x) }"#,
+        ),
+        ("Base::show", r#"jvm::concat!("B", x)"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "nilv5vt NILV5Vt BnullB5Bt\n");
 }
 
 /// `class Card extends Back implements Ranked`: `Back` has the `compareTo` of
@@ -5863,6 +5967,174 @@ public class Main {
     ]);
     // What JDK 25 prints.
     assert_eq!(printed, "ann 1onon\n");
+}
+
+/// `super.toString()` in a method of an enum is that of `java.lang.Enum`, the
+/// name of the constant, whatever the enum's own `toString()` says.
+#[test]
+fn the_super_of_an_enum_gives_the_name_of_the_constant() {
+    let made = Made::good(
+        r#"
+public class Main {
+    enum Paint {
+        RED, BLUE;
+        String key() { return super.toString(); }
+        @Override public String toString() { return name().toLowerCase(); }
+        class Pot { String of() { return Paint.super.toString() + Paint.this; } }
+    }
+    interface Named { default String text() { return "n"; } }
+    enum Level implements Named {
+        LOW, HIGH;
+        int compareTo(String o) { return super.compareTo(valueOf(o)); }
+        boolean equals(String o) { return super.equals(valueOf(o)); }
+        @Override public String text() { return Named.super.text() + super.toString(); }
+        @Override public String toString() { return "l"; }
+    }
+    enum Color {
+        RED, DARK_BLUE;
+        @Override public String toString() { return super.toString().toLowerCase(); }
+    }
+    public static void main(String[] args) {
+        System.out.println(Paint.RED.key() + Paint.RED + " " + Paint.BLUE.new Pot().of());
+        System.out.println(Level.HIGH.compareTo("LOW") + " " + Level.LOW.equals("LOW") + " " + Level.HIGH.text() + Level.HIGH);
+        System.out.println(Color.DARK_BLUE);
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let print = |x: jvm::JString| jvm::system::out_println(&x);
+let (low, high) = (Level::Low, Level::High);
+print(jvm::concat!(Paint::Red.key(), Paint::Red, " ", Pot::new(Paint::Blue).of()));
+print(jvm::concat!(high.compare_to(&"LOW".into()), " ", low.equals_string(&"LOW".into()), " ", high.text(), high));
+print(jvm::concat!(Color::DarkBlue));"#,
+        ),
+        ("Paint::key", "self.super_to_string()"),
+        (
+            "Paint::to_string",
+            "jvm::JString::from(jvm::Enum::name(self)).to_lower_case()",
+        ),
+        (
+            "Pot::of",
+            "jvm::concat!(self.outer.super_to_string(), self.outer)",
+        ),
+        ("Named::named_text", r#""n".into()"#),
+        (
+            "Level::compare_to",
+            r#"let other: Level = jvm::enums::value_of(o).or_throw();
+jvm::Enum::ordinal(self) - jvm::Enum::ordinal(&other)"#,
+        ),
+        (
+            "Level::equals_string",
+            "*self == jvm::enums::value_of::<Level>(o).or_throw()",
+        ),
+        (
+            "Level::text",
+            "jvm::concat!(self.super_text(), self.super_to_string())",
+        ),
+        ("Level::to_string", r#""l".into()"#),
+        ("Color::to_string", "self.super_to_string().to_lower_case()"),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "REDred BLUEblue\n1 true nHIGHl\ndark_blue\n");
+    // The other methods of `java.lang.Enum` are final: `super.compareTo(..)`
+    // is none of the enum's own.
+    let main = made.file("main_java");
+    for own in ["super_compare_to", "super_equals"] {
+        assert!(!main.contains(own), "{own} in\n{main}");
+    }
+}
+
+/// The `super` in the body of a constant is the enum and that in a method of
+/// the enum is `java.lang.Enum`: an enum with both has a function for each.
+#[test]
+fn the_two_supers_in_an_enum_are_two_functions() {
+    let made = Made::good(
+        r#"
+public class Main {
+    enum Shape {
+        ROUND { @Override public String toString() { return "r" + super.toString(); } },
+        FLAT;
+        @Override public String toString() { return "s" + super.toString(); }
+    }
+    enum Key {
+        RED { @Override public String toString() { return "r"; } },
+        BLUE { @Override public String toString() { return "b"; } };
+        String key() { return super.toString(); }
+        @Override public abstract String toString();
+    }
+    public static void main(String[] args) {
+        System.out.println(Shape.ROUND + " " + Shape.FLAT);
+        System.out.println(Key.RED + Key.RED.key() + Key.BLUE.key());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"jvm::system::out_println(&jvm::concat!(Shape::Round, " ", Shape::Flat));
+jvm::system::out_println(&jvm::concat!(Key::Red, Key::Red.key(), Key::Blue.key()));"#,
+        ),
+        (
+            "Shape::round_to_string",
+            r#"jvm::concat!("r", self.shape_super_to_string())"#,
+        ),
+        (
+            "Shape::shape_to_string",
+            r#"jvm::concat!("s", self.enum_super_to_string())"#,
+        ),
+        ("Key::red_to_string", r#""r".into()"#),
+        ("Key::blue_to_string", r#""b".into()"#),
+        ("Key::key", "self.super_to_string()"),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "rsROUND sFLAT\nrREDBLUE\n");
+}
+
+/// A class that makes a method abstract again can still call the one above it.
+#[test]
+fn an_abstract_method_leaves_the_one_that_super_calls() {
+    let made = Made::good(
+        r#"
+public class Main {
+    static class A { String f() { return "a"; } }
+    static abstract class B extends A {
+        @Override abstract String f();
+        String g() { return super.f() + f(); }
+    }
+    static class C extends B { @Override String f() { return "c"; } }
+    interface I { default String h() { return "i"; } }
+    interface J extends I {
+        @Override String h();
+        default String k() { return I.super.h() + h(); }
+    }
+    static class D implements J { @Override public String h() { return "d"; } }
+    public static void main(String[] args) {
+        A a = new C();
+        I i = new D();
+        System.out.println(new C().g() + new D().k() + a.f() + i.h() + new A().f());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let (a, i): (A, I) = (C::new().into(), D::new().into());
+jvm::system::out_println(&jvm::concat!(C::new().g(), D::new().k(), a.f(), i.h(), A::new().f()));"#,
+        ),
+        ("A::a_f", r#""a".into()"#),
+        ("B::g", "jvm::concat!(self.super_f(), self.f())"),
+        ("C::f", r#""c".into()"#),
+        ("I::i_h", r#""i".into()"#),
+        ("J::k", "jvm::concat!(self.super_h(), self.h())"),
+        ("D::h", r#""d".into()"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "acidcda\n");
 }
 
 /// `equals(Q)` alone is not the `equals` that an `Option` has too, and

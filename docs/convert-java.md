@@ -64,6 +64,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - `Copy`인 Rust enum과 `impl jvm::Enum`입니다. 필드가 있으면 상수마다 필드 묶음(`OpFields`)을 처음 쓸 때 만들고 `Deref`로 읽습니다.
 - 몸이 있는 상수(`PLUS { int apply(..) { .. } }`)의 메서드는 열거형의 `plus_apply`이고, `apply`는 규칙이 `match self`로 씁니다.
+- 열거형의 메서드에서 부른 `super.toString()`은 `java.lang.Enum`의 것이라 상수의 이름이고, 상수의 몸에서 부른 것은 그 열거형의 `toString()`입니다. 어느 쪽이든 규칙이 쓴 `super_to_string()`입니다. 한 열거형(`Shape`)에 둘이 다 있으면 앞의 것은 `enum_super_to_string()`, 뒤의 것은 `shape_super_to_string()`입니다.
 
 ### 상속과 인터페이스
 
@@ -155,6 +156,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 람다가 될 수 있거나 타입 인자가 정해진 인터페이스의 제네릭 메서드(`<R> R accept(Visitor<R> v)`)
   - 인터페이스가 선언하고 JDK의 상위 클래스가 답하는 메서드 중 규칙이 모르는 것(`the method .. of an interface, which .. has from the JDK`)
   - 예외나 열거형이 구현한 인터페이스의 기본 메서드 가운데 JDK의 상위 클래스에도 있는 것(`Throwable`의 `getMessage`, `FileSystemException`의 `getFile`, `Enum`의 `name`). Java에서는 클래스의 메서드가 이깁니다: `the default getMessage() of Main.Reason, which Main.Ex has from java.lang.Throwable`
+  - 이름과 지운 매개변수 타입은 같고 돌려주는 타입이 달라, Java에서 서로 다른 두 메서드를 상위 클래스와 인터페이스에서 받는 클래스. `class Base { public String who(Object x) }`와 `interface Named<T> { default Object who(T x) }`가 있을 때의 `class Won extends Base implements Named<String>`입니다. `Named`로 부르면 `Named`의 것이, `Base`로 부르면 `Base`의 것이 불립니다: `the class Main.Won with the method who of Main.Base and that of Main.Named, which differ in what they give`
   - 만들고 있는 객체를 쓰는(`register(this)`, 자기 메서드 호출) 열거형의 생성자. 하위 클래스가 있는 클래스는, 그 클래스가 바깥 객체나 메서드의 지역 변수를 쓸 때만 멈춥니다.
   - 하위 클래스가 제네릭 상위 클래스의 타입 인자를 정하는 것(`class Names extends Bag<String>`)
   - 필드가 있는 몸을 가진 열거형 상수, 열거형에는 없고 상수의 몸에만 있는 `toString`
