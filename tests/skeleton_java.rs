@@ -6824,7 +6824,7 @@ public class Main {
     static int guarded(Object o, Object r) {
         return switch (r) {
             case Integer i when null != (Runnable) o -> 1;
-            case Long l when o == (Runnable) (o) -> 2;
+            case Long l when null != (Runnable) (o) -> 2;
             case Short s when s > 1 ? o == null : null != (Runnable) o -> 3;
             case Map<?, ?> m when null != (Runnable) o -> 4;
             case Byte b when is((Runnable) () -> { }) -> 5;
