@@ -97,6 +97,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - `Copy`인 Rust enum과 `impl jvm::Enum`입니다. 필드가 있으면 상수마다 필드 묶음(`OpFields`)을 처음 쓸 때 만들고 `Deref`로 읽습니다.
 - 몸이 있는 상수(`PLUS { int apply(..) { .. } }`)의 메서드는 열거형의 `plus_apply`이고, `apply`는 규칙이 `match self`로 씁니다.
+- 열거형의 메서드에서 부른 `super.toString()`은 `java.lang.Enum`의 것이라 상수의 이름이고, 상수의 몸에서 부른 것은 그 열거형의 `toString()`입니다. 어느 쪽이든 규칙이 쓴 `super_to_string()`입니다. 한 열거형(`Shape`)에 둘이 다 있으면 앞의 것은 `enum_super_to_string()`, 뒤의 것은 `shape_super_to_string()`입니다.
 
 ### 상속과 인터페이스
 
@@ -171,6 +172,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 스트림
   - 변환 전에 멈추는 것: `parallel()`과 `parallelStream()`, 허용 목록에 없는 멤버(`Collectors.teeing`, `mapMulti`, `Stream.builder`, `onClose`).
   - 순서가 실행마다 달라지는 원천(`Set.of(1, 2).stream()`)에서 그 순서가 드러나는 것. 끝 연산이 순서와 상관없어도(`count`, `sum`, `sorted`) 스트림에 준 함수가 출력하거나 자기 것이 아닌 것을 바꾸면 멈춥니다. 자기 것으로 보는 것은 그 함수 안에서 `new`나 배열로 만든 것(그것을 담은 지역 변수, `subList`나 `keySet`처럼 그것의 한 부분도)과 받은 원소 자체뿐입니다. 필드, 매개변수, 메서드가 돌려준 것(`groups.get(k).add(x)`), `for`가 꺼낸 것, 배열 안의 배열은 바꾸면 멈춥니다. `Iterator`나 `Random`에서 다음 값을 꺼내는 것도 바꾸는 것입니다.
+    `flatMap`이나 `Collectors.flatMapping`의 함수가 그런 스트림을 줄 때 그 뒤에 준 함수와, 순서가 실행마다 달라지는 `Set`과 `Map`의 `removeIf`와 `replaceAll`에 준 함수도 같은 기준으로 봅니다. `removeIf`와 `replaceAll`은 변수에 담긴 함수를 주면 무엇을 하는지 보지 않고 멈춥니다.
   - 실행 중에 이유를 말하고 멈추는 것: 스트림이 도는 동안 바뀐 `LinkedList`, `TreeSet`, `TreeMap`, 비어 있지 않은 맵에 모으는 `groupingBy`, 그 맵을 다 채우기 전이나 도중에 난 예외 뒤에 쓰는 것, `Collector`끼리의 `equals`. JDK의 결과가 내부 구조에 달려 있습니다.
   - 순서가 실행마다 달라지는 원천에서 모은 결과에 그 순서가 드러나면 실행 중에 멈춥니다: 목록과 `joining`, 원소가 둘 이상인 `LinkedHashMap`과 `LinkedHashSet`, 한 칸에 열쇠가 둘 이상이거나 표의 크기가 순서에 달린 `HashMap`(도는 순간), 직접 쓴 `equals`나 `compareTo`가 같다고 하는 두 객체 가운데 하나만 남는 것.
 - `StackOverflowError`, `OutOfMemoryError`, `VirtualMachineError`를 잡는 `catch`. Rust에서는 스택이 넘치거나 메모리가 모자라면 잡을 수 없이 끝납니다.
@@ -187,6 +189,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 람다가 될 수 있거나 타입 인자가 정해진 인터페이스의 제네릭 메서드(`<R> R accept(Visitor<R> v)`)
   - 인터페이스가 선언하고 JDK의 상위 클래스가 답하는 메서드 중 규칙이 모르는 것(`the method .. of an interface, which .. has from the JDK`)
   - 예외나 열거형이 구현한 인터페이스의 기본 메서드 가운데 JDK의 상위 클래스에도 있는 것(`Throwable`의 `getMessage`, `FileSystemException`의 `getFile`, `Enum`의 `name`). Java에서는 클래스의 메서드가 이깁니다: `the default getMessage() of Main.Reason, which Main.Ex has from java.lang.Throwable`
+  - 이름과 지운 매개변수 타입은 같고 돌려주는 타입이 달라, Java에서 서로 다른 두 메서드를 상위 클래스와 인터페이스에서 받는 클래스. `class Base { public String who(Object x) }`와 `interface Named<T> { default Object who(T x) }`가 있을 때의 `class Won extends Base implements Named<String>`입니다. `Named`로 부르면 `Named`의 것이, `Base`로 부르면 `Base`의 것이 불립니다: `the class Main.Won with the method who of Main.Base and that of Main.Named, which differ in what they give`
   - 만들고 있는 객체를 쓰는(`register(this)`, 자기 메서드 호출) 열거형의 생성자. 하위 클래스가 있는 클래스는, 그 클래스가 바깥 객체나 메서드의 지역 변수를 쓸 때만 멈춥니다.
   - 하위 클래스가 제네릭 상위 클래스의 타입 인자를 정하는 것(`class Names extends Bag<String>`)
   - 필드가 있는 몸을 가진 열거형 상수, 열거형에는 없고 상수의 몸에만 있는 `toString`

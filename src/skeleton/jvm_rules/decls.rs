@@ -144,6 +144,14 @@ impl<'p> Decl<'p> {
         snippet(self.item)
     }
 
+    /// Whether a method of its own calls `super.java(..)`. The body of a
+    /// constant of an enum is a type with methods of its own.
+    pub fn asks_super(&self, java: &str) -> bool {
+        let code = self.methods.iter().filter_map(|m| m.func);
+        code.map(|f| source::tokens(&f.snippet.source, 1))
+            .any(|tokens| supers(&tokens).get(java).is_some_and(|n| n.contains("")))
+    }
+
     /// The start of a line of its source, as long as the frontend shows one
     /// (`EXCERPT` in `frontends/java/Source.java`).
     pub fn excerpt(&self, line: u32) -> String {
@@ -169,6 +177,19 @@ pub(super) fn snippet(item: &Item) -> &ir::Snippet {
         Item::Interface(i) => &i.snippet,
         _ => unreachable!("Java has classes and interfaces"),
     }
+}
+
+/// [`Decl::of_super`] of a piece of the source.
+fn supers<'s>(tokens: &[Token<'s>]) -> BTreeMap<&'s str, BTreeSet<&'s str>> {
+    let mut found: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (i, w) in tokens.windows(3).enumerate() {
+        if w[0].is("super") && w[1].is(".") {
+            let before = tokens[..i].last_chunk::<2>();
+            let named = before.filter(|b| b[1].is(".")).map_or("", |b| b[0].text);
+            found.entry(w[2].text).or_default().insert(named);
+        }
+    }
+    found
 }
 
 /// Whether the types of the method name a type parameter.
@@ -230,14 +251,7 @@ impl<'p> Decls<'p> {
                 decls.by_name.insert((file, name), decls.all.len());
                 let source = snippet(item);
                 let tokens = source::tokens(&source.source, source.span.line);
-                let mut of_super: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-                for (i, w) in tokens.windows(3).enumerate() {
-                    if w[0].is("super") && w[1].is(".") {
-                        let before = tokens[..i].last_chunk::<2>();
-                        let named = before.filter(|b| b[1].is(".")).map_or("", |b| b[0].text);
-                        of_super.entry(w[2].text).or_default().insert(named);
-                    }
-                }
+                let of_super = supers(&tokens);
                 let steps = jvm.static_init.iter();
                 let mut decl = Decl {
                     item,
@@ -669,14 +683,48 @@ impl<'p> Decls<'p> {
         })
     }
 
-    /// Whether two methods are one in the class `id`, which has them from two
-    /// types above it: by the parameters that they have there. `who(T)` of
-    /// `Named<T>` is `who(String)` in a class that implements
-    /// `Named<String>`.
+    /// Whether `a`, a method of a superclass of `id`, answers there for `b`,
+    /// that of an interface: the JVM sees one method in the two, by their
+    /// erased types and what they give, or the compiler makes them one by the
+    /// parameters that they have there. `who(T)` of `Named<T>` is
+    /// `who(String)` in a class that implements `Named<String>`.
     fn same_in(&self, id: Id, a: (Id, usize), b: (Id, usize)) -> bool {
         let [one, other] = [a, b].map(|(of, at)| &self.all[of].methods[at]);
-        one.java == other.java
-            && (one.signature == other.signature || self.params_in(id, a) == self.params_in(id, b))
+        one.signature == other.signature && self.gives(a) == self.gives(b)
+            || self.overrides(one, b.0, other) && self.params_in(id, a) == self.params_in(id, b)
+    }
+
+    /// The method of a superclass and that of an interface, among these two,
+    /// that have one signature and still are two in the class `id`: `String
+    /// who(Object)` and `Object who(T)` in a class that implements
+    /// `Named<String>`. A call by the interface is one of the second. An
+    /// abstract one never runs.
+    pub fn apart(&self, id: Id, a: (Id, usize), b: (Id, usize)) -> Option<[(Id, usize); 2]> {
+        let is_class = |at: (Id, usize)| self.all[at.0].jvm.kind != JvmKind::Interface;
+        let (own, asked) = match (is_class(a), is_class(b)) {
+            (true, false) => (a, b),
+            (false, true) => (b, a),
+            _ => return None,
+        };
+        let [one, other] = [own, asked].map(|(of, at)| &self.all[of].methods[at]);
+        let alike = one.signature == other.signature && !one.is_abstract;
+        let apart = alike && !self.same_in(id, own, asked);
+        apart.then_some([own, asked])
+    }
+
+    /// The class of what a method gives, as its own type declares it.
+    fn gives(&self, (of, at): (Id, usize)) -> Option<Type> {
+        let f = self.all[of].methods[at].func?;
+        let own = f.jvm.as_ref().map_or(&[][..], |jvm| &jvm.type_bounds);
+        let bound = |name: &str| {
+            let mut all = own.iter().chain(&self.all[of].jvm.type_bounds);
+            let first = all.find(|b| b.name == name).and_then(|b| b.bounds.first());
+            first.cloned().unwrap_or_else(|| Type::Runtime {
+                name: "java.lang.Object".into(),
+                args: Vec::new(),
+            })
+        };
+        Some(class_of(&f.returns, &bound))
     }
 
     /// The parameters of a method above `id` as `id` has them, by their

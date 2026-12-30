@@ -2,6 +2,9 @@
 //! `JvmLines.java`, which wrote `expected_lines.rs`.
 
 use std::cell::Cell;
+use std::fs::File;
+use std::io::{PipeWriter, Read as _, Seek as _, Write as _};
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::rc::Rc;
 
 use super::collections::sweep;
@@ -9,9 +12,10 @@ use super::files::Folder;
 use super::io::{brief, broken_pipe, pick, pipe};
 use super::streams::{Got, below, call, note, text};
 use super::{Cases, Digest, Rng, js, jvm, res, rs};
+use jvm::collectors::{counting, flat_mapping, to_list};
 use jvm::{
-    BufferedReader, Comparator, InputStreamReader, IntStream, Iterator, JString, Object, Optional,
-    Stream, StringReader, Throwable, files,
+    BufferedReader, Comparator, InputStreamReader, IntStream, Iterator, JString, List, Object,
+    Optional, Path, Stream, StringReader, Throwable, files, for_tests,
 };
 
 include!("expected_lines.rs");
@@ -283,6 +287,12 @@ fn rest(it: &Iterator<JString>) -> Result<i32, Throwable> {
     Ok(n)
 }
 
+/// Lines that note themselves, and when they are closed.
+fn closing() -> Lines {
+    let lines = BufferedReader::new(StringReader::new("a\nb\nc"));
+    for_tests::lines_closing(&lines, || _ = note("", js("!"))).peek(noted)
+}
+
 /// How many lines come after the next one when `closed` is closed then.
 fn after(s: &Lines, closed: &Lines) -> Got {
     let it = s.iterator();
@@ -480,6 +490,70 @@ fn the_lines_of_a_file_match_the_jdk() {
             Ok(text(&s.flat_map(more).limit(6)?.to_list()?))
         })
     });
+    let is_used = |end: fn(Stream<'static, i32>, Lines) -> Got| {
+        used(&folder, "long", |s| {
+            let it = s.iterator();
+            it.next()?;
+            let of = call(|| end(Stream::of([1]), s.clone()));
+            Ok(of + &call(|| Ok(rest(&it)?.to_string())))
+        })
+    };
+    c.case("a flatMap of a file that is read", || {
+        is_used(|one, s| Ok(text(&one.flat_map(move |_| Ok(s.clone())).count()?)))
+            + &is_used(|one, s| {
+                let count = flat_mapping(move |_| Ok(s.clone()), &counting());
+                Ok(text(&one.collect(&count)?))
+            })
+    });
+    c.case("a flatMap closes what it is given", || {
+        let s = || Stream::of([1, 2]);
+        let flat = || s().flat_map(|_| Ok(closing()));
+        let fails = |x: JString| List::of([x]).get(1);
+        let failing = || Comparator::new(move |a: JString, _| Ok(fails(a)?.length()));
+        let at = |x: i32| closing().map(move |y| List::of([y]).get(x));
+        all([
+            &|| Ok(text(&flat().to_list()?)),
+            &|| Ok(text(&flat().limit(4)?.to_list()?)),
+            &|| {
+                let two = s().flat_map(|_| closing().limit(2));
+                Ok(text(&two.sorted().to_list()?))
+            },
+            &|| {
+                let none = s().flat_map(|_| closing().skip(9));
+                Ok(text(&none.find_first()?))
+            },
+            &|| taken(&flat().iterator()),
+            &|| Ok(text(&s().flat_map(move |x| Ok(at(x))).count()?)),
+            &|| Ok(text(&flat().map(fails).to_list()?)),
+            &|| Ok(text(&flat().sorted_by(&failing()).to_list()?)),
+            &|| {
+                let sorted = s().flat_map(move |_| Ok(closing().sorted_by(&failing())));
+                Ok(text(&sorted.count()?))
+            },
+            &|| {
+                let inner = |_| Ok(Stream::of([3, 4]).flat_map(|_| Ok(closing())));
+                Ok(text(&s().flat_map(inner).count()?))
+            },
+            &|| {
+                let lengths = |_| Ok(closing().map_to_int(|x| Ok(x.length())));
+                Ok(text(&IntStream::of([1, 2]).flat_map(lengths).sum()?))
+            },
+            &|| {
+                let twice = s().flat_map(|_| Ok(Stream::concat(&closing(), &closing())));
+                Ok(text(&twice.any_match(|x| Ok(x == "b"))?))
+            },
+            &|| {
+                Ok(text(
+                    &s().collect(&flat_mapping(|_| Ok(closing()), &to_list()))?,
+                ))
+            },
+            &|| {
+                Ok(text(
+                    &s().collect(&flat_mapping(move |x| Ok(at(x)), &to_list()))?,
+                ))
+            },
+        ])
+    });
     c.case("lines that end where the room ends", || {
         let mut b = String::new();
         for n in 8190..8194 {
@@ -496,6 +570,39 @@ fn the_lines_of_a_file_match_the_jdk() {
         b
     });
     c.report();
+}
+
+/// What has one file open twice can share the place where it reads: so does
+/// `/dev/stdin` with standard input on macOS. The JDK says where it reads.
+#[test]
+fn the_lines_of_a_file_have_a_place_of_their_own() {
+    let folder = Folder::new("place");
+    std::fs::write(folder.join("file"), "one\ntwo\n").unwrap();
+    let mut file = File::open(folder.join("file")).unwrap();
+    file.read_exact(&mut [0; 5]).unwrap();
+    let part = |length| for_tests::part(file.try_clone().unwrap(), length);
+    let (whole, cut) = (part(8), part(6));
+    let first = [whole.read().unwrap(), cut.read().unwrap()];
+    assert_eq!(first, [i32::from(b'o'); 2]);
+    let rest = |from: &jvm::InputStream| {
+        let bytes = from.read_all_bytes().unwrap().to_vec();
+        String::from_utf8(bytes.iter().map(|b| *b as u8).collect()).unwrap()
+    };
+    assert_eq!([rest(&whole), rest(&cut)], ["ne\ntwo\n", "ne\ntw"]);
+    assert_eq!(whole.read().unwrap(), -1);
+    let open = Path::of(format!("/dev/fd/{}", file.as_raw_fd()), &[]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            text(&files::lines(&open).unwrap().to_list().unwrap()),
+            "[one, two]"
+        );
+    }
+    assert_eq!(file.stream_position().unwrap(), 5);
+    // A pipe has no place. macOS says how much is in it, as of a file.
+    let (from, mut to): (_, PipeWriter) = std::io::pipe().unwrap();
+    to.write_all(b"one\n").unwrap();
+    let from = for_tests::part(OwnedFd::from(from).into(), 4);
+    assert_eq!(res(from.read()), "!java.io.IOException: Illegal seek");
 }
 
 // ----------------------------------------------------- random programs

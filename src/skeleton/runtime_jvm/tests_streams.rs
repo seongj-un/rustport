@@ -7,12 +7,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::collections::sweep;
-use super::{Cases, Digest, Rng, jvm, res, rs};
+use super::{Cases, Digest, Rng, js, jvm, res, rs};
 use jvm::{
     Array, ArrayDeque, ArrayList, Comparator, DoubleStream, HashMap, HashSet, IntStream, Iterator,
     LinkedHashMap, LinkedHashSet, LinkedList, List, LongStream, Map, Object, OptionalDouble,
-    OptionalInt, OptionalLong, PriorityQueue, Set, Stack, Stream, Throwable, ToCollection, TreeMap,
-    TreeSet, arrays, collections, collectors,
+    OptionalInt, OptionalLong, OrThrow, PriorityQueue, Set, Stack, Stream, Throwable, ToCollection,
+    TreeMap, TreeSet, arrays, collections, collectors, integer,
 };
 
 include!("expected_streams.rs");
@@ -1368,6 +1368,83 @@ const STATES: &[Program] = &[
         ]
         .concat())
     }),
+    (
+        "an iterator after an exception behind what counts or keeps",
+        || {
+            let used = Stream::of([1]);
+            used.count()?;
+            let texts = Stream::of(["1", "2", "x", "4", "5"].map(js));
+            let peeks = |s: Things<i32>, n| {
+                let mut one = once(n);
+                s.peek(move |x| one(x).map(drop))
+            };
+            let all = || Stream::of([3, 1, 2]);
+            let mut two = once(2);
+            let four = || Stream::of([4, 3, 1, 2]);
+            let down = Comparator::reverse_order();
+            let range = |n| IntStream::range(0, n).boxed();
+            let known = range(5).distinct().peek(|_| Ok(()));
+            Ok([
+                go_on(&texts.limit(3)?.map(integer::parse_int).iterator()),
+                go_on(
+                    &IntStream::range(0, 9)
+                        .limit(4)?
+                        .map(|x| jvm::div(6, 3 - x))
+                        .iterator(),
+                ),
+                // This exception does not come as a result.
+                go_on(
+                    &Stream::of([1, 2, 3, 4])
+                        .skip(1)?
+                        .limit(2)?
+                        .peek(move |x| match x {
+                            3 => used.skip(1).map(drop),
+                            _ => Ok(()),
+                        })
+                        .iterator(),
+                ),
+                go_on(&all().sorted().filter(once(2)).sorted_by(&down).iterator()),
+                go_on(&all().sorted_by(&down).distinct().filter(once(2)).iterator()),
+                go_on(
+                    &Stream::of([3, 1, 2, 1])
+                        .sorted()
+                        .distinct()
+                        .filter(once(2))
+                        .iterator(),
+                ),
+                go_on(&peeks(all().sorted(), 2).sorted_by(&down).iterator()),
+                go_on(&peeks(all().sorted(), 1).sorted_by(&down).iterator()),
+                go_on(
+                    &peeks(four().sorted().limit(3)?, 2)
+                        .sorted_by(&down)
+                        .iterator(),
+                ),
+                go_on(
+                    &peeks(four().sorted().skip(1)?, 2)
+                        .sorted_by(&down)
+                        .iterator(),
+                ),
+                go_on(
+                    &IntStream::of([3, 1, 2])
+                        .sorted()
+                        .peek(move |x| two(x).map(drop))
+                        .sorted()
+                        .iterator(),
+                ),
+                go_on(
+                    &peeks(range(3).distinct().sorted_by(&down), 2)
+                        .sorted()
+                        .iterator(),
+                ),
+                go_on(
+                    &peeks(known.limit(4)?.sorted_by(&down), 2)
+                        .sorted()
+                        .iterator(),
+                ),
+            ]
+            .concat())
+        },
+    ),
     ("an iterator of a list that grows", || {
         let (l, plain) = (nums(4), nums(4));
         let (it, other) = (l.stream().map(Ok).iterator(), plain.stream().iterator());
@@ -1419,6 +1496,17 @@ fn refuse(x: i32, refused: i32) -> Result<i32, Throwable> {
             format!("at {x}"),
         )),
         false => Ok(x),
+    }
+}
+
+/// True, after an exception for the first x that is n.
+fn once(n: i32) -> impl FnMut(i32) -> Result<bool, Throwable> {
+    let mut was = false;
+    move |x| {
+        if x != n || std::mem::replace(&mut was, true) {
+            return Ok(true);
+        }
+        refuse(x, n).map(|_| true)
     }
 }
 
@@ -1973,6 +2061,46 @@ fn pipe_run(r: &mut Rng, d: &mut Digest) {
     d.add(&format!("{end}{got}{}", had.trim()));
 }
 
+/// A step that throws at some of its calls, as a result or without one.
+fn breaking(r: &mut Rng, s: Things<Thing>) -> Things<Thing> {
+    let again = below(r, 9) + 2;
+    let mut left = below(r, 6);
+    let mut step = move |x: Thing| {
+        left -= 1;
+        if left >= 0 {
+            return Ok(x);
+        }
+        left = again;
+        refuse(*x.0, *x.0).map(|_| x)
+    };
+    match below(r, 2) {
+        0 => s.map(step),
+        _ => s.peek(move |x| {
+            step(x).or_throw();
+            Ok(())
+        }),
+    }
+}
+
+fn again_run(r: &mut Rng, d: &mut Digest) {
+    LOG.take();
+    let mut s = start(r, 8);
+    for _ in 0..below(r, 4) + 1 {
+        s = then(r, s, 1);
+        s = breaking(r, s);
+    }
+    let it = s.iterator();
+    let had = LOG.take();
+    let got = logged(|| {
+        let next = || match it.has_next() {
+            true => Ok(text(&it.next()?)),
+            false => Ok("end".to_owned()),
+        };
+        Ok((0..24).map(|_| call(next) + " ").collect())
+    });
+    d.add(&format!("{got}{}", had.trim()));
+}
+
 pub(super) fn some_double(r: &mut Rng) -> f64 {
     match below(r, 8) {
         0 => {
@@ -2063,6 +2191,11 @@ fn number_run(r: &mut Rng, d: &mut Digest) {
 #[test]
 fn random_streams_match_the_jdk() {
     sweep(PIPE_SWEEP, pipe_run);
+}
+
+#[test]
+fn random_streams_that_go_on_after_exceptions_match_the_jdk() {
+    sweep(AGAIN_SWEEP, again_run);
 }
 
 #[test]
