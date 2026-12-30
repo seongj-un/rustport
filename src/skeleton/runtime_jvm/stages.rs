@@ -3,15 +3,16 @@
 use std::cell::{Cell, RefCell};
 
 use super::exceptions::illegal_argument;
-use super::pipeline::{Facts, How, Link, Order, Pipe, Rules, Sink, Size, Step, Varied};
+use super::object::asks_within;
+use super::pipeline::{
+    Closing, Facts, How, LONGEST, Link, Order, Pipe, Rules, Sink, Size, Step, Varied, check_length,
+};
 use super::{Comparator, HashSet, Object, Set, Throwable, sorting, unsupported};
 
 /// An operation that looks at one element at a time. Its step hands on what
 /// becomes of the element, and says whether it takes more.
 struct Through<F> {
     step: F,
-    /// Whether it takes none at all.
-    full: bool,
 }
 
 struct ThroughSink<'s, B, F> {
@@ -38,7 +39,7 @@ where
         Box::new(ThroughSink {
             next,
             step: self.step,
-            full: self.full,
+            full: false,
             size,
         })
     }
@@ -50,6 +51,10 @@ where
 {
     fn begin(&mut self, size: Option<i64>) -> Step {
         self.next.begin(self.size.after(size))
+    }
+
+    fn uncounted(&mut self) {
+        self.next.uncounted();
     }
 
     fn accept(&mut self, x: A) -> Step {
@@ -74,14 +79,17 @@ struct Nothing;
 impl<A: 'static> Link<A, A> for Nothing {
     fn link<'s>(
         self,
-        next: Box<dyn Sink<A> + 's>,
-        _size: Size,
+        mut next: Box<dyn Sink<A> + 's>,
+        size: Size,
         _how: &How,
         _varied: &Varied,
     ) -> Box<dyn Sink<A> + 's>
     where
         Self: 's,
     {
+        if let Size::Unknown = size {
+            next.uncounted();
+        }
         next
     }
 }
@@ -96,8 +104,7 @@ impl<'a, T: Object> Pipe<'a, T> {
         order: Order,
         step: impl FnMut(T, &mut dyn Sink<B>) -> Result<bool, Throwable> + 'a,
     ) -> Pipe<'a, B> {
-        let full = matches!(size, Size::Slice { limit: Some(0), .. });
-        self.then(Rules { facts, size, order }, Through { step, full })
+        self.then(Rules { facts, size, order }, Through { step })
     }
 
     pub(super) fn map<B: 'static>(
@@ -194,18 +201,12 @@ impl<'a, T: Object> Pipe<'a, T> {
             short: limit.is_some(),
             ..self.facts()
         };
-        let (mut skipped, mut taken) = (0, 0);
-        let step = move |x: T, next: &mut dyn Sink<T>| {
-            if skipped < skip {
-                skipped += 1;
-                return Ok(true);
-            }
-            taken += 1;
-            next.accept(x)?;
-            Ok(limit.is_none_or(|limit| taken < limit))
+        let rules = Rules {
+            facts,
+            size: Size::Slice { skip, limit },
+            order: Order::Matters,
         };
-        let size = Size::Slice { skip, limit };
-        Ok(self.through(facts, size, Order::Matters, step))
+        Ok(self.then(rules, Slice { skip, limit }))
     }
 
     pub(super) fn flat_map<B: 'static>(
@@ -222,6 +223,11 @@ impl<'a, T: Object> Pipe<'a, T> {
 
     /// `sorted()`, or `sorted(by)`.
     pub(super) fn sorted(&self, by: Option<&Comparator<T>>) -> Pipe<'a, T> {
+        self.sorted_within(by, LONGEST)
+    }
+
+    /// The same where an array is shorter than `longest`.
+    pub(super) fn sorted_within(&self, by: Option<&Comparator<T>>, longest: i64) -> Pipe<'a, T> {
         let facts = self.facts();
         let is_sorted = facts.natural && by.is_none();
         let rules = Rules {
@@ -237,10 +243,10 @@ impl<'a, T: Object> Pipe<'a, T> {
         };
         match is_sorted {
             true => self.then(rules, Nothing),
-            false => self.then(
-                rules,
-                Sort(by.map_or_else(Comparator::natural_order, Comparator::clone)),
-            ),
+            false => {
+                let by = by.map_or_else(Comparator::natural_order, Comparator::clone);
+                self.then(rules, Sort { by, longest })
+            }
         }
     }
 
@@ -257,35 +263,149 @@ impl<'a, T: Object> Pipe<'a, T> {
         if facts.distinct {
             return self.then(rules, Nothing);
         }
-        let step: Box<Distinct<T>> = if facts.natural {
-            // Equal ones come one after the other.
-            let mut last: Option<T> = None;
-            Box::new(move |x, next| {
-                if !last.as_ref().is_some_and(|last| is_again(&x, last)) {
-                    last = Some(x.clone());
-                    next.accept(x)?;
-                }
-                Ok(true)
-            })
-        } else {
-            let mut seen: Option<Set<T>> = None;
-            Box::new(move |x, next| {
-                if seen.get_or_insert_with(HashSet::new).add(x.clone()) {
-                    next.accept(x)?;
-                }
-                Ok(true)
-            })
-        };
-        self.then(rules, Through { step, full: false })
+        let natural = facts.natural;
+        self.then(rules, Distinct { natural })
     }
 }
 
-type Distinct<T> = dyn FnMut(T, &mut dyn Sink<T>) -> Result<bool, Throwable>;
+/// `distinct()`.
+struct Distinct {
+    /// Equal ones come one after the other.
+    natural: bool,
+}
+
+struct DistinctSink<'s, T: Object> {
+    next: Box<dyn Sink<T> + 's>,
+    natural: bool,
+    /// The one before, in natural order.
+    last: Option<T>,
+    /// All so far, in any other.
+    seen: Option<Set<T>>,
+}
+
+impl<T: Object> Link<T, T> for Distinct {
+    fn link<'s>(
+        self,
+        next: Box<dyn Sink<T> + 's>,
+        _size: Size,
+        _how: &How,
+        _varied: &Varied,
+    ) -> Box<dyn Sink<T> + 's>
+    where
+        Self: 's,
+    {
+        Box::new(DistinctSink {
+            next,
+            natural: self.natural,
+            last: None,
+            seen: None,
+        })
+    }
+}
+
+impl<T: Object> Sink<T> for DistinctSink<'_, T> {
+    fn begin(&mut self, _size: Option<i64>) -> Step {
+        // A `sorted()` before it that goes on after an exception begins again.
+        (self.last, self.seen) = (None, None);
+        self.next.begin(None)
+    }
+
+    fn accept(&mut self, x: T) -> Step {
+        let is_new = match self.natural {
+            true => !self.last.as_ref().is_some_and(|last| is_again(&x, last)),
+            false => self.seen.get_or_insert_with(HashSet::new).add(x.clone()),
+        };
+        if !is_new {
+            return Ok(());
+        }
+        if self.natural {
+            self.last = Some(x.clone());
+        }
+        self.next.accept(x)
+    }
+
+    fn end(&mut self) -> Step {
+        self.next.end()
+    }
+
+    fn done(&mut self) -> bool {
+        self.next.done()
+    }
+}
 
 fn is_again<T: Object>(x: &T, last: &T) -> bool {
     match (x.is_null(), last.is_null()) {
         (false, false) => x.equals(last),
         (x, last) => x && last,
+    }
+}
+
+/// `skip` and `limit`.
+struct Slice {
+    skip: i64,
+    limit: Option<i64>,
+}
+
+/// It counts an element before it hands it on: one that ends in an exception
+/// counts too, for an iterator that is asked again.
+struct SliceSink<'s, T> {
+    next: Box<dyn Sink<T> + 's>,
+    skip: i64,
+    /// How many more it leaves out.
+    out: i64,
+    /// How many more it takes.
+    left: Option<i64>,
+}
+
+impl<T: 'static> Link<T, T> for Slice {
+    fn link<'s>(
+        self,
+        next: Box<dyn Sink<T> + 's>,
+        _size: Size,
+        _how: &How,
+        _varied: &Varied,
+    ) -> Box<dyn Sink<T> + 's>
+    where
+        Self: 's,
+    {
+        Box::new(SliceSink {
+            next,
+            skip: self.skip,
+            out: self.skip,
+            left: self.limit,
+        })
+    }
+}
+
+impl<T> Sink<T> for SliceSink<'_, T> {
+    fn begin(&mut self, size: Option<i64>) -> Step {
+        let (skip, limit) = (self.skip, self.left);
+        self.next.begin(Size::Slice { skip, limit }.after(size))
+    }
+
+    fn uncounted(&mut self) {
+        self.next.uncounted();
+    }
+
+    fn accept(&mut self, x: T) -> Step {
+        if self.out > 0 {
+            self.out -= 1;
+            return Ok(());
+        }
+        match &mut self.left {
+            Some(0) => return Ok(()),
+            Some(left) => *left -= 1,
+            None => {}
+        }
+        self.next.accept(x)
+    }
+
+    fn end(&mut self) -> Step {
+        self.next.end()
+    }
+
+    fn done(&mut self) -> bool {
+        self.left == Some(0) || self.next.done()
     }
 }
 
@@ -331,14 +451,14 @@ where
     }
 
     fn accept(&mut self, x: A) -> Step {
-        let inner = (self.change)(x)?;
+        let inner = Closing((self.change)(x)?);
         let FlatSink {
             next, how, done, ..
         } = self;
         if !how.short {
-            return inner.each(how, |x| next.accept(x));
+            return inner.0.each(how, |x| next.accept(x));
         }
-        inner.until(how, |x| {
+        inner.0.until(how, |x| {
             if !*done {
                 next.accept(x)?;
                 *done = next.done();
@@ -358,14 +478,23 @@ where
 }
 
 /// `sorted(by)`: keeps all elements until the last one came.
-struct Sort<T: Object>(Comparator<T>);
+struct Sort<T: Object> {
+    by: Comparator<T>,
+    longest: i64,
+}
 
 struct SortSink<'s, T: Object> {
     next: Box<dyn Sink<T> + 's>,
     by: Comparator<T>,
     kept: RefCell<Vec<T>>,
+    /// Whether the JDK has a list and not an array, whatever `begin` says.
+    listed: bool,
     /// The length of the array, when it is known.
     size: Option<i64>,
+    /// The place in that array for the next one. The JDK goes on there also
+    /// when it begins again, which then ends in an exception.
+    at: i64,
+    longest: i64,
     /// Whether the source ever asked if this is done: then the next sinks
     /// are asked too.
     asked: bool,
@@ -387,9 +516,12 @@ impl<T: Object> Link<T, T> for Sort<T> {
     {
         Box::new(SortSink {
             next,
-            by: self.0,
+            by: self.by,
             kept: RefCell::default(),
+            listed: false,
             size: None,
+            at: 0,
+            longest: self.longest,
             asked: false,
             varied: varied.clone(),
             how: how.clone(),
@@ -399,40 +531,43 @@ impl<T: Object> Link<T, T> for Sort<T> {
 
 impl<T: Object> Sink<T> for SortSink<'_, T> {
     fn begin(&mut self, size: Option<i64>) -> Step {
-        self.size = size;
+        if size.is_some_and(|size| size >= self.longest) {
+            return Err(illegal_argument("Stream size exceeds max array size"));
+        }
+        self.size = size.filter(|_| !self.listed);
+        // A `sorted()` before it that goes on after an exception begins again.
+        self.kept.take();
         Ok(())
+    }
+
+    fn uncounted(&mut self) {
+        self.listed = true;
     }
 
     fn accept(&mut self, x: T) -> Step {
-        let n = self.kept.borrow().len();
-        if self.size.is_some_and(|size| n as i64 >= size) {
-            return Err(super::array::bad_index(n as i32, n));
+        if let Some(size) = self.size {
+            let at = self.at;
+            self.at += 1;
+            if at >= size {
+                return Err(super::array::bad_index(at as i32, size as usize));
+            }
         }
-        self.kept.borrow_mut().push(x);
-        Ok(())
+        let kept = &mut *self.kept.borrow_mut();
+        kept.push(x);
+        check_length(kept.len() as i64, self.longest)
     }
 
+    /// An iterator asks for it again after an exception of what comes next,
+    /// also one that no `Result` carries: then all elements go there again.
     fn end(&mut self) -> Step {
+        if self.size.is_some_and(|size| self.at > size) {
+            return Err(super::array_list::out_of_range(&self.at.to_string()));
+        }
         let n = self.kept.borrow().len();
         sorting::sort(&self.kept, 0, n, Some(&self.by), &|| ());
-        let sorted = self.kept.take();
-        if self.varied.get() {
-            let is_tie = |two: &[T]| is_tie(self.by.compare(&two[0], &two[1]), &two[0], &two[1]);
-            if sorted.windows(2).any(is_tie) {
-                match self.how.any_order {
-                    true => self.how.varied.set(true),
-                    false => unsupported(TIE),
-                }
-            }
-        }
-        self.next.begin(Some(n as i64))?;
-        for x in sorted {
-            if self.asked && self.next.done() {
-                break;
-            }
-            self.next.accept(x)?;
-        }
-        self.next.end()
+        self.give(n)?;
+        self.kept.take();
+        Ok(())
     }
 
     fn done(&mut self) -> bool {
@@ -441,12 +576,37 @@ impl<T: Object> Sink<T> for SortSink<'_, T> {
     }
 }
 
+impl<T: Object> SortSink<'_, T> {
+    fn give(&mut self, n: usize) -> Step {
+        if self.varied.get() {
+            let is_tie = |two: &[T]| is_tie(self.by.compare(&two[0], &two[1]), &two[0], &two[1]);
+            if self.kept.borrow().windows(2).any(is_tie) {
+                match self.how.any_order {
+                    true => self.how.varied.set(true),
+                    false => unsupported(TIE),
+                }
+            }
+        }
+        // Where their number was not known at first, a `sorted()` behind this
+        // one has a list in the JDK too, not an array.
+        self.next.begin(self.size.map(|_| n as i64))?;
+        for i in 0..n {
+            if self.asked && self.next.done() {
+                break;
+            }
+            let x = self.kept.borrow()[i].clone();
+            self.next.accept(x)?;
+        }
+        self.next.end()
+    }
+}
+
 /// Whether a comparator takes two elements for equal and `equals` does not:
 /// in a source without a fixed order it changes from run to run which of
 /// them is the first. An `equals` of the program is not asked: the JDK does
 /// not, and it can say so of two that the program tells apart.
 fn is_tie<T: Object>(order: i32, a: &T, b: &T) -> bool {
-    order == 0 && !a.same(b) && (a.asks() || !a.equals(b))
+    order == 0 && !a.same(b) && (asks_within(&a.to_v()) || !a.equals(b))
 }
 
 const TIE: &str = "the order of equal elements of a Set or Map without a fixed order";

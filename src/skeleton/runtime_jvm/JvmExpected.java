@@ -1460,7 +1460,7 @@ public class JvmExpected {
         List<Class<?>> all = new ArrayList<>();
         java.nio.file.Path base = java.nio.file.FileSystems.getFileSystem(java.net.URI.create("jrt:/")).getPath("modules/java.base");
         for (String p : new String[] {"java.lang", "java.util", "java.io", "java.util.concurrent", "java.util.regex", "java.text", "java.nio.file",
-            "java.nio.charset", "java.time", "java.time.format", "java.net"}) {
+            "java.nio.channels", "java.nio.charset", "java.time", "java.time.format", "java.net"}) {
             try (var files = java.nio.file.Files.list(base.resolve(p.replace('.', '/')))) {
                 for (java.nio.file.Path f : files.toList()) {
                     String name = f.getFileName().toString();

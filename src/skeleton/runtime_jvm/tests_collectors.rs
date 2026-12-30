@@ -3,17 +3,19 @@
 //! (`expected_collectors.rs`). The elements and the log are those of
 //! `tests_streams.rs`.
 
+use std::rc::Rc;
+
 use super::collections::sweep;
 use super::streams::{
     End, Got, Program, Thing, Things, below, by_digit, call, logged, note, nums, run_all,
     some_double, stops, text, thing, things,
 };
-use super::{Cases, Digest, Rng, jvm, rs};
+use super::{Cases, Digest, Rng, js, jvm, rs};
 use jvm::collectors::*;
 use jvm::{
-    ArrayDeque, ArrayList, Collector, Comparator, Entry, Enum, EnumMap, HashMap, IntStream,
-    JString, LinkedHashMap, LinkedHashSet, LinkedList, List, Map, Object, Set, Stream, Throwable,
-    TreeMap, TreeSet, collections,
+    ArrayDeque, ArrayList, Collector, Comparator, Entry, Enum, EnumMap, HashMap, HashSet,
+    IntStream, JString, LinkedHashMap, LinkedHashSet, LinkedList, List, Map, Object, Optional,
+    OrThrow, Set, Stream, Throwable, TreeMap, TreeSet, collections,
 };
 
 include!("expected_collectors.rs");
@@ -610,6 +612,117 @@ fn sets_without_an_order() -> Got {
     .concat())
 }
 
+type Counts = Map<i32, i64>;
+
+fn maps_that_were_emptied() -> Got {
+    let mut b = String::new();
+    for m in [
+        HashMap::new() as Counts,
+        LinkedHashMap::new(),
+        TreeMap::new().into(),
+    ] {
+        for i in 0..5 {
+            m.put(100 + i, 0);
+        }
+        for i in 0..5 {
+            m.remove(&(100 + i));
+        }
+        let make = || Ok(m.clone());
+        let by = grouping_by_in(Ok, make, &counting());
+        List::of([0, 1, 2]).stream().collect(&by)?;
+        for i in 0..6 {
+            m.put(1000 + i, 7);
+            b += &text(&m.size());
+            b += &text(&m.get(&i));
+            b += &(text(&m.get(&(1000 + i))) + " ");
+        }
+        m.remove(&1);
+        b += &text(&m);
+    }
+    Ok(b)
+}
+
+fn as_many_keys_as_a_table_takes() -> Got {
+    let mut b = String::new();
+    let count = || grouping_by_with(Ok, &counting());
+    for n in [12, 13, 14, 24, 25, 26] {
+        let last = match n {
+            ..14 => 16,
+            14..26 => 32,
+            _ => 64,
+        };
+        let set = Set::of((1..n).chain([last]));
+        let s = || set.stream();
+        let m = s().collect(&count())?;
+        b += &text(&m);
+        b += &text(&s().collect(&to_map_merging(Ok, one, sum))?);
+        b += &text(&s().collect(&to_map(Ok, one))?);
+        b += &text(&s().collect(&to_set())?);
+        m.put(64, 0);
+        b += &text(&m);
+        let small = grouping_by_in(Ok, || HashMap::with_capacity(1), &counting());
+        b += &text(&s().collect(&small)?);
+    }
+    for n in [12, 14, 24, 26] {
+        let set = Set::of(0..n * 2);
+        b += &text(&set.stream().map(move |x| Ok(x % n)).collect(&count())?);
+    }
+    Ok(b)
+}
+
+fn streams_inside_without_an_order() -> Got {
+    let l = List::of(0..6);
+    let more = List::of([16].into_iter().chain(1..13));
+    let two = |x: i32| Ok(Set::of([x, x + 6]).stream());
+    let count = || flat_mapping(two, &counting());
+    let in_order = || Ok(LinkedHashMap::new());
+    let sums = flat_mapping(two, &summing_int(Ok));
+    let far = grouping_by_with(|x: i32| Ok(x * 16), &sums);
+    let third = grouping_by_in(|x| Ok(5 - x % 3), in_order, &count());
+    let odd = grouping_by_in(
+        |x| Ok(x % 2),
+        || Ok(LinkedHashMap::new()),
+        &flat_mapping(two, &to_set()),
+    );
+    Ok([
+        text(&l.stream().collect(&third)?),
+        text(&l.stream().collect(&odd)?),
+        text(&more.stream().collect(&grouping_by_with(Ok, &count()))?),
+        text(
+            &l.stream()
+                .collect(&partitioning_by_with(|x| Ok(x > 3), &far))?,
+        ),
+    ]
+    .concat())
+}
+
+fn keys_that_show_no_order() -> Got {
+    let s = || Set::of([1, 2, 3]).stream();
+    let first = |a: i32, _: i32| Ok(a);
+    let back = Comparator::<i32>::reverse_order;
+    let small = |x: i32| Ok(if x > 1 { Small::One } else { Small::Two });
+    let one_of_three = s().filter(|x| Ok(x > 2));
+    let last = to_map_in(Ok, one, first, || Ok(LinkedHashMap::new()));
+    let seven = grouping_by_in(|_: i32| Ok(7), || Ok(LinkedHashMap::new()), &counting());
+    let five = to_collection(|| Ok(LinkedHashSet::new()));
+    let map = to_map_in(Ok, one, first, || Ok(TreeMap::with_comparator(&back())));
+    let groups = grouping_by_in(Ok, || Ok(TreeMap::with_comparator(&back())), &counting());
+    let set = to_collection(|| Ok(TreeSet::with_comparator(&back())));
+    let sorted = grouping_by_in(small, || Ok(TreeMap::new()), &counting());
+    let constants = grouping_by_in(small, || Ok(EnumMap::new()), &counting());
+    Ok([
+        text(&one_of_three.collect(&last)?),
+        text(&s().collect(&seven)?),
+        text(&s().map(|_| Ok(5)).collect(&five)?),
+        text(&s().collect(&map)?),
+        text(&s().collect(&groups)?),
+        text(&s().collect(&set)?),
+        text(&s().collect(&sorted)?),
+        text(&s().collect(&constants)?),
+    ]
+    .concat())
+}
+
 const PROGRAMS: &[Program] = &[
     ("a used stream", || {
         let s = nums(3).stream();
@@ -770,6 +883,16 @@ const PROGRAMS: &[Program] = &[
     ("words", words),
     ("many keys", many_keys),
     ("sets without an order", sets_without_an_order),
+    ("maps that were emptied", maps_that_were_emptied),
+    (
+        "as many keys as a table takes, and more",
+        as_many_keys_as_a_table_takes,
+    ),
+    (
+        "streams inside without an order",
+        streams_inside_without_an_order,
+    ),
+    ("keys that show no order", keys_that_show_no_order),
 ];
 
 #[test]
@@ -910,6 +1033,340 @@ fn a_map_that_holds_something_is_not_grouped_into() {
         [
             "full: a groupingBy into a map that has entries",
             "fixed: a groupingBy into a java.util.ImmutableCollections$MapN",
+        ]
+    );
+}
+
+/// `make` may give a map that the program has too. The JDK's shows the
+/// groups that there are so far, also after an exception.
+#[test]
+fn a_map_is_not_used_before_it_has_its_groups() {
+    type Use = fn(&Counts);
+    const USES: &[(&str, Use)] = &[
+        ("size", |m| _ = m.size()),
+        ("isEmpty", |m| _ = m.is_empty()),
+        ("get", |m| _ = m.get(&1)),
+        ("containsKey", |m| _ = m.contains_key(&1)),
+        ("containsValue", |m| _ = m.contains_value(&1)),
+        ("toString", |m| _ = m.to_jstring()),
+        ("equals", |m| _ = Map::of([(1, 1)]).equals(m)),
+        ("the size of the keys", |m| _ = m.key_set().size()),
+        ("a stream", |m| _ = m.values().stream().count().or_throw()),
+        ("forEach", |m| m.for_each(|_, _| Ok(())).or_throw()),
+        ("a copy", |m| _ = HashMap::from(m)),
+        ("put", |m| _ = m.put(1, 1)),
+        ("merge", |m| _ = m.merge(1, 1, |a, b| Ok(a + b)).or_throw()),
+        ("putAll", |m| m.put_all(&Map::of([(1, 1)]))),
+        ("remove", |m| _ = m.remove(&1)),
+        ("clear", |m| m.clear()),
+    ];
+    const MAPS: [fn() -> Counts; 3] = [HashMap::new, LinkedHashMap::new, || TreeMap::new().into()];
+    fn stopped<R>(name: &str, body: impl FnOnce() -> R) {
+        let stop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        let stop = stop.err().unwrap_or_else(|| panic!("{name} went on"));
+        assert_eq!(
+            super::streams::what_stopped(&*stop),
+            "a map that is used before a groupingBy has filled it",
+            "{name}"
+        );
+    }
+    fn into(m: &Counts, key: impl Fn(i32) -> Got2 + 'static, used: Option<Use>) -> Got3 {
+        let (make, there) = (m.clone(), m.clone());
+        let count = collecting_and_then(&counting(), move |n| {
+            used.into_iter().for_each(|used| used(&there));
+            Ok(n)
+        });
+        let by = grouping_by_in(key, move || Ok(make.clone()), &count);
+        Stream::of([1, 2]).collect(&by)
+    }
+    type Got2 = Result<i32, Throwable>;
+    type Got3 = Result<Counts, Throwable>;
+    for make in MAPS {
+        for (name, used) in USES {
+            let used = *used;
+            let m = make();
+            let there = m.clone();
+            let key = move |x| {
+                used(&there);
+                Ok(x)
+            };
+            stopped(name, || into(&m, key, None));
+            let m = make();
+            stopped(name, || into(&m, Ok, Some(used)));
+            let m = make();
+            let thrown = into(&m, |x| List::of([x]).get(x - 1), None);
+            assert!(thrown.is_err());
+            stopped(name, || used(&m));
+        }
+        // Two that fill one map at the same time.
+        let m = make();
+        let both = partitioning_by_with(
+            |x| Ok(x > 1),
+            &grouping_by_in(Ok, move || Ok(m.clone()), &counting()),
+        );
+        stopped("two", || Stream::of([1, 2]).collect(&both));
+        // At its end it is as any other.
+        let m = make();
+        into(&m, Ok, None).unwrap();
+        USES.iter().for_each(|(_, used)| used(&m));
+    }
+    let m = EnumMap::new();
+    let make = m.clone();
+    let both = partitioning_by_with(
+        |x: Small| Ok(matches!(x, Small::Two)),
+        &grouping_by_in(Ok, move || Ok(make.clone()), &to_list()),
+    );
+    let s = || Stream::of([Small::Two, Small::One, Small::Two]);
+    stopped("two into an EnumMap", || s().collect(&both));
+    for used in [
+        (|m| _ = m.size()) as fn(&Map<Small, i64>),
+        |m| _ = m.get(&Small::One),
+        |m| _ = m.to_jstring(),
+        |m| _ = m.put(Small::One, 1),
+        |m| _ = m.remove(&Small::One),
+        |m| m.clear(),
+    ] {
+        let m = EnumMap::new();
+        let (make, there) = (m.clone(), m.clone());
+        let key = move |x| {
+            used(&there);
+            Ok(x)
+        };
+        let by = grouping_by_in(key, move || Ok(make.clone()), &counting());
+        stopped("an EnumMap", || s().collect(&by));
+        stopped("an EnumMap", || used(&m));
+    }
+}
+
+/// A `forEach` that empties a map does not find its way any more when the
+/// map gets groups.
+#[test]
+fn a_map_at_work_is_not_grouped_into() {
+    let into: &[End<i32>] = &[("a map at work", |s| {
+        let m: Counts = HashMap::new();
+        m.put(1, 1);
+        m.for_each(|_, _| {
+            m.clear();
+            s.collect(&grouping_by_in(Ok, || Ok(m.clone()), &counting()))?;
+            Ok(())
+        })?;
+        Ok(text(&m))
+    })];
+    assert_eq!(
+        stops(&|| Stream::of([1]), into),
+        ["a map at work: a groupingBy into a map that a forEach goes over"]
+    );
+}
+
+/// A key that equals another and has another text, as a class of the program
+/// may say.
+#[derive(Clone)]
+struct Named(Rc<String>);
+
+/// The same as a value that never changes, whose `==` is its `equals`.
+#[derive(Clone)]
+struct Label(&'static str);
+
+macro_rules! by_small_letters {
+    ($t:ident $($same:tt)*) => {
+        impl Object for $t {
+            fn class_name(&self) -> &str {
+                "shop.Named"
+            }
+
+            fn equals(&self, other: &$t) -> bool {
+                self.0.eq_ignore_ascii_case(&other.0)
+            }
+
+            fn hash_code(&self) -> i32 {
+                JString::from(self.0.to_lowercase()).hash_code()
+            }
+
+            fn compare_to(&self, other: &$t) -> Option<i32> {
+                Some(self.0.to_lowercase().cmp(&other.0.to_lowercase()) as i32)
+            }
+
+            fn to_jstring(&self) -> JString {
+                self.0.to_string().into()
+            }
+
+            fn asks(&self) -> bool {
+                true
+            }
+
+            $($same)*
+        }
+    };
+}
+by_small_letters!(Named
+    fn same(&self, other: &Named) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+);
+by_small_letters!(Label);
+
+#[test]
+fn a_key_that_equals_another_shows_which_came_first() {
+    const TEXTS: [&str; 4] = ["a", "A", "b", "B"];
+    fn named(x: i32) -> Result<Named, Throwable> {
+        Ok(Named(Rc::new(TEXTS[x as usize].into())))
+    }
+    fn label(x: i32) -> Result<Label, Throwable> {
+        Ok(Label(TEXTS[x as usize]))
+    }
+    const ENDS: &[End<i32>] = &[
+        ("groupingBy", |s| {
+            Ok(text(&s.collect(&grouping_by_with(named, &counting()))?))
+        }),
+        ("groupingBy of a value", |s| {
+            Ok(text(&s.collect(&grouping_by_with(label, &counting()))?))
+        }),
+        ("groupingBy in a TreeMap", |s| {
+            let by = grouping_by_in(named, || Ok(TreeMap::new()), &counting());
+            Ok(text(&s.collect(&by)?))
+        }),
+        ("toSet", |s| Ok(text(&s.map(named).collect(&to_set())?))),
+        ("toCollection of a TreeSet", |s| {
+            let set = to_collection(|| Ok(TreeSet::new()));
+            Ok(text(&s.map(label).collect(&set)?))
+        }),
+        ("a part of a comparator", |s| {
+            let by_part = Comparator::comparing_int(|x: i32| Ok(x % 2));
+            let make = move || Ok(TreeMap::with_comparator(&by_part));
+            Ok(text(&s.collect(&grouping_by_in(Ok, make, &counting()))?))
+        }),
+    ];
+    for got in stops(&|| Set::of(0..4).stream(), ENDS) {
+        assert!(got.contains(": the order of "), "{got}");
+    }
+    // Two of them, which are not equal.
+    let got = stops(&|| Set::of([0, 3]).stream(), ENDS);
+    let map = "{a=1, B=1}";
+    let two = [map, map, map, "[a, B]", "[a, B]", "{0=1, 3=1}"];
+    for (got, two) in got.iter().zip(two) {
+        assert!(got.ends_with(&format!(": ={two}")), "{got}");
+    }
+    // One object is the same, whoever comes first.
+    let one = Named(Rc::new("a".into()));
+    let by = grouping_by_with(move |_: i32| Ok(one.clone()), &counting());
+    let got = Set::of(0..4).stream().collect(&by).unwrap();
+    assert_eq!(text(&got), "{a=4}");
+    // A set has one of each, and a TreeSet may take two of them for one.
+    let ends: &[End<i32>] = &[("addAll", |_| {
+        let set = TreeSet::new();
+        set.add_all(&Set::of([thing(10), thing(11), thing(20)]));
+        Ok(text(&set))
+    })];
+    let got = stops(&|| Stream::of([1]), ends);
+    assert!(got[0].contains(": the order of "), "{got:?}");
+}
+
+/// The same for a list, an entry and the others whose `equals` asks what
+/// they hold.
+#[test]
+fn what_holds_a_key_that_equals_another_shows_which_came_first() {
+    fn best<T: Object>(one: fn(Named) -> T) -> Vec<String> {
+        fn by<T: Object>() -> Comparator<T> {
+            Comparator::new(|_, _| Ok(0))
+        }
+        let ends: &[End<T>] = &[
+            ("min", |s| Ok(text(&s.min(&by())?.is_present()))),
+            ("max", |s| Ok(text(&s.max(&by())?.is_present()))),
+            ("sorted", |s| {
+                Ok(text(&s.sorted_by(&by()).to_list()?.size()))
+            }),
+        ];
+        let named = |x: i32| Named(Rc::new(["a", "A"][x as usize].into()));
+        let all = move || Set::of([0, 1]).stream().map(move |x| Ok(one(named(x))));
+        stops(&all, ends)
+    }
+    let ties = ["min", "max", "sorted"].map(|end| {
+        format!("{end}: the order of equal elements of a Set or Map without a fixed order")
+    });
+    let holding = [
+        ("a key", best(|x| x)),
+        ("a list", best(|x| List::of([x]))),
+        ("a list of a list", best(|x| List::of([List::of([x])]))),
+        ("a set", best(|x| Set::of([x]))),
+        ("a map", best(|x| Map::of([(1, x)]))),
+        ("the key of an entry", best(|x| Map::entry(x, 1))),
+        ("the value of an entry", best(|x| Map::entry(1, Some(x)))),
+        ("an Optional", best(Optional::of)),
+        (
+            "an Optional of a list",
+            best(|x| Optional::of(List::of([x]))),
+        ),
+        (
+            "a list of an Optional",
+            best(|x| List::of([Optional::of(x)])),
+        ),
+        ("an Object", best(|x| List::of([x]).to_v())),
+    ];
+    let missed = holding.iter().filter(|(_, got)| *got != ties);
+    let missed: Vec<&str> = missed.map(|(what, _)| *what).collect();
+    assert_eq!(missed, [] as [&str; 0]);
+    // No equals of the program is asked, or none can be.
+    let gives = ["min: =true", "max: =true", "sorted: =2"];
+    assert_eq!(best(|_| List::of([js("a")])), gives);
+    assert_eq!(best(|_| Map::entry(1, js("a"))), gives);
+    assert_eq!(best(|_| Optional::of(js("a"))), gives);
+    assert_eq!(best(|_| Optional::<Named>::empty()), gives);
+    assert_eq!(best(|_| List::<Named>::of([])), gives);
+}
+
+/// Some elements come with a key that is there. When the last of 13 keys
+/// comes at the end, the JDK's table has 16 bins, and else 32.
+#[test]
+fn the_size_of_a_table_may_show_the_order() {
+    let ends: &[End<i32>] = &[
+        ("13", |s| {
+            let by = grouping_by_with(|x| Ok(x % 13 * (x / 13)), &counting());
+            Ok(text(&s.collect(&by)?))
+        }),
+        ("25", |s| {
+            let by = grouping_by_with(|x| Ok(x % 25), &counting());
+            Ok(text(&s.collect(&by)?))
+        }),
+        ("4 in a small table", |s| {
+            let make = || HashMap::with_capacity(4);
+            let by = grouping_by_in(|x: i32| Ok(x.min(3)), make, &counting());
+            Ok(text(&s.collect(&by)?))
+        }),
+        ("2 in one that is always full", |s| {
+            let make = || HashMap::with_load_factor(16, 0.01);
+            let by = grouping_by_in(|x| Ok(x / 25), make, &counting());
+            Ok(text(&s.collect(&by)?))
+        }),
+    ];
+    for got in stops(&|| Set::of(0..26).stream(), ends) {
+        assert!(got.contains(": the order of this HashMap "), "{got}");
+    }
+    // Nobody sees it where the order does not show.
+    let by = grouping_by_with(|x: i32| Ok(x % 13), &counting());
+    let map = Set::of(0..26).stream().collect(&by).unwrap();
+    assert_eq!((map.size(), map.get(&3)), (13, Some(2)));
+}
+
+/// The JDK's collectors are records of functions, which are the same objects
+/// or not as its code has it.
+#[test]
+fn a_collector_is_not_compared() {
+    fn stopped<R>(body: impl FnOnce() -> R) -> String {
+        let stop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        super::streams::what_stopped(&*stop.err().unwrap()).to_string()
+    }
+    let all = to_list::<i32>();
+    assert!(all.equals(&all.clone()) && all.same(&all) && !all.same(&to_list()));
+    assert_eq!(
+        [
+            stopped(|| all.equals(&to_list())),
+            stopped(|| all.hash_code()),
+            stopped(|| HashSet::new().add(all.clone())),
+        ],
+        [
+            "the equals of a Collector",
+            "the hashCode of a Collector",
+            "the hashCode of a Collector",
         ]
     );
 }

@@ -14,8 +14,8 @@ use super::input_stream::Most;
 use super::output_stream_writer::both;
 use super::{
     Array, ArrayList, BufferedReader, BufferedWriter, FileOutputStream, InputStream,
-    InputStreamReader, JString, List, Object, OutputStreamWriter, Path, StandardOpenOption,
-    Throwable, Value, attempt, disk, utf8,
+    InputStreamReader, JString, List, Object, OrThrow, OutputStreamWriter, Path,
+    StandardOpenOption, Stream, Throwable, Value, attempt, disk, utf8,
 };
 
 const ACCESS_DENIED: i32 = 13;
@@ -127,9 +127,31 @@ pub fn read_all_lines(path: &Path) -> Result<List<JString>, Throwable> {
 
 /// `Files.newBufferedReader(path)`.
 pub fn new_buffered_reader(path: &Path) -> Result<BufferedReader, Throwable> {
-    let from = open_to_read(path)?;
+    Ok(strict_reader(open_to_read(path)?))
+}
+
+fn strict_reader(from: InputStream) -> BufferedReader {
     let from = InputStreamReader::made(from, "java.io.InputStreamReader", true);
-    Ok(BufferedReader::new(from))
+    BufferedReader::new(from)
+}
+
+/// `Files.lines(path)`: the lines, each read when the stream asks for it.
+/// The file is open until `close()` or until nothing holds the stream any
+/// more. `UncheckedIOException` when a line cannot be read.
+pub fn lines(path: &Path) -> Result<Stream<'static, JString>, Throwable> {
+    let file = open(path)?;
+    let length = file.metadata().map_err(|e| io_error(&e))?.len();
+    let name = path.to_jstring();
+    if (1..=i32::MAX as u64).contains(&length) {
+        // What is added to the file from now on is not read.
+        let from = InputStream::of_part(file, length, name);
+        let lines = strict_reader(from.clone());
+        // The lines that are read already are there also after this.
+        return Ok(lines.lines_closing(move || from.close().or_throw()));
+    }
+    let lines = strict_reader(InputStream::of_file(file, name));
+    let reader = lines.clone();
+    Ok(lines.lines_closing(move || reader.close().or_throw()))
 }
 
 /// `Files.write(path, bytes, options...)`: `files::rt_write(&path, &bytes,

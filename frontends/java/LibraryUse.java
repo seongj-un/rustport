@@ -1,6 +1,4 @@
-import com.sun.source.tree.AssignmentTree;
 import com.sun.source.tree.BlockTree;
-import com.sun.source.tree.CompoundAssignmentTree;
 import com.sun.source.tree.ExpressionStatementTree;
 import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.LambdaExpressionTree;
@@ -12,10 +10,8 @@ import com.sun.source.tree.NewArrayTree;
 import com.sun.source.tree.ParenthesizedTree;
 import com.sun.source.tree.StatementTree;
 import com.sun.source.tree.Tree;
-import com.sun.source.tree.UnaryTree;
 import com.sun.source.tree.VariableTree;
 import com.sun.source.util.TreePath;
-import com.sun.source.util.TreeScanner;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -627,6 +623,9 @@ final class LibraryUse {
             } else if (name.equals("removeIf") || name.equals("replaceAll") ? !isQuiet(trees) : !ORDER_FREE.contains(name)) {
                 flow.order(site, receiver);
             }
+        } else if (name.equals("flatMapping") && args.get(0).args().length > 0 && Loud.isLoud(project, flow, trees)) {
+            // As for flatMap: the elements come in the order of the streams that the function gives.
+            flow.order(site, args.get(0).args()[args.get(0).args().length - 1]);
         }
         for (int i = 0; i < args.size(); i++) {
             Shapes.Shape arg = args.get(i);
@@ -664,7 +663,14 @@ final class LibraryUse {
         if (OPTIONAL.contains(name) && args.size() <= 1 && element != null) {
             flow.needs(site, null, element);
         }
-        if (STEPS.contains(name) || name.equals("sorted") && element != null && !isTotal(trees, 0, element)) {
+        Shapes.Shape function = name.equals("flatMap") ? args.get(0) : null;
+        if (function != null && function.args().length > 0) {
+            // The elements come in the order of the streams that the function gives.
+            graph.edge(function.args()[function.args().length - 1].node(), result.node(), Graph.ORDER);
+        }
+        if (Loud.isLoud(project, flow, trees)) {
+            flow.order(site, receiver);
+        } else if (STEPS.contains(name) || name.equals("sorted") && element != null && !isTotal(trees, 0, element)) {
             graph.edge(receiver.node(), result.node(), Graph.ORDER);
         } else if (name.equals("collect")) {
             if (trees != null && isFree(trees.get(0))) {
@@ -775,38 +781,13 @@ final class LibraryUse {
         };
     }
 
-    /** A function that changes nothing the order could show in. */
-    private static boolean isQuiet(List<? extends ExpressionTree> trees) {
+    /** Whether the function is written here and does not show in which order it is called. */
+    private boolean isQuiet(List<? extends ExpressionTree> trees) {
         ExpressionTree function = trees == null || trees.isEmpty() ? null : trees.get(0);
         while (function instanceof ParenthesizedTree inner) {
             function = inner.getExpression();
         }
-        if (function instanceof MemberReferenceTree) {
-            return true;
-        }
-        if (!(function instanceof LambdaExpressionTree lambda) || lambda.getBodyKind() != LambdaExpressionTree.BodyKind.EXPRESSION) {
-            return false;
-        }
-        boolean[] changes = {false};
-        new TreeScanner<Void, Void>() {
-            @Override
-            public Void visitAssignment(AssignmentTree tree, Void unused) {
-                changes[0] = true;
-                return null;
-            }
-
-            @Override
-            public Void visitCompoundAssignment(CompoundAssignmentTree tree, Void unused) {
-                changes[0] = true;
-                return null;
-            }
-
-            @Override
-            public Void visitUnary(UnaryTree tree, Void unused) {
-                changes[0] |= tree.getKind().name().contains("CREMENT");
-                return super.visitUnary(tree, null);
-            }
-        }.scan(lambda.getBody(), null);
-        return !changes[0];
+        return (function instanceof MemberReferenceTree || function instanceof LambdaExpressionTree)
+                && !Loud.isLoud(project, flow, trees);
     }
 }

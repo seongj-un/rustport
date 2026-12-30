@@ -440,8 +440,8 @@ pub(crate) mod for_tests {
 
     use super::input_stream::Most;
     use super::{
-        Array, InputStream, InputStreamReader, OutputStream, OutputStreamWriter, Path, PrintStream,
-        Reader, Throwable, Writer, files,
+        Array, BufferedReader, InputStream, InputStreamReader, JString, Object, OutputStream,
+        OutputStreamWriter, Path, PrintStream, Reader, Stream, Throwable, Writer, files,
     };
 
     /// `System.in` when it is a file.
@@ -466,6 +466,19 @@ pub(crate) mod for_tests {
         OutputStreamWriter::made(to, "", true)
     }
 
+    /// The first `length` bytes of a file, as `Files.lines` reads them.
+    pub(crate) fn part(file: std::fs::File, length: u64) -> InputStream {
+        InputStream::of_part(file, length, "part".into())
+    }
+
+    /// The lines of `from`, which call `on_close` when they are closed.
+    pub(crate) fn lines_closing(
+        from: &BufferedReader,
+        on_close: impl Fn() + 'static,
+    ) -> Stream<'static, JString> {
+        from.lines_closing(on_close)
+    }
+
     /// The most bytes of a file whose length is known, and of what is
     /// counted as it comes.
     pub(crate) fn most_bytes() -> [u64; 2] {
@@ -481,7 +494,7 @@ pub(crate) mod for_tests {
     pub(crate) fn check_length(bytes: u64) -> [Result<(), Throwable>; 3] {
         let java = Most::OF_JAVA;
         [
-            java.check_known(bytes, super::JString::default),
+            java.check_known(bytes, JString::default),
             java.check_counted(bytes as usize),
             java.check_grown(bytes as usize),
         ]
@@ -495,5 +508,26 @@ pub(crate) mod for_tests {
     /// `Files.readAllBytes` where an array holds no more than `room`.
     pub(crate) fn file_length(path: &Path, room: [u64; 2]) -> Result<usize, Throwable> {
         files::bytes(path, most(room)).map(|bytes| bytes.len())
+    }
+
+    /// The first number of elements that is too many for a stream's array.
+    pub(crate) const MOST_OF_A_STREAM: i64 = super::pipeline::LONGEST;
+
+    /// How long `s.toArray()` is where an array is shorter than `longest`.
+    pub(crate) fn length_within<T: Object>(
+        s: &Stream<'_, T>,
+        longest: i64,
+    ) -> Result<usize, Throwable> {
+        s.0.to_vec_within(longest).map(|all| all.len())
+    }
+
+    /// The same for `s.sorted().toArray()`, where only `sorted` has less room.
+    pub(crate) fn sorted_within<T: Object>(
+        s: &Stream<'_, T>,
+        longest: i64,
+    ) -> Result<usize, Throwable> {
+        s.0.sorted_within(None, longest)
+            .to_vec()
+            .map(|all| all.len())
     }
 }

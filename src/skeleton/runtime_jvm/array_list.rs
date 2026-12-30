@@ -341,8 +341,8 @@ impl<T: Object> Source<T> for Places<T> {
     }
 }
 
-/// The exception of a `Vector`.
-fn out_of_range(what: &str) -> Throwable {
+/// The exception of a `Vector`, and of `Arrays.sort` behind the end.
+pub(super) fn out_of_range(what: &str) -> Throwable {
     Throwable::new(
         "java.lang.ArrayIndexOutOfBoundsException",
         ["Array index out of range: ", what].concat(),

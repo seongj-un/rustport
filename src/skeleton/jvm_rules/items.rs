@@ -8,7 +8,7 @@ use crate::ir::{ClassField, FileMode, Function, InitStep, JvmKind, Param, Type};
 use crate::skeleton::{SlotKind, names};
 
 use super::decls::{Form, Id, leaks_this};
-use super::source::{self, Kind};
+use super::source;
 use super::statics::constant;
 use super::types::{Sig, angle, default_value, literal};
 use super::{Gen, Put, naming};
@@ -363,10 +363,18 @@ impl<'p> Gen<'p> {
         None
     }
 
-    /// The `compareTo` that answers for `java.lang.Comparable`.
+    /// The `compareTo` that answers for `java.lang.Comparable`, of a type that
+    /// is one: a class below can be `Comparable` with the method of a class
+    /// that is not.
     pub(super) fn comparison(&self, id: Id) -> Option<(Id, usize)> {
         let mut ids = vec![id];
         ids.extend(self.decls.above(id));
+        let is_comparable =
+            |ty: &Type| matches!(ty, Type::Runtime { name, .. } if name == "java.lang.Comparable");
+        let mut said = ids.iter().flat_map(|id| &self.decls[*id].jvm.implements);
+        if !said.any(is_comparable) {
+            return None;
+        }
         ids.into_iter().find_map(|id| {
             let at = self.decls[id].methods.iter().position(|m| {
                 let jvm = m.func.and_then(|f| f.jvm.as_ref());
@@ -578,6 +586,23 @@ impl<'p> Gen<'p> {
             text.push_str(&self.compared(id, suffix, at));
         }
         text.push_str(&self.asked_equals(id, suffix));
+        if record && decl.asks && self.special(id, "equals(java.lang.Object)").is_none() {
+            let asked = members.iter().filter_map(|m| match m.what {
+                What::Own(f) => Some((self.decls.field_asks(&f.ty), m.name.as_str())),
+                _ => None,
+            });
+            let asked: Vec<_> = asked.collect();
+            let one = |(_, n): &(_, &str)| format!("jvm::Object::asks(&self.{n})");
+            let told: Vec<String> = asked.iter().filter(|a| a.0.is_none()).map(one).collect();
+            let asks = match asked.iter().any(|a| a.0 == Some(true)) {
+                true => "true".into(),
+                false => told.join(" || "),
+            };
+            let _ = write!(
+                text,
+                "\n    fn asks(&self) -> bool {{\n        {asks}\n    }}\n"
+            );
+        }
         text.push_str("}\n");
         self.header(id).push_str(&text);
         Ok(())
@@ -942,7 +967,7 @@ impl<'p> Gen<'p> {
             Type::JvmNullable { target } => (&**target, true),
             ty => (ty, false),
         };
-        if field.literal.is_none() && !self.is_endless(ty, field) {
+        if field.literal.is_none() {
             return Ok(None);
         }
         let (_, mut value) = constant(ty, field)?;
@@ -953,30 +978,6 @@ impl<'p> Gen<'p> {
             true => format!("Some({value})"),
             false => value,
         }))
-    }
-
-    /// Whether the value is made of numbers and constants only. It is one too
-    /// then, and has no `literal` when it is NaN or an infinity.
-    fn is_endless(&self, ty: &Type, field: &ClassField) -> bool {
-        const NAMES: &str =
-            "Double Float double float MAX_VALUE MIN_VALUE NaN POSITIVE_INFINITY NEGATIVE_INFINITY";
-        let java = field.initializer.as_deref().unwrap_or_default();
-        let tokens = source::tokens(java, 1);
-        let named = |name: &str| {
-            let mut all = self.decls.ids().flat_map(|id| {
-                let decl = &self.decls[id];
-                decl.fields().into_iter().chain(decl.statics())
-            });
-            NAMES.split(' ').any(|n| n == name)
-                || all.any(|f| f.name == name && f.literal.is_some())
-        };
-        let known = |(i, t): (usize, &source::Token)| match t.kind {
-            Kind::Word => tokens.get(i + 1).is_some_and(|t| t.is(".")) || named(t.text),
-            kind => kind != Kind::Text,
-        };
-        matches!(ty, Type::JvmFloat { .. })
-            && !tokens.is_empty()
-            && tokens.iter().enumerate().all(known)
     }
 
     /// The initialisers and blocks that a constructor runs before its own

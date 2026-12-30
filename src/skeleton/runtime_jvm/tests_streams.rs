@@ -7,12 +7,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::collections::sweep;
-use super::{Cases, Digest, Rng, jvm, res, rs};
+use super::{Cases, Digest, Rng, js, jvm, res, rs};
 use jvm::{
     Array, ArrayDeque, ArrayList, Comparator, DoubleStream, HashMap, HashSet, IntStream, Iterator,
     LinkedHashMap, LinkedHashSet, LinkedList, List, LongStream, Map, Object, OptionalDouble,
-    OptionalInt, OptionalLong, PriorityQueue, Set, Stack, Stream, Throwable, ToCollection, TreeMap,
-    TreeSet, arrays, collections, collectors,
+    OptionalInt, OptionalLong, OrThrow, PriorityQueue, Set, Stack, Stream, Throwable, ToCollection,
+    TreeMap, TreeSet, arrays, collections, collectors, integer,
 };
 
 include!("expected_streams.rs");
@@ -58,7 +58,7 @@ pub(super) fn logged(body: impl FnOnce() -> Got) -> String {
     }
 }
 
-fn what_stopped(stop: &dyn std::any::Any) -> &str {
+pub(super) fn what_stopped(stop: &dyn std::any::Any) -> &str {
     let message = stop.downcast_ref::<String>().unwrap();
     let what = message.strip_suffix(" is outside rustport's JVM runtime");
     what.expect(message)
@@ -1331,7 +1331,252 @@ const STATES: &[Program] = &[
         ]
         .concat())
     }),
+    ("an iterator after an exception", || {
+        let tens = Stream::of([1, 2, 3]).flat_map(|x| {
+            let three = Stream::of([x * 10, x * 10 + 1, x * 10 + 2]);
+            Ok(three.map(|y| refuse(y, 22)))
+        });
+        let some = |numbers: &[i32]| Stream::of(numbers.to_vec()).map(|x| refuse(x, 2));
+        let used = Stream::of([1]);
+        used.count()?;
+        // This exception does not come as a result, here and after `sorted()`.
+        let again = used.clone();
+        let sorted = Stream::of([3, 1, 2]).sorted().peek(move |x| match x {
+            2 => again.skip(1).map(drop),
+            _ => Ok(()),
+        });
+        let uses = Stream::of([1, 2]).flat_map(move |x| {
+            let used = used.clone();
+            let three = Stream::of([x * 10, x * 10 + 1, x * 10 + 2]);
+            Ok(three.peek(move |y| match y {
+                12 => used.skip(1).map(drop),
+                _ => Ok(()),
+            }))
+        });
+        Ok([
+            go_on(&uses.iterator()),
+            go_on(&some(&[1, 2, 3, 4]).iterator()),
+            go_on(&tens.iterator()),
+            go_on(
+                &Stream::of([3, 1, 2])
+                    .sorted()
+                    .map(|x| refuse(x, 2))
+                    .iterator(),
+            ),
+            go_on(&sorted.iterator()),
+            go_on(&Stream::concat(&some(&[1, 2, 3]), &Stream::of([8, 9])).iterator()),
+        ]
+        .concat())
+    }),
+    (
+        "an iterator after an exception behind what counts or keeps",
+        || {
+            let used = Stream::of([1]);
+            used.count()?;
+            let texts = Stream::of(["1", "2", "x", "4", "5"].map(js));
+            let peeks = |s: Things<i32>, n| {
+                let mut one = once(n);
+                s.peek(move |x| one(x).map(drop))
+            };
+            let all = || Stream::of([3, 1, 2]);
+            let mut two = once(2);
+            let four = || Stream::of([4, 3, 1, 2]);
+            let down = Comparator::reverse_order();
+            let range = |n| IntStream::range(0, n).boxed();
+            let known = range(5).distinct().peek(|_| Ok(()));
+            Ok([
+                go_on(&texts.limit(3)?.map(integer::parse_int).iterator()),
+                go_on(
+                    &IntStream::range(0, 9)
+                        .limit(4)?
+                        .map(|x| jvm::div(6, 3 - x))
+                        .iterator(),
+                ),
+                // This exception does not come as a result.
+                go_on(
+                    &Stream::of([1, 2, 3, 4])
+                        .skip(1)?
+                        .limit(2)?
+                        .peek(move |x| match x {
+                            3 => used.skip(1).map(drop),
+                            _ => Ok(()),
+                        })
+                        .iterator(),
+                ),
+                go_on(&all().sorted().filter(once(2)).sorted_by(&down).iterator()),
+                go_on(&all().sorted_by(&down).distinct().filter(once(2)).iterator()),
+                go_on(
+                    &Stream::of([3, 1, 2, 1])
+                        .sorted()
+                        .distinct()
+                        .filter(once(2))
+                        .iterator(),
+                ),
+                go_on(&peeks(all().sorted(), 2).sorted_by(&down).iterator()),
+                go_on(&peeks(all().sorted(), 1).sorted_by(&down).iterator()),
+                go_on(
+                    &peeks(four().sorted().limit(3)?, 2)
+                        .sorted_by(&down)
+                        .iterator(),
+                ),
+                go_on(
+                    &peeks(four().sorted().skip(1)?, 2)
+                        .sorted_by(&down)
+                        .iterator(),
+                ),
+                go_on(
+                    &IntStream::of([3, 1, 2])
+                        .sorted()
+                        .peek(move |x| two(x).map(drop))
+                        .sorted()
+                        .iterator(),
+                ),
+                go_on(
+                    &peeks(range(3).distinct().sorted_by(&down), 2)
+                        .sorted()
+                        .iterator(),
+                ),
+                go_on(
+                    &peeks(known.limit(4)?.sorted_by(&down), 2)
+                        .sorted()
+                        .iterator(),
+                ),
+            ]
+            .concat())
+        },
+    ),
+    ("an iterator of a list that grows", || {
+        let (l, plain) = (nums(4), nums(4));
+        let (it, other) = (l.stream().map(Ok).iterator(), plain.stream().iterator());
+        let first = text(&it.next()?) + &text(&other.next()?);
+        l.add(9);
+        plain.add(9);
+        Ok(first + &go_on(&it) + &go_on(&other))
+    }),
+    ("closed while its size is asked", || {
+        type Entries = Stream<'static, jvm::Entry<i32, i32>>;
+        let asked: Rc<RefCell<Option<Entries>>> = Rc::default();
+        let seen = asked.clone();
+        let m: TreeMap<i32, i32> = TreeMap::with_comparator(&Comparator::new(move |a: i32, b| {
+            let stream = seen.borrow().clone();
+            if let Some(stream) = stream {
+                log("close");
+                stream.close();
+            }
+            Ok(a - b)
+        }));
+        for i in 0..9 {
+            m.put(i, i);
+        }
+        let part = || m.sub_map(&2, &7).map(|part| part.entry_set().stream());
+        let (count, list) = (part()?, part()?);
+        asked.replace(Some(count.clone()));
+        let n = count.count()?;
+        asked.replace(Some(list.clone()));
+        Ok(text(&n) + &listed(&list)?)
+    }),
+    ("sorted with too many", || {
+        let down = |n| LongStream::range(0, n).map(|x: i64| Ok(-x));
+        let by = Comparator::reverse_order();
+        Ok([
+            call(|| Ok(text(&down(i32::MAX as i64 - 8).sorted().find_first()?))),
+            call(|| Ok(text(&down(1 << 31).boxed().sorted_by(&by).find_first()?))),
+            call(|| Ok(text(&down(1 << 40).sorted().to_array()?.length()))),
+            text(&down(1 << 31).sorted().count()?),
+            text(&LongStream::range(0, 1 << 31).sorted().find_first()?),
+        ]
+        .concat())
+    }),
 ];
+
+fn refuse(x: i32, refused: i32) -> Result<i32, Throwable> {
+    match x == refused {
+        true => Err(Throwable::new(
+            "java.lang.IllegalStateException",
+            format!("at {x}"),
+        )),
+        false => Ok(x),
+    }
+}
+
+/// True, after an exception for the first x that is n.
+fn once(n: i32) -> impl FnMut(i32) -> Result<bool, Throwable> {
+    let mut was = false;
+    move |x| {
+        if x != n || std::mem::replace(&mut was, true) {
+            return Ok(true);
+        }
+        refuse(x, n).map(|_| true)
+    }
+}
+
+/// What an iterator says when it is asked on after what it threw.
+fn go_on(it: &Iterator<i32>) -> String {
+    let next = || match it.has_next() {
+        true => Ok(text(&it.next()?)),
+        false => Ok("end".to_owned()),
+    };
+    let all: Vec<String> = (0..12).map(|_| call(next) + " ").collect();
+    format!("|{}", all.concat())
+}
+
+/// The JDK has no array for so many elements, whatever the memory. An array
+/// here holds fewer than 3: the same rule without the gigabytes.
+#[test]
+fn a_stream_of_more_than_an_array_holds_is_refused() {
+    let said = |r: Result<usize, Throwable>| match r {
+        Ok(n) => n.to_string(),
+        Err(e) => rs(&e.to_jstring()),
+    };
+    let memory = "java.lang.OutOfMemoryError: Java heap space";
+    let size = "java.lang.IllegalArgumentException: Stream size exceeds max array size";
+    let known = |n: i32| Stream::of((0..n).collect::<Vec<i32>>());
+    let counted = |n| known(n).filter(|_| Ok(true));
+    let asked = Rc::new(Cell::new(0));
+    for (n, array, sorted) in [(2, "2", "2"), (3, memory, size), (4, memory, size)] {
+        let seen = asked.clone();
+        seen.set(0);
+        let noted = known(n).map(move |x| {
+            seen.set(seen.get() + 1);
+            Ok(x)
+        });
+        assert_eq!(said(jvm::for_tests::length_within(&noted, 3)), array);
+        // A known size is refused before the first element.
+        assert_eq!(asked.get(), if n < 3 { n } else { 0 });
+        assert_eq!(said(jvm::for_tests::sorted_within(&known(n), 3)), sorted);
+        assert_eq!(said(jvm::for_tests::length_within(&counted(n), 3)), array);
+        assert_eq!(said(jvm::for_tests::sorted_within(&counted(n), 3)), array);
+    }
+    assert_eq!(jvm::for_tests::MOST_OF_A_STREAM, i32::MAX as i64 - 8);
+}
+
+/// A loop makes such a stream, and the JDK runs one of 50,000 operations. To
+/// give it up takes no stack for each of them, and to run it takes less than
+/// a program has.
+#[test]
+fn a_stream_of_many_operations_is_given_up() {
+    let long = |n: i32| {
+        let mut s = Stream::of([1, 2]);
+        for i in 0..n {
+            s = match i % 4 {
+                0 => s.map(|x| Ok(x + 1)),
+                1 => s.filter(|_| Ok(true)),
+                2 => s.sorted_by(&Comparator::natural_order()),
+                _ => s.flat_map(|x| Ok(Stream::of([x]))),
+            };
+        }
+        s
+    };
+    let small = std::thread::Builder::new().stack_size(256 << 10);
+    let given_up = small.spawn(move || {
+        drop(long(100_000));
+        let kept = long(100_000);
+        let shared = kept.map(Ok);
+        drop(kept);
+        drop(shared);
+    });
+    given_up.unwrap().join().unwrap();
+}
 
 // ------------------------------------------------------------ numbers
 
@@ -1816,6 +2061,46 @@ fn pipe_run(r: &mut Rng, d: &mut Digest) {
     d.add(&format!("{end}{got}{}", had.trim()));
 }
 
+/// A step that throws at some of its calls, as a result or without one.
+fn breaking(r: &mut Rng, s: Things<Thing>) -> Things<Thing> {
+    let again = below(r, 9) + 2;
+    let mut left = below(r, 6);
+    let mut step = move |x: Thing| {
+        left -= 1;
+        if left >= 0 {
+            return Ok(x);
+        }
+        left = again;
+        refuse(*x.0, *x.0).map(|_| x)
+    };
+    match below(r, 2) {
+        0 => s.map(step),
+        _ => s.peek(move |x| {
+            step(x).or_throw();
+            Ok(())
+        }),
+    }
+}
+
+fn again_run(r: &mut Rng, d: &mut Digest) {
+    LOG.take();
+    let mut s = start(r, 8);
+    for _ in 0..below(r, 4) + 1 {
+        s = then(r, s, 1);
+        s = breaking(r, s);
+    }
+    let it = s.iterator();
+    let had = LOG.take();
+    let got = logged(|| {
+        let next = || match it.has_next() {
+            true => Ok(text(&it.next()?)),
+            false => Ok("end".to_owned()),
+        };
+        Ok((0..24).map(|_| call(next) + " ").collect())
+    });
+    d.add(&format!("{got}{}", had.trim()));
+}
+
 pub(super) fn some_double(r: &mut Rng) -> f64 {
     match below(r, 8) {
         0 => {
@@ -1906,6 +2191,11 @@ fn number_run(r: &mut Rng, d: &mut Digest) {
 #[test]
 fn random_streams_match_the_jdk() {
     sweep(PIPE_SWEEP, pipe_run);
+}
+
+#[test]
+fn random_streams_that_go_on_after_exceptions_match_the_jdk() {
+    sweep(AGAIN_SWEEP, again_run);
 }
 
 #[test]
