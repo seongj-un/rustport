@@ -5880,16 +5880,31 @@ fn a_function_of_a_stream_changes_only_what_it_made() {
     file("Others", 0, others.map(String::from).to_vec(), true);
     // The streams that a function gives have an order too.
     let flat = |of: &str, end: &str| format!("List.of(1, 2).stream().flatMap(x -> {of}){end}");
+    let collected = |of: &str, down: &str| {
+        format!(
+            "List.of(1, 2).stream().collect(Collectors.flatMapping(x -> {of}.stream(), {down}))"
+        )
+    };
     let order = [
         flat("Set.of(1, 2, x + 3).stream()", ".toList().size()"),
         flat("Set.of(1, 2, x + 3).stream().map(y -> y + x)", ".findFirst().get()"),
         "IntStream.range(0, 2).flatMap(x -> Set.of(1, 2, x + 3).stream().mapToInt(y -> y)).limit(2).sum()".into(),
+        collected("Set.of(1, 2, x + 3)", "Collectors.filtering((Integer y) -> list.add(y), Collectors.counting())"),
+        collected("Set.of(1, 2, x + 3)", "Collectors.mapping((Integer y) -> { System.out.println(y); return y; }, Collectors.counting())"),
     ];
     file("Flat", 0, order.to_vec(), true);
     let none = [
         flat("Set.of(1, 2, x + 3).stream()", ".count()"),
         flat("Set.of(1, 2, x + 3).stream()", ".sorted().toList().size()"),
         flat("List.of(1, 2, x + 3).stream()", ".toList().size()"),
+        collected(
+            "Set.of(1, 2, x + 3)",
+            "Collectors.filtering((Integer y) -> y > 1, Collectors.counting())",
+        ),
+        collected(
+            "List.of(1, 2, x + 3)",
+            "Collectors.filtering((Integer y) -> list.add(y), Collectors.counting())",
+        ),
     ];
     file("Level", 0, none.to_vec(), false);
     let main = r#"import java.util.*;
@@ -5939,6 +5954,78 @@ class Main {
         .iter()
         .filter(|u| u.construct != differs);
     assert_eq!(other.count(), 0, "{:?}", program.unsupported);
+}
+
+/// The same for `removeIf` and `replaceAll`, which go over a collection in
+/// its order.
+#[test]
+fn a_function_of_remove_if_changes_only_what_it_made() {
+    let set = "new LinkedHashSet<>(Set.of(\"a\", \"b\"))";
+    let map = "new LinkedHashMap<>(Map.of(\"a\", 1, \"b\", 2))";
+    let shows = [
+        (set, "removeIf(kept::add)"),
+        (set, "removeIf(x -> kept.add(x))"),
+        (set, "removeIf((x) -> { kept.add(x); return false; })"),
+        (
+            set,
+            "removeIf(x -> { System.out.println(x); return true; })",
+        ),
+        (set, "removeIf(x -> text.append(x).length() > 3)"),
+        (set, "removeIf(x -> (last = x).isEmpty())"),
+        (set, "removeIf(x -> count++ > 0)"),
+        (set, "removeIf(x -> groups.get(\"a\").add(x))"),
+        (set, "removeIf(random)"),
+        (map, "replaceAll(counts::put)"),
+        (map, "replaceAll((k, v) -> v + (count += v))"),
+        (map, "replaceAll((k, v) -> { kept.add(k); return v; })"),
+        (
+            map,
+            "replaceAll((k, v) -> { System.out.print(k); return v; })",
+        ),
+    ];
+    let quiet = [
+        (set, "removeIf(String::isEmpty)"),
+        (set, "removeIf(x -> x.length() > 3)"),
+        (set, "removeIf(kept::contains)"),
+        (set, "removeIf((x -> groups.containsKey(x)))"),
+        (
+            set,
+            "removeIf(x -> { StringBuilder own = new StringBuilder(x); own.reverse().append(x); return own.length() > 3; })",
+        ),
+        (
+            set,
+            "removeIf(x -> { int n = 0; for (char c : x.toCharArray()) n += c; return n > 99; })",
+        ),
+        (map, "replaceAll((k, v) -> v + k.length())"),
+        (map, "replaceAll((k, v) -> { v += 1; return v; })"),
+    ];
+    // The front end lists five of a kind in one file.
+    let mut files = Vec::new();
+    for (i, calls) in shows.chunks(5).chain([&quiet[..]]).enumerate() {
+        let one = |(on, call): &(&str, &str)| format!("        {on}.{call};\n");
+        let calls: String = calls.iter().map(one).collect();
+        let name = format!("Calls{i}");
+        let text = format!(
+            "import java.util.*;\nimport java.util.function.*;\nclass {name} {{\n    int count;\n    String last;\n    void all(List<String> kept, StringBuilder text, Map<String, List<String>> groups, Map<String, Integer> counts, Predicate<String> random) {{\n{calls}    }}\n}}\n"
+        );
+        files.push((format!("{name}.java"), text));
+    }
+    let main = "class Main {\n    public static void main(String[] args) { }\n}\n";
+    files.push(("Main.java".into(), main.into()));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    let program = read_files(&files);
+    let mut listed = Vec::new();
+    for u in &program.unsupported {
+        let differs = "order that differs from run to run (";
+        assert!(u.construct.starts_with(differs), "{u:?}");
+        let text = files.iter().find(|x| x.0 == u.file).unwrap().1;
+        listed.push(text.lines().nth(u.line as usize - 1).unwrap().trim());
+    }
+    let want = shows.map(|(on, call)| format!("{on}.{call};"));
+    assert_eq!(listed, want);
 }
 
 #[test]

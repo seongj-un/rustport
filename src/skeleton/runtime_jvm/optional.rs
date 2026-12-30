@@ -161,6 +161,15 @@ impl<T: Object> Object for Optional<T> {
         super::objects::equals(&self.0, &other.0)
     }
 
+    fn asks(&self) -> bool {
+        super::object::asks_within(&self.0.to_v())
+    }
+
+    /// Of the same value: an `equals` of the program can take others for it.
+    fn same(&self, other: &Optional<T>) -> bool {
+        self.0.same(&other.0)
+    }
+
     fn hash_code(&self) -> i32 {
         self.0.hash_code()
     }

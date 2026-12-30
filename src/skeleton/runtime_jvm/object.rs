@@ -412,6 +412,13 @@ impl<T: Object> AnyObject for T {
     }
 }
 
+/// Whether the `equals` of `x` is code of the program, or comes to such code
+/// in what a collection, a map, an entry or an `Optional` holds.
+pub(super) fn asks_within(x: &V) -> bool {
+    let holds = || x.object()?.erased_any();
+    x.asks() || holds().is_some_and(|held| held.any(asks_within))
+}
+
 fn both_erased(a: &impl Object, b: &V) -> Option<(Erased, Erased)> {
     Some((a.erased()?, b.object()?.erased_any()?))
 }

@@ -440,8 +440,8 @@ pub(crate) mod for_tests {
 
     use super::input_stream::Most;
     use super::{
-        Array, InputStream, InputStreamReader, Object, OutputStream, OutputStreamWriter, Path,
-        PrintStream, Reader, Stream, Throwable, Writer, files,
+        Array, BufferedReader, InputStream, InputStreamReader, JString, Object, OutputStream,
+        OutputStreamWriter, Path, PrintStream, Reader, Stream, Throwable, Writer, files,
     };
 
     /// `System.in` when it is a file.
@@ -466,6 +466,19 @@ pub(crate) mod for_tests {
         OutputStreamWriter::made(to, "", true)
     }
 
+    /// The first `length` bytes of a file, as `Files.lines` reads them.
+    pub(crate) fn part(file: std::fs::File, length: u64) -> InputStream {
+        InputStream::of_part(file, length, "part".into())
+    }
+
+    /// The lines of `from`, which call `on_close` when they are closed.
+    pub(crate) fn lines_closing(
+        from: &BufferedReader,
+        on_close: impl Fn() + 'static,
+    ) -> Stream<'static, JString> {
+        from.lines_closing(on_close)
+    }
+
     /// The most bytes of a file whose length is known, and of what is
     /// counted as it comes.
     pub(crate) fn most_bytes() -> [u64; 2] {
@@ -481,7 +494,7 @@ pub(crate) mod for_tests {
     pub(crate) fn check_length(bytes: u64) -> [Result<(), Throwable>; 3] {
         let java = Most::OF_JAVA;
         [
-            java.check_known(bytes, super::JString::default),
+            java.check_known(bytes, JString::default),
             java.check_counted(bytes as usize),
             java.check_grown(bytes as usize),
         ]

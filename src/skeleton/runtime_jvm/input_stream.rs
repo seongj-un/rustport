@@ -2,8 +2,9 @@
 
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, Take};
+use std::io::{ErrorKind, Read, Seek};
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 
 use super::exceptions::{io_error, out_of_memory, stream_closed};
@@ -150,13 +151,26 @@ impl Supply for Opened {
 /// The first bytes of a file, as `Files.lines` reads them: no more than were
 /// there when it was opened, and it never says that there are more. Where
 /// the file ends before that, this ends for good.
-struct Part(Take<File>);
+///
+/// It says itself where it reads: `/dev/stdin` on macOS has one place with
+/// all that read standard input, and a pipe has none.
+struct Part {
+    file: File,
+    at: u64,
+    end: u64,
+}
 
 impl Read for Part {
     fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.0.read(to)?;
-        if n == 0 && !to.is_empty() {
-            self.0.set_limit(0);
+        let left = usize::try_from(self.end - self.at).unwrap_or(usize::MAX);
+        let most = left.min(to.len());
+        if most == 0 {
+            return Ok(0);
+        }
+        let n = self.file.read_at(&mut to[..most], self.at)?;
+        self.at += n as u64;
+        if n == 0 {
+            self.end = self.at;
         }
         Ok(n)
     }
@@ -164,10 +178,10 @@ impl Read for Part {
 
 impl Supply for Part {
     fn closed(&self) -> Closed {
-        match self.0.limit() {
+        match self.at == self.end {
             // The JDK does not ask the file any more.
-            0 => || Ok(0),
-            _ => || {
+            true => || Ok(0),
+            false => || {
                 let class = "java.nio.channels.ClosedChannelException";
                 Err(Throwable::without_message(class))
             },
@@ -290,7 +304,8 @@ impl InputStream {
 
     /// The first `length` bytes of a file, for `Files.lines`.
     pub(super) fn of_part(file: File, length: u64, name: JString) -> InputStream {
-        InputStream::made(Part(file.take(length)), Some(name))
+        let (at, end) = (0, length);
+        InputStream::made(Part { file, at, end }, Some(name))
     }
 
     fn made(from: impl Supply + 'static, file: Option<JString>) -> InputStream {
