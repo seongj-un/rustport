@@ -583,7 +583,7 @@ fn the_lines_of_a_file_have_a_place_of_their_own() {
     let part = |length| for_tests::part(file.try_clone().unwrap(), length);
     let (whole, cut) = (part(8), part(6));
     let first = [whole.read().unwrap(), cut.read().unwrap()];
-    assert_eq!(first, [b'o'.into(); 2]);
+    assert_eq!(first, [i32::from(b'o'); 2]);
     let rest = |from: &jvm::InputStream| {
         let bytes = from.read_all_bytes().unwrap().to_vec();
         String::from_utf8(bytes.iter().map(|b| *b as u8).collect()).unwrap()
