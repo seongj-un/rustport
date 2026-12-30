@@ -44,6 +44,9 @@ pub(super) trait Sink<T> {
     /// known.
     fn begin(&mut self, size: Option<i64>) -> Step;
 
+    /// Says that the JDK does not count on the number that `begin` gives.
+    fn uncounted(&mut self) {}
+
     fn accept(&mut self, x: T) -> Step;
 
     fn end(&mut self) -> Step;
