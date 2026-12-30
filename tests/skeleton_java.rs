@@ -7577,7 +7577,7 @@ public class Main {
     assert_eq!(
         made.told("Main::save"),
         [
-            "`new FileWriter(name, append)` is `jvm::FileWriter::open_with(name, append)?`, a `jvm::Writer`.",
+            "`new FileWriter(name, append)` is `jvm::FileWriter::rt_open_with(name, append)?`, a `jvm::Writer`.",
             "`write(text)` with a `String` is `write_text(text)`.",
         ]
     );
@@ -7587,13 +7587,15 @@ public class Main {
     );
     assert_eq!(
         made.told("Main::lost"),
-        ["`new PrintWriter(name)` with a `String` or a `File` is `jvm::PrintWriter::open(name)?`."]
+        [
+            "`new PrintWriter(name)` with a `String` or a `File` is `jvm::PrintWriter::rt_open(name)?`."
+        ]
     );
     assert_eq!(made.told("Main::why"), [] as [&str; 0]);
     let built = made.built(&[
         (
             "Main::save",
-            r#"let out = jvm::BufferedWriter::new(jvm::FileWriter::open_with(name, more)?);
+            r#"let out = jvm::BufferedWriter::new(jvm::FileWriter::rt_open_with(name, more)?);
 let done = jvm::attempt(|| {
     for line in lines {
         out.write_text(line)?;
@@ -7620,7 +7622,7 @@ done.and_then(|count| closed.map(|()| count))"#,
         ),
         (
             "Main::lost",
-            r#"let out = jvm::PrintWriter::open(name)?;
+            r#"let out = jvm::PrintWriter::rt_open(name)?;
 out.println("never seen");
 Ok(())"#,
         ),
@@ -7661,16 +7663,16 @@ Main::lost(&"lost.txt".into())?;
 system::out_println(&jvm::concat!(jvm::File::new("lost.txt").exists(), " ", jvm::File::new("lost.txt").file_length()));
 let path = jvm::Path::of("b.txt", &[])?;
 system::out_println(&Main::why_not(&path));
-files::write_string(&path, "x 1\n", &[])?;
-files::write_string(&path, "y 2\n", &[Append])?;
-files::write_lines(&path, &list(&["z", "3"]), &[Create, Append])?;
+files::rt_write_string(&path, "x 1\n", &[])?;
+files::rt_write_string(&path, "y 2\n", &[Append])?;
+files::rt_write_lines(&path, &list(&["z", "3"]), &[Create, Append])?;
 system::out_println(&jvm::concat!(files::read_all_lines(&path)?, " ", files::size(&path)?));
 let scanner = jvm::Scanner::from_file(&path)?;
 scanner.next()?;
 system::out_println(&scanner.next_int()?);
 scanner.close();
 let none = jvm::Path::of("c.txt", &[])?;
-match files::write_string(&none, "c", &[Append]) {
+match files::rt_write_string(&none, "c", &[Append]) {
     Ok(_) => {}
     Err(e) if e.is_instance("java.nio.file.NoSuchFileException") => {
         system::out_println(&jvm::concat!(e.get_message(), " ", files::exists(&none)));
@@ -7684,6 +7686,570 @@ Ok(())"#,
     assert_eq!(
         built.prints(""),
         "one\n두 줄\nthree\n3 18 4\nover\n1not found: none.txt (No such file or directory)not found: . (Is a directory)\ntrue 0\nb.txt/null/java.nio.file.NoSuchFileException: b.txt\n[x 1, y 2, z, 3] 12\n1\nc.txt false\n"
+    );
+}
+
+/// The rules put the name of a type or of a constant before that of its
+/// method, where the object decides which code runs.
+#[test]
+fn no_name_that_the_rules_put_together_starts_as_what_changes_files_does() {
+    let made = Made::good(
+        r#"
+public class Main {
+    static class Rt {
+        int write(int n) { return n; }
+        int mkdir() { return 7; }
+    }
+    static class Loud extends Rt {
+        @Override int write(int n) { return super.write(n) + 1; }
+    }
+    enum Mode {
+        RT { @Override int open() { return 2; } },
+        OFF;
+        int open() { return 0; }
+    }
+    public static void main(String[] args) {
+        Rt loud = new Loud();
+        System.out.println(new Rt().write(3) + " " + loud.write(3) + " " + loud.mkdir());
+        System.out.println(Mode.RT.open() + " " + Mode.OFF.open());
+    }
+}
+"#,
+    );
+    let named = |s: &&Slot| skeleton::RUNTIME_JVM_WRITES.contains(&s.name.as_str());
+    let same: Vec<&str> = made
+        .skeleton
+        .slots
+        .iter()
+        .filter(named)
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(same, [] as [&str; 0]);
+    let built = made.built(&[
+        ("Rt::n_rt_write", "n"),
+        ("Rt::mkdir", "7"),
+        ("Loud::write", "self.super_write(n) + 1"),
+        ("Mode::n_rt_open", "2"),
+        ("Mode::mode_open", "0"),
+        (
+            "Main::main",
+            r#"let loud: Rt = Loud::new().into();
+jvm::system::out_println(&jvm::concat!(Rt::new().write(3), " ", loud.write(3), " ", loud.mkdir()));
+jvm::system::out_println(&jvm::concat!(Mode::Rt.open(), " ", Mode::Off.open()));"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(built.prints(""), "3 4 7\n2 0\n");
+}
+
+/// What makes files in the initialiser of a field or in a block is told
+/// where its source is: in each constructor that runs it.
+#[test]
+fn a_constructor_has_the_writes_of_the_fields_and_blocks_it_runs() {
+    let made = Made::good(
+        r#"
+import java.io.*;
+
+public class Main {
+    static class Log {
+        private final PrintWriter out = new PrintWriter("log.txt");
+        Log() throws IOException {}
+        void done() {
+            out.println("log");
+            out.close();
+        }
+    }
+
+    static class Three {
+        final PrintWriter out = new PrintWriter("three.txt");
+        final String name;
+        {
+            new File("three").mkdir();
+        }
+        Three(String name) throws IOException {
+            this.name = name;
+            new FileWriter(name).close();
+        }
+        Three() throws IOException {
+            this("own.txt");
+            new File("late").mkdirs();
+        }
+        void done() {
+            out.print(name);
+            out.close();
+        }
+    }
+
+    static abstract class Seen {
+        static Seen last;
+        Seen() {
+            last = this;
+        }
+        abstract int size();
+    }
+
+    static class Known extends Seen {
+        final int size = 3;
+        final boolean made = new File("known").mkdir();
+        Known() throws IOException {
+            new FileOutputStream("known/a.bin").close();
+        }
+        Known(int more) throws IOException {
+            this();
+        }
+        int size() {
+            return size;
+        }
+    }
+
+    static class Quiet {
+        final boolean made = new File("quiet").mkdir();
+    }
+
+    static class Lost extends RuntimeException {
+        final boolean made = new File("lost").mkdir();
+        Lost(String why) {
+            super(why);
+        }
+    }
+
+    interface Job {
+        boolean run() throws IOException;
+    }
+
+    static class Later {
+        final Job job = () -> new File("later").mkdir();
+    }
+
+    static Job job() {
+        return new Job() {
+            final boolean first = new File("job").mkdir();
+            public boolean run() throws IOException {
+                new FileWriter("job/b.txt").close();
+                return first;
+            }
+        };
+    }
+
+    static String all(String... names) {
+        StringBuilder all = new StringBuilder();
+        for (String name : names) {
+            File file = new File(name);
+            all.append(file.isDirectory() ? "folder" : file.exists() ? "" + file.length() : "none").append(' ');
+        }
+        return all.toString();
+    }
+
+    public static void main(String[] args) throws IOException {
+        new Log().done();
+        new Three().done();
+        System.out.println(new Known(1).made + " " + new Known().made + " " + (Seen.last.size() + 1));
+        System.out.println(new Quiet().made + " " + new Lost("why").made);
+        System.out.println(new Later().job.run() + " " + job().run());
+        System.out.println(all("log.txt", "three.txt", "three", "own.txt", "late", "known", "known/a.bin"));
+        System.out.println(all("quiet", "lost", "later", "job", "job/b.txt", "more"));
+    }
+}
+"#,
+    );
+    let writes = |id: &str| -> Vec<&str> {
+        let slot = made.slot(id);
+        assert_eq!(slot.writes_files, !slot.file_modes.is_empty(), "{id}");
+        slot.file_modes.iter().map(|m| m.call.as_str()).collect()
+    };
+    const PRINT: &str = "java.io.PrintWriter.new(String)";
+    const WRITER: &str = "java.io.FileWriter.new(String)";
+    const STREAM: &str = "java.io.FileOutputStream.new(String)";
+    const MKDIR: &str = "java.io.File.mkdir()";
+    const NONE: [&str; 0] = [];
+    assert_eq!(writes("Log::new"), [PRINT]);
+    assert_eq!(writes("Three::new_string"), [PRINT, MKDIR, WRITER]);
+    // `this(..)` runs them.
+    assert_eq!(writes("Three::new"), ["java.io.File.mkdirs()"]);
+    assert_eq!(writes("Known::construct"), [MKDIR, STREAM]);
+    assert_eq!(writes("Known::construct_int"), NONE);
+    assert_eq!(writes("Quiet::new"), [MKDIR]);
+    assert_eq!(writes("Lost::new"), [MKDIR]);
+    assert_eq!(writes("Later::new"), [MKDIR]);
+    assert!(made.slot("Later::new").file_modes[0].in_function_literal);
+    // A class in a method has its own.
+    assert_eq!(writes("Job1::new"), [MKDIR]);
+    assert_eq!(writes("Job1::run"), [WRITER]);
+    assert_eq!(writes("Main::job"), NONE);
+    assert_eq!(writes("Log::done"), NONE);
+    let built = made.built(&[
+        (
+            "Log::new",
+            r#"Ok(Log(Rc::new(LogFields { out: jvm::PrintWriter::rt_open("log.txt")? })))"#,
+        ),
+        ("Log::done", "self.out.println(\"log\");\nself.out.close();"),
+        (
+            "Three::new_string",
+            r#"let out = jvm::PrintWriter::rt_open("three.txt")?;
+jvm::File::new("three").rt_mkdir();
+jvm::FileWriter::rt_open(&name)?.close()?;
+Ok(Three(Rc::new(ThreeFields { out, name })))"#,
+        ),
+        (
+            "Three::new",
+            r#"let made = Three::new_string("own.txt".into())?;
+jvm::File::new("late").rt_mkdirs();
+Ok(made)"#,
+        ),
+        (
+            "Three::done",
+            "self.out.print(&self.name);\nself.out.close();",
+        ),
+        ("Seen::construct", "Seen::set_last(Some(self.clone()));"),
+        (
+            "Known::construct",
+            r#"Seen::from(self.clone()).construct();
+self.made.set(jvm::File::new("known").rt_mkdir());
+jvm::FileOutputStream::rt_open("known/a.bin")?.close()"#,
+        ),
+        ("Known::construct_int", "let _ = more;\nself.construct()"),
+        ("Known::size", "self.size.get()"),
+        (
+            "Quiet::new",
+            r#"Quiet(Rc::new(QuietFields { made: jvm::File::new("quiet").rt_mkdir() }))"#,
+        ),
+        (
+            "Lost::new",
+            r#"let above = jvm::Throwable::new("java.lang.RuntimeException", why);
+Lost::with_super(above, LostFields { made: jvm::File::new("lost").rt_mkdir() })"#,
+        ),
+        (
+            "Later::new",
+            r#"let job = Job::from_fn(|| Ok(jvm::File::new("later").rt_mkdir()));
+Later(Rc::new(LaterFields { job }))"#,
+        ),
+        ("Main::job", "Job1::new().into()"),
+        (
+            "Job1::new",
+            r#"Job1(Rc::new(Job1Fields { first: jvm::File::new("job").rt_mkdir() }))"#,
+        ),
+        (
+            "Job1::run",
+            r#"jvm::FileWriter::rt_open("job/b.txt")?.close()?;
+Ok(self.first)"#,
+        ),
+        (
+            "Main::all",
+            r#"let mut all = jvm::concat!("");
+for name in names {
+    let file = jvm::File::new(name);
+    all = match (file.is_directory(), file.exists()) {
+        (true, _) => jvm::concat!(all, "folder "),
+        (_, true) => jvm::concat!(all, file.file_length(), " "),
+        _ => jvm::concat!(all, "none "),
+    };
+}
+all"#,
+        ),
+        (
+            "Main::main",
+            r#"Log::new()?.done();
+Three::new()?.done();
+let (first, second) = (Known::new_int(1)?.made.get(), Known::new()?.made.get());
+let size = Seen::last().unwrap().size() + 1;
+jvm::system::out_println(&jvm::concat!(first, " ", second, " ", size));
+let lost = Lost::new("why".into()).fields.made;
+jvm::system::out_println(&jvm::concat!(Quiet::new().made, " ", lost));
+let later = Later::new().job.run()?;
+jvm::system::out_println(&jvm::concat!(later, " ", Main::job().run()?));
+let all = |names: &[&str]| {
+    let names: Vec<jvm::JString> = names.iter().map(|n| (*n).into()).collect();
+    jvm::system::out_println(&Main::all(&jvm::Array::from(names)));
+};
+all(&["log.txt", "three.txt", "three", "own.txt", "late", "known", "known/a.bin"]);
+all(&["quiet", "lost", "later", "job", "job/b.txt", "more"]);
+Ok(())"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints(""),
+        "true false 4\ntrue true\ntrue true\n4 7 folder 0 folder folder 0 \nfolder folder folder folder 0 none \n"
+    );
+}
+
+/// Two names of Java that are one in Rust: the second has a number, and what
+/// the rules write uses it.
+#[test]
+fn a_name_with_a_number_is_that_of_its_own_value() {
+    let made = Made::good(
+        r#"
+public class Main {
+    record P(int aB, int a_b) {}
+    record Q(int rtOpen, int nRtOpen, String a, String A) {}
+
+    static class Bad extends RuntimeException {
+        final int first;
+        final int second;
+        Bad(int aB, int a_b) {
+            super("bad");
+            first = aB;
+            second = a_b;
+        }
+    }
+
+    static class Worse extends Bad {
+        Worse(int aB, int a_b) {
+            super(aB, a_b);
+        }
+    }
+
+    static class Swapped extends Bad {
+        Swapped(int aB, int a_b) {
+            super(a_b, aB);
+        }
+    }
+
+    static class Told extends RuntimeException {
+        Told(String why, String Why) {
+            super(Why);
+        }
+    }
+
+    public static void main(String[] args) {
+        P p = new P(1, 2);
+        Q q = new Q(3, 4, "x", "y");
+        System.out.println(p.aB() + " " + p.a_b() + " " + q.rtOpen() + " " + q.nRtOpen() + " " + q.a() + " " + q.A());
+        Bad worse = new Worse(7, 8);
+        Bad swapped = new Swapped(7, 8);
+        System.out.println(worse.first + " " + worse.second + " " + swapped.first + " " + swapped.second);
+        System.out.println(new Told("a", "b").getMessage());
+    }
+}
+"#,
+    );
+    let built = made.built(&[
+        (
+            "Bad::new",
+            r#"let above = jvm::Throwable::new("java.lang.RuntimeException", "bad");
+Bad::with_super(above, BadFields { first: a_b, second: a_b2 })"#,
+        ),
+        (
+            "Main::main",
+            r#"let p = P::new(1, 2);
+let q = Q::new(3, 4, "x".into(), "y".into());
+jvm::system::out_println(&jvm::concat!(p.a_b(), " ", p.a_b2(), " ", q.n_rt_open(), " ", q.n_rt_open2(), " ", q.a(), " ", q.a2()));
+let worse: Bad = Worse::new(7, 8).into();
+let swapped: Bad = Swapped::new(7, 8).into();
+jvm::system::out_println(&jvm::concat!(worse.fields.first, " ", worse.fields.second, " ", swapped.fields.first, " ", swapped.fields.second));
+jvm::system::out_println(&Told::new("a".into(), "b".into()).get_message());"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(built.prints(""), "1 2 3 4 x y\n7 8 8 7\nb\n");
+}
+
+/// The object around a class and the variables of the method around it come
+/// before the arguments of a constructor, which can have the same names.
+#[test]
+fn a_constructor_gets_its_arguments_and_not_what_java_hands_on() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+
+public class Main {
+    static List<Seen> made = new ArrayList<>();
+
+    static abstract class Seen {
+        Seen() {
+            made.add(this);
+        }
+    }
+
+    static String around(int n) {
+        class Box extends Seen {
+            final int own;
+            Box(int n) {
+                own = n * 10;
+            }
+            public String toString() {
+                return own + "/" + n;
+            }
+        }
+        return new Box(7).toString();
+    }
+
+    final String name;
+
+    Main(String name) {
+        this.name = name;
+    }
+
+    class Part extends Seen {
+        final String text;
+        Part(Main outer) {
+            text = outer.name;
+        }
+        public String toString() {
+            return text + " in " + name;
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(around(5));
+        System.out.println(new Main("one").new Part(new Main("two")));
+        System.out.println(made.size());
+    }
+}
+"#,
+    );
+    let built = made.built(&[
+        ("Main::init_made", "jvm::ArrayList::new()"),
+        ("Main::new", "Main(Rc::new(MainFields { name }))"),
+        ("Seen::construct", "Main::made().add(self.clone());"),
+        (
+            "Box2::construct",
+            "Seen::from(self.clone()).construct();\nself.own.set(n * 10);",
+        ),
+        (
+            "Box2::to_string",
+            r#"jvm::concat!(self.own.get(), "/", self.n)"#,
+        ),
+        (
+            "Part::construct",
+            "Seen::from(self.clone()).construct();\nself.text.set(Some(outer.name.clone()));",
+        ),
+        (
+            "Part::to_string",
+            r#"jvm::concat!(self.text.get(), " in ", self.outer.name)"#,
+        ),
+        ("Main::around", "Box2::new(n, 7).to_string()"),
+        (
+            "Main::main",
+            r#"jvm::system::out_println(&Main::around(5));
+let part = Part::new(Main::new("one".into()), Main::new("two".into()));
+jvm::system::out_println(&part.to_string());
+jvm::system::out_println(&Main::made().size());"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(built.prints(""), "70/5\ntwo in one\n2\n");
+}
+
+/// A `Path` is an `Iterable` of its names, each a path of one name.
+#[test]
+fn the_names_of_a_path_go_one_by_one() {
+    let made = Made::good(
+        r#"
+import java.nio.file.*;
+import java.util.*;
+
+public class Main {
+    static String each(Path path) {
+        StringBuilder all = new StringBuilder();
+        for (Path name : path) all.append(name).append(name.isAbsolute()).append(' ');
+        return all.toString();
+    }
+
+    static void first(Path path) {
+        path.forEach(name -> {
+            if (name.toString().equals("b")) throw new IllegalStateException("at " + name);
+            System.out.print(name + ";");
+        });
+    }
+
+    static Iterator<Path> names(Path path) {
+        return path.iterator();
+    }
+
+    static String rest(Path path) {
+        Iterator<Path> left = names(path);
+        StringBuilder all = new StringBuilder();
+        while (left.hasNext()) all.append(left.next().getNameCount());
+        try {
+            left.next();
+        } catch (NoSuchElementException e) {
+            all.append(e.getMessage());
+        }
+        return all.toString();
+    }
+
+    static List<String> texts() {
+        return List.of("", "/", "a", "/a/b", "x//../y/");
+    }
+
+    public static void main(String[] args) {
+        for (String text : texts()) {
+            Path path = Path.of(text);
+            try {
+                first(path);
+            } catch (IllegalStateException e) {
+                System.out.print(e.getMessage());
+            }
+            System.out.println("[" + each(path) + "]" + rest(path));
+        }
+    }
+}
+"#,
+    );
+    // `List.of` is not `Path.of`.
+    assert_eq!(made.told("Main::texts"), [] as [&str; 0]);
+    assert_eq!(made.told("Main::main").len(), 1);
+    let built = made.built(&[
+        (
+            "Main::each",
+            r#"let mut all = jvm::concat!("");
+for name in path {
+    all = jvm::concat!(all, name, name.is_absolute(), " ");
+}
+all"#,
+        ),
+        (
+            "Main::first",
+            r#"path.for_each(|name| {
+    if name.ends_with("b")? {
+        let message = jvm::concat!("at ", name);
+        return Err(jvm::Throwable::new("java.lang.IllegalStateException", message));
+    }
+    jvm::system::out_print(&jvm::concat!(name, ";"));
+    Ok(())
+})"#,
+        ),
+        ("Main::names", "path.iterator()"),
+        (
+            "Main::rest",
+            r#"use crate::jvm::OrThrow;
+let left = Main::names(path);
+let mut all = jvm::concat!("");
+while left.has_next() {
+    all = jvm::concat!(all, left.next().or_throw().get_name_count());
+}
+match jvm::attempt(|| left.next()) {
+    Err(e) if e.is_instance("java.util.NoSuchElementException") => {
+        jvm::concat!(all, e.get_message())
+    }
+    Err(e) => Err(e).or_throw(),
+    Ok(_) => all,
+}"#,
+        ),
+        (
+            "Main::texts",
+            r#"jvm::List::of(["".into(), "/".into(), "a".into(), "/a/b".into(), "x//../y/".into()])"#,
+        ),
+        (
+            "Main::main",
+            r#"use crate::jvm::OrThrow;
+for text in Main::texts() {
+    let path = jvm::Path::of(text, &[]).or_throw();
+    match jvm::attempt(|| Main::first(&path)) {
+        Err(e) if e.is_instance("java.lang.IllegalStateException") => {
+            jvm::system::out_print(&e.get_message());
+        }
+        done => done.or_throw(),
+    }
+    jvm::system::out_println(&jvm::concat!("[", Main::each(&path), "]", Main::rest(&path)));
+}"#,
+        ),
+    ]);
+    // What Java 25 prints.
+    assert_eq!(
+        built.prints(""),
+        ";[false ]1null\n[]null\na;[afalse ]1null\na;at b[afalse bfalse ]11null\nx;..;y;[xfalse ..false yfalse ]111null\n"
     );
 }
 
@@ -7736,6 +8302,8 @@ public class Main {
     );
     let told = "An exception of `java.nio.file` made with `(file, other, reason)` is `jvm::Throwable::for_files(class, file, other, reason)`, with the full name of its class.";
     assert_eq!(made.told("NoBook::new"), [told]);
+    // Its `super(..)` is `NoBook`.
+    assert_eq!(made.told("NoPage::new"), [] as [&str; 0]);
     assert_eq!(made.told("Main::main"), [told]);
     assert_eq!(made.told("Main::of"), [] as [&str; 0]);
     let built = made.built(&[
@@ -7930,13 +8498,13 @@ public class Main {
             "Main::streams",
             r#"use crate::jvm::{Array, FileInputStream, FileOutputStream, system};
 let bytes = Array::<i8>::of([65, 66, 67, 68]);
-let out = FileOutputStream::open(file)?;
+let out = FileOutputStream::rt_open(file)?;
 out.write(300)?;
 out.write_bytes(&bytes)?;
 out.write_part(&bytes, 1, 2)?;
 out.flush()?;
 out.close()?;
-let out = FileOutputStream::open_with(file.get_path(), true)?;
+let out = FileOutputStream::rt_open_with(file.get_path(), true)?;
 out.write(10)?;
 out.close()?;
 let from = FileInputStream::open(file)?;
@@ -7955,14 +8523,14 @@ Ok(())"#,
             "Main::writers",
             r#"use crate::jvm::{Array, BufferedReader, File, FileOutputStream, FileReader, FileWriter, JString, OutputStreamWriter, PrintWriter, system};
 let chars = Array::<u16>::of(['c' as u16, 'd' as u16, 'e' as u16]);
-let out = OutputStreamWriter::new(FileOutputStream::open(name)?);
+let out = OutputStreamWriter::new(FileOutputStream::rt_open(name)?);
 out.write(97)?;
 out.write_text("bc")?;
 out.write_part("abcde", 3, 2)?;
 out.write_chars(&chars)?;
 out.append(&('f' as u16))?.append("gh")?.append(&None::<JString>)?;
 out.close()?;
-let out = PrintWriter::with_flush(FileWriter::open_with(File::new(name), true)?, true);
+let out = PrintWriter::with_flush(FileWriter::rt_open_with(File::new(name), true)?, true);
 out.write(97);
 out.write_text("bc");
 out.write_part("abcde", 3, 2)?;
@@ -8019,7 +8587,7 @@ let below = File::within("top", "low.txt");
 let same = File::within(File::new("top/"), "low.txt");
 system::out_println(&jvm::concat!(below, " ", below.equals(&same), " ", below.get_name(), " ", below.get_parent(), " ", same.get_path(), " ", File::new("x").get_parent(), File::SEPARATOR));
 let new = File::new("new.txt");
-system::out_println(&jvm::concat!(below.exists(), " ", below.is_file(), " ", below.is_directory(), " ", below.file_length(), " ", new.create_new_file()?, new.create_new_file()?));
+system::out_println(&jvm::concat!(below.exists(), " ", below.is_file(), " ", below.is_directory(), " ", below.file_length(), " ", new.rt_create_new_file()?, new.rt_create_new_file()?));
 let path = Path::of("a", &["b".into(), "c.txt".into()])?;
 let a = Path::of("a", &[])?;
 system::out_println(&jvm::concat!(path, " ", path.get_file_name(), " ", path.get_parent(), " ", path.get_name_count(), " ", path.get_name(1)?, " ", path.is_absolute(), " ", a.get_parent()));
@@ -8037,20 +8605,20 @@ Ok(())"#,
             r#"use crate::jvm::StandardOpenOption::{Append, CreateNew, Read, TruncateExisting, Write};
 use crate::jvm::{Array, File, JString, List, Path, Scanner, files, system};
 let path = Path::of("f.txt", &[])?;
-files::write(&path, &Array::<i8>::of([120, 10]), &[])?;
-files::write_lines(&path, &List::<JString>::of(["one".into(), "two".into()]), &[Write, Append])?;
-files::write_string(&path, "end", &[Append])?;
+files::rt_write(&path, &Array::<i8>::of([120, 10]), &[])?;
+files::rt_write_lines(&path, &List::<JString>::of(["one".into(), "two".into()]), &[Write, Append])?;
+files::rt_write_string(&path, "end", &[Append])?;
 system::out_println(&jvm::concat!(files::read_string(&path)?.replace("\n", "/"), files::read_all_lines(&path)?, files::read_all_bytes(&path)?.length()));
-let out = files::new_buffered_writer(&path, &[TruncateExisting])?;
+let out = files::rt_new_buffered_writer(&path, &[TruncateExisting])?;
 out.write_text("again")?;
 out.close()?;
 let from = files::new_buffered_reader(&path)?;
 system::out_println(&from.read_line()?);
 from.close()?;
 system::out_println(&jvm::concat!(files::exists(&path), " ", files::not_exists(&path), " ", files::is_directory(&path), " ", files::is_regular_file(&path), " ", files::size(&path)?));
-files::create_file(&Path::of("made.txt", &[])?)?;
+files::rt_create_file(&Path::of("made.txt", &[])?)?;
 for option in [CreateNew, Read] {
-    if let Err(e) = files::write_string(&path, "", &[option]) {
+    if let Err(e) = files::rt_write_string(&path, "", &[option]) {
         system::out_println(&e);
     }
 }
@@ -8169,8 +8737,8 @@ public class Main {
         (
             "Main::add",
             r#"let all = [how.first().clone(), how.more().at(0)];
-jvm::files::write_string(path, "x", &all)?;
-jvm::files::write_string(path, "y", &[Main::usual().get(0)?, how.first().clone()])?;
+jvm::files::rt_write_string(path, "x", &all)?;
+jvm::files::rt_write_string(path, "y", &[Main::usual().get(0)?, how.first().clone()])?;
 Ok(())"#,
         ),
         (
@@ -8309,7 +8877,7 @@ public class Main {{
     let bodies = [
         (
             "Main::folder",
-            r#"match jvm::attempt(|| Ok(jvm::File::new(name).mkdirs())) {
+            r#"match jvm::attempt(|| Ok(jvm::File::new(name).rt_mkdirs())) {
     Ok(made) => made,
     Err(e) => {
         jvm::system::out_println(&e);
@@ -8319,7 +8887,7 @@ public class Main {{
         ),
         (
             "Main::main",
-            r#"jvm::FileWriter::open("f.txt")?.close()?;
+            r#"jvm::FileWriter::rt_open("f.txt")?.close()?;
 jvm::system::out_println(&jvm::concat!(Main::folder(&"a/b".into()), " ", jvm::File::new("f.txt").exists()));
 Ok(())"#,
         ),
@@ -8340,6 +8908,54 @@ Ok(())"#,
     let both = Made::good(&java(".mkdirs()")).built(&bodies);
     assert_eq!(both.prints_in(folder.path(), ""), "true true\n");
     assert_eq!(there(), (true, true));
+}
+
+/// The runtime's functions that change files start with `rt_`, and a function
+/// that changes none may not have such a name: no name of the program does.
+#[test]
+fn no_name_of_a_program_starts_as_what_changes_files_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = r#"
+public class Main {
+    static int rtLevel = 1;
+    static String rtWrite(String text) { return "text " + text; }
+    static String rtWrite(int n) { return "int " + n; }
+    static int rtMkdir(int rtMode) { return rtMode + rtLevel; }
+    public static void main(String[] args) {
+        rtLevel = 2;
+        System.out.println(rtWrite("a") + rtWrite(1) + rtMkdir(3) + new RtOpen(4).rtOpen());
+    }
+}
+"#;
+    let other = r#"
+public class RtOpen {
+    final int rtMode;
+    RtOpen(int rtMode) { this.rtMode = rtMode; }
+    int rtOpen() { return rtMode; }
+}
+"#;
+    fs::write(dir.path().join("Main.java"), main).unwrap();
+    fs::write(dir.path().join("RtOpen.java"), other).unwrap();
+    let made = Made::of(dir.path());
+    assert_eq!(made.stops(), [] as [&str; 0]);
+    made.compiles();
+    let ids: Vec<&str> = made.skeleton.slots.iter().map(|s| s.id.as_str()).collect();
+    for id in [
+        "main_java::Main::n_rt_write_string",
+        "main_java::Main::n_rt_write_int",
+        "main_java::Main::n_rt_mkdir",
+        "rt_open_java::RtOpen::n_rt_open",
+    ] {
+        assert!(ids.contains(&id), "{id}: {ids:?}");
+    }
+    let ours = |path: &str| !path.starts_with("src/jvm");
+    for (path, text) in made.rendered.files.iter().filter(|(path, _)| ours(path)) {
+        let words = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+        let same: Vec<&str> = words
+            .filter(|word| skeleton::RUNTIME_JVM_WRITES.contains(word))
+            .collect();
+        assert_eq!(same, [] as [&str; 0], "{path}");
+    }
 }
 
 /// What makes a file or a folder in code that the front end does not name

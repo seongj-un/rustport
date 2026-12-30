@@ -16,14 +16,14 @@ pub struct FileOutputStream;
 impl FileOutputStream {
     /// `new FileOutputStream(name)` for a string or a `File`. It makes the
     /// file, or empties it; `FileNotFoundException` when it cannot.
-    pub fn open(name: impl FileName) -> Result<OutputStream, Throwable> {
-        FileOutputStream::open_with(name, false)
+    pub fn rt_open(name: impl FileName) -> Result<OutputStream, Throwable> {
+        FileOutputStream::rt_open_with(name, false)
     }
 
     /// `new FileOutputStream(name, append)`: with `true` it writes behind
     /// what the file has.
-    pub fn open_with(name: impl FileName, append: bool) -> Result<OutputStream, Throwable> {
-        let file = disk::open_to_write(&name.file().get_path(), append)?;
+    pub fn rt_open_with(name: impl FileName, append: bool) -> Result<OutputStream, Throwable> {
+        let file = disk::rt_open_with(&name.file().get_path(), append)?;
         Ok(FileOutputStream::over(file))
     }
 

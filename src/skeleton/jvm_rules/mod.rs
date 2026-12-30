@@ -218,9 +218,13 @@ impl<'p> Gen<'p> {
     }
 
     fn put(&mut self, id: Id, mut put: Put) {
-        let facts = calls::facts(self.program, self.has_objects, &put.source);
-        put.hints.extend(facts);
         let decl = &self.decls[id];
+        let above = match decl.class().and_then(|c| c.extends.as_ref()) {
+            Some(ir::Type::Runtime { name, .. }) => Some(name.as_str()),
+            _ => None,
+        };
+        let facts = calls::facts(self.program, self.has_objects, &put.source, above);
+        put.hints.extend(facts);
         let module = self.names.module(&self.decls, id).to_string();
         let slot = Slot {
             id: format!("{module}::{}::{}", put.owner, put.name),

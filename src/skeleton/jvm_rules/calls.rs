@@ -1377,8 +1377,14 @@ pub(super) fn has_objects(program: &Program) -> bool {
 }
 
 /// What the prompt says about `source` that has more than one form in the
-/// runtime: methods of the JDK, and null where there can be an `Object`.
-pub(super) fn facts(program: &Program, has_objects: bool, source: &str) -> Vec<String> {
+/// runtime: methods of the JDK, and null where there can be an `Object`. `above`
+/// is the class of the JDK that the class of the function extends.
+pub(super) fn facts(
+    program: &Program,
+    has_objects: bool,
+    source: &str,
+    above: Option<&str>,
+) -> Vec<String> {
     let tokens = super::source::tokens(source, 1);
     let calls = |words: &[&str]| {
         let mut all = tokens.windows(words.len());
@@ -1399,7 +1405,7 @@ pub(super) fn facts(program: &Program, has_objects: bool, source: &str) -> Vec<S
             "An `Object` (`jvm::V`) can be null as `None` and as `Some(V::Null)`: ask one for null with `jvm::Object::is_null(&x)`, not `is_none()`, and make one of an `Option` with `x.clone().map(|x| jvm::v(&x))`.".into(),
         );
     }
-    facts.extend(super::files::facts(program, &tokens));
+    facts.extend(super::files::facts(program, &tokens, above));
     facts
 }
 
