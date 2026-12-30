@@ -697,8 +697,13 @@ impl<'p> Gen<'p> {
             let interface = self.decls.super_interface(id, name)?;
             let there = interface.and_then(|i| self.decls.group_in(i, signature));
             let group = there.unwrap_or(own);
-            // The plain `super` is the superclass and never an interface.
-            let above = interface.or_else(|| self.decls.superclass(id));
+            // The plain `super` is the superclass and never an interface. In
+            // the body of an enum constant it is the enum, which has that code.
+            let class = match self.decls[id].jvm.kind {
+                JvmKind::Enum => Some(id),
+                _ => self.decls.superclass(id),
+            };
+            let above = interface.or(class);
             let code = above.and_then(|a| self.decls.implementation(a, group));
             calls.extend(code.map(|code| (interface, code)));
         }
@@ -1043,11 +1048,17 @@ pub(super) fn argument(name: &str, have: &str, want: &str) -> Result<String, Str
             .map(str::to_string)
     };
     match (have.strip_prefix('&'), want.strip_prefix('&')) {
-        (Some(have), Some(want)) => match optional(want) {
-            Some(inner) if inner == have => Ok(format!("&Some({name}.clone())")),
-            _ if optional(have).as_deref() == Some(want) => Err(format!(
+        (Some(have), Some(want)) => match (optional(have), optional(want)) {
+            (_, Some(inner)) if inner == have => Ok(format!("&Some({name}.clone())")),
+            (Some(inner), None) if inner == want || want == "jvm::V" => Err(format!(
                 "a method whose parameter {name} may be null for one whose may not"
             )),
+            // Anything is an `Object`.
+            (_, None) if want == "jvm::V" => Ok(format!("&jvm::v({name})")),
+            (Some(_), Some(inner)) if inner == "jvm::V" => {
+                Ok(format!("&{name}.as_ref().map(jvm::v)"))
+            }
+            (None, Some(inner)) if inner == "jvm::V" => Ok(format!("&Some(jvm::v({name}))")),
             // Two names of one type parameter, or a wider type.
             _ if have.chars().all(char::is_alphanumeric)
                 && want.chars().all(char::is_alphanumeric)

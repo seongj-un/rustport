@@ -5346,6 +5346,9 @@ public class Main {
     interface Ranked<T> { default int compareTo(T o) { return 7; } }
     enum F implements Ranked<F> { A, B }
     static class Plain implements Reason, Named { }
+    interface HasFile { default String getFile() { return "default"; } default String getReason() { return "why"; } }
+    static class Missing extends java.nio.file.NoSuchFileException implements HasFile { Missing(String f) { super(f, null, "gone"); } }
+    static class Other extends RuntimeException implements HasFile { }
     public static void main(String[] args) {}
 }
 "#,
@@ -5356,10 +5359,95 @@ public class Main {
         "11: the default name() of Main.Named, which Main.E has from java.lang.Enum",
         "11: the default ordinal() of Main.Named, which Main.E has from java.lang.Enum",
         "13: the default compareTo(java.lang.Object) of Main.Ranked, which Main.F has from java.lang.Enum",
+        "16: the default getFile() of Main.HasFile, which Main.Missing has from java.nio.file.FileSystemException",
+        "16: the default getReason() of Main.HasFile, which Main.Missing has from java.nio.file.FileSystemException",
     ];
     let expected = expected.map(|stop| format!("Main.java:{stop}"));
     assert_eq!(made.stops(), expected);
 }
+
+/// The JDK itself says which methods those are, for every class of it that a
+/// class of the program can be below: one that the rules do not know would be
+/// answered by the default one.
+#[test]
+fn every_method_the_jdk_has_code_for_comes_before_a_default_one() {
+    let table = fs::read_to_string(repo().join("frontends/java/LibraryTable.java")).unwrap();
+    let extended = table.lines().filter_map(|line| {
+        let mut words = line.trim().strip_prefix("= ")?.split(' ');
+        let name = words.next()?;
+        words.any(|word| word == "extend").then_some(name)
+    });
+    let above: Vec<&str> = extended
+        .chain(["java.lang.Enum", "java.lang.Record"])
+        .collect();
+    assert!(
+        above.contains(&"java.nio.file.FileSystemException"),
+        "{above:?}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let ask = dir.path().join("Above.java");
+    fs::write(&ask, ABOVE).unwrap();
+    let out = Run::new("java").arg(&ask).args(&above).output().unwrap();
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{errors}");
+    let main = String::from_utf8(out.stdout).unwrap();
+    let wanted: Vec<&str> = main.lines().filter_map(|l| l.strip_prefix("// ")).collect();
+    assert!(wanted.len() > above.len(), "{main}");
+    let stops = Made::from(&main).stops();
+    let told = |want: &&&str| !stops.iter().any(|stop| stop.ends_with(**want));
+    let missing: Vec<_> = wanted.iter().filter(told).collect();
+    assert_eq!(missing, [] as [&&str; 0]);
+}
+
+/// Prints a program with a class below each class of the JDK it is given. The
+/// class has an interface with a default method for every one it gets from
+/// there, and a comment has the stop for each. `Object` is above the
+/// interfaces too, and one that is not public cannot stand for theirs: javac
+/// takes neither.
+const ABOVE: &str = r#"
+import java.lang.reflect.*;
+import java.util.*;
+public class Above {
+    public static void main(String[] names) throws Exception {
+        StringBuilder types = new StringBuilder();
+        for (int n = 0; n < names.length; n++) {
+            Class<?> up = Class.forName(names[n]);
+            String asks = "I" + n, own = "C" + n;
+            types.append("    interface " + asks + " {\n");
+            LinkedList<Class<?>> line = new LinkedList<>();
+            for (Class<?> at = up; at != Object.class; at = at.getSuperclass()) line.addFirst(at);
+            Set<String> told = new HashSet<>();
+            for (Method m : Object.class.getDeclaredMethods()) told.add(m.getName() + List.of(m.getParameterTypes()));
+            for (Class<?> at : line) for (Method m : at.getDeclaredMethods()) {
+                int is = m.getModifiers();
+                boolean seen = Modifier.isPublic(is) && !Modifier.isStatic(is) && !m.isBridge();
+                if (!seen || !told.add(m.getName() + List.of(m.getParameterTypes()))) continue;
+                List<String> of = new ArrayList<>(), given = new ArrayList<>();
+                for (Type type : m.getGenericParameterTypes()) {
+                    // The `E` of an enum is the enum.
+                    String name = type instanceof TypeVariable ? "Main." + own : type.getTypeName();
+                    of.add(name);
+                    given.add(name + " x" + of.size());
+                }
+                Class<?> gives = m.getReturnType();
+                String body = gives == void.class ? "" : gives == boolean.class ? "return false;" : gives.isPrimitive() ? "return 0;" : "return null;";
+                types.append("        default " + (gives.isPrimitive() ? gives : "Object") + " " + m.getName() + "(" + String.join(", ", given) + ") { " + body + " }\n");
+                System.out.println("// the default " + m.getName() + "(" + String.join(",", of) + ") of Main." + asks + ", which Main." + own + " has from " + at.getName());
+            }
+            types.append("    }\n    ");
+            if (up == Enum.class || up == Record.class) {
+                types.append((up == Enum.class ? "enum " + own : "record " + own + "()") + " implements " + asks + " { }\n");
+                continue;
+            }
+            Constructor<?> made = Collections.min(List.of(up.getConstructors()), Comparator.comparing(Constructor::getParameterCount));
+            List<String> args = new ArrayList<>();
+            for (Class<?> type : made.getParameterTypes()) args.add("(" + type.getName() + ") null");
+            types.append("static class " + own + " extends " + up.getName() + " implements " + asks + " { " + own + "() { super(" + String.join(", ", args) + "); } }\n");
+        }
+        System.out.println("public class Main {\n" + types + "    public static void main(String[] args) { }\n}");
+    }
+}
+"#;
 
 /// The same for classes that have objects of their own and others below them.
 #[test]
@@ -5555,6 +5643,226 @@ jvm::system::out_println(&jvm::concat!(made.who_object(&Some(7)), ask(made.clone
         printed,
         "num1num12maybe2maybe22more3twice32base4base42\nnonenum5\npaintREDpaintBLUE1more6\nmade7made8made82\n"
     );
+}
+
+/// `who(Object)` of a class answers for the `who(T)` of an interface it does
+/// not know: what comes in is an `Object` there.
+#[test]
+fn an_object_can_stand_for_a_type_parameter() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Named<T> { default String who(T x) { return "N" + x; } }
+    static class Base { public String who(Object x) { return "obj" + x; } }
+    static class Won extends Base implements Named<String> { }
+    static class Count extends Base implements Named<Integer> { }
+    static class Many extends Base implements Named<List<String>> { }
+    static class Kept extends Base implements Named<Object> { }
+    interface Two<T> { default String two(T x, T y) { return "D" + x + y; } }
+    static class Pair { public String two(Object x, Object y) { return "two" + x + y; } }
+    static class Both extends Pair implements Two<Integer> { }
+    static class Texts extends Pair implements Two<String> { }
+    static <T> String ask(Named<T> n, T x) { return n.who(x); }
+    public static void main(String[] args) {
+        Map<String, Integer> map = new HashMap<>();
+        System.out.println(ask(new Won(), "a") + ask(new Count(), 2) + ask(new Many(), List.of("b")) + ask(new Kept(), 3));
+        System.out.println(ask(new Count(), map.get("k")) + new Won().who("c"));
+        Two<Integer> both = new Both();
+        Two<String> texts = new Texts();
+        System.out.println(both.two(4, 5) + texts.two("p", "q"));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let map: jvm::Map<jvm::JString, i32> = jvm::HashMap::new();
+let none = map.get(&"k".into());
+let count = |n: Option<i32>| Main::ask(&Count::new().into(), &n);
+let list = jvm::List::of(["b".into()]);
+jvm::system::out_println(&jvm::concat!(Main::ask(&Won::new().into(), &"a".into()), count(Some(2)), Main::ask(&Many::new().into(), &list), Main::ask(&Kept::new().into(), &jvm::v(&3))));
+jvm::system::out_println(&jvm::concat!(count(none), Won::new().who(&Some(jvm::v("c")))));
+let (both, texts): (Two<i32>, Two<jvm::JString>) = (Both::new().into(), Texts::new().into());
+jvm::system::out_println(&jvm::concat!(both.two(&4, &5), texts.two(&"p".into(), &"q".into())));"#,
+        ),
+        ("Main::ask", "n.who(x)"),
+        ("Named::named_who", r#"jvm::concat!("N", x)"#),
+        ("Base::who", r#"jvm::concat!("obj", x)"#),
+        ("Two::two_two", r#"jvm::concat!("D", x, y)"#),
+        ("Pair::two", r#"jvm::concat!("two", x, y)"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "objaobj2obj[b]obj3\nobjnullobjc\ntwo45twopq\n");
+    // Nothing tells `Pair` of the `null` that comes in here.
+    let made = Made::from(
+        r#"
+public class Main {
+    interface Two<T> { default String two(T x) { return "D" + x; } }
+    static class Pair { public String two(Object x) { return "two" + x; } }
+    static class Both extends Pair implements Two<Integer> { }
+    static String of(Two<Integer> both, java.util.Map<String, Integer> map) { return both.two(map.get("k")); }
+    public static void main(String[] args) { of(new Both(), new java.util.HashMap<>()); }
+}
+"#,
+    );
+    let maybe = "Main.java:3: a method whose parameter x may be null for one whose may not";
+    assert_eq!(made.stops(), [maybe]);
+}
+
+/// `class Card extends Back implements Ranked`: `Back` has the `compareTo` of
+/// the `Comparable` that only `Card` is, for a `Ranked` that `Back` is not.
+#[test]
+fn a_class_can_be_comparable_with_a_method_from_above() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Ranked extends Comparable<Ranked> { int rank(); }
+    static class Back {
+        final int r;
+        Back(int r) { this.r = r; }
+        public int rank() { return r; }
+        public int compareTo(Ranked o) { return o.rank() - r; }
+    }
+    static class Card extends Back implements Ranked { Card(int r) { super(r); } }
+    static class Low extends Card { Low(int r) { super(r); } }
+    static class Joker implements Ranked {
+        @Override public int rank() { return 9; }
+        @Override public int compareTo(Ranked o) { return -1; }
+    }
+    public static void main(String[] args) {
+        List<Card> cards = new ArrayList<>(List.of(new Card(1), new Low(3), new Card(2)));
+        Collections.sort(cards);
+        List<Ranked> all = new ArrayList<>(List.of(new Card(4), new Low(6), new Joker(), new Card(5)));
+        Collections.sort(all);
+        String text = "";
+        for (Card c : cards) text += c.rank() + " ";
+        for (Ranked c : all) text += c.rank() + " ";
+        System.out.println(text + new Back(1).compareTo(new Card(5)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let cards: jvm::List<Card> = jvm::ArrayList::from(&jvm::List::of([Card::new(1), Low::new(3).into(), Card::new(2)]));
+jvm::collections::sort(&cards);
+let all: jvm::List<Ranked> = jvm::ArrayList::from(&jvm::List::of([Card::new(4).into(), Low::new(6).into(), Joker::new().into(), Card::new(5).into()]));
+jvm::collections::sort(&all);
+for c in &cards { jvm::system::out_print(&jvm::concat!(c.rank(), " ")); }
+for c in &all { jvm::system::out_print(&jvm::concat!(c.rank(), " ")); }
+jvm::system::out_println(&Back::new(1).compare_to(&Some(Card::new(5).into())));"#,
+        ),
+        ("BackFields::new", "BackFields { r }"),
+        ("Back::rank", "self.r"),
+        ("Back::compare_to", "o.as_ref().unwrap().rank() - self.r"),
+        ("CardFields::new", "CardFields { base: BackFields::new(r) }"),
+        ("Low::new", "Low(Rc::new(LowFields { base: CardFields::new(r) }))"),
+        ("Joker::rank", "9"),
+        ("Joker::compare_to", "-1"),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "3 2 1 9 6 5 4 4\n");
+}
+
+/// The same where the class above could be compared with itself: a `TreeSet`
+/// still takes none of it, as it is not `Comparable`.
+#[test]
+fn a_method_of_that_name_makes_no_class_comparable() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static class Page {
+        final int n;
+        Page(int n) { this.n = n; }
+        public int compareTo(Page o) { return n - o.n; }
+    }
+    static class Leaf extends Page implements Comparable<Page> { Leaf(int n) { super(n); } }
+    static String kept(Object a, Object b) {
+        Set<Object> set = new TreeSet<>();
+        try {
+            set.add(a);
+            set.add(b);
+            return "" + set.size();
+        } catch (ClassCastException e) {
+            return "not Comparable";
+        }
+    }
+    public static void main(String[] args) {
+        System.out.println(kept(new Leaf(1), new Leaf(2)) + ", " + kept(new Page(1), new Page(2)) + ", " + kept(new Leaf(1), new Page(2)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let page = |n| jvm::v(&Page::new(n));
+let leaf = |n| jvm::v(&Leaf::new(n));
+let kept = |a: jvm::V, b: jvm::V| Main::kept(&a, &b);
+jvm::system::out_println(&jvm::concat!(kept(leaf(1), leaf(2)), ", ", kept(page(1), page(2)), ", ", kept(leaf(1), page(2))));"#,
+        ),
+        (
+            "Main::kept",
+            r#"let set = jvm::TreeSet::<jvm::V>::new();
+let done = jvm::attempt(|| {
+    set.add(a.clone());
+    set.add(b.clone());
+    Ok(())
+});
+match done {
+    Ok(()) => jvm::string_of(&set.size()),
+    Err(e) if e.is_instance("java.lang.ClassCastException") => "not Comparable".into(),
+    Err(e) => jvm::throw(e),
+}"#,
+        ),
+        ("PageFields::new", "PageFields { n }"),
+        ("Page::compare_to", "self.n - o.as_ref().unwrap().n"),
+        ("Leaf::new", "Leaf(Rc::new(LeafFields { base: PageFields::new(n) }))"),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "2, not Comparable, not Comparable\n");
+}
+
+/// In the body of an enum constant `super` is the enum, with the code that it
+/// has itself or from an interface.
+#[test]
+fn a_constant_with_a_body_calls_the_code_of_its_enum() {
+    let made = Made::good(
+        r#"
+public class Main {
+    interface Named { default String text() { return "n"; } }
+    enum Op implements Named {
+        ADD { @Override public String text() { return "a" + super.text(); } },
+        SUB
+    }
+    enum Own implements Named {
+        ONE { @Override public String text() { return "1" + super.text(); } },
+        TWO;
+        @Override public String text() { return "o" + Named.super.text(); }
+    }
+    public static void main(String[] args) {
+        System.out.println(Op.ADD.text() + Op.SUB.text() + " " + Own.ONE.text() + Own.TWO.text());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"jvm::system::out_println(&jvm::concat!(Op::Add.text(), Op::Sub.text(), " ", Own::One.text(), Own::Two.text()));"#,
+        ),
+        ("Named::named_text", r#""n".into()"#),
+        ("Op::add_text", r#"jvm::concat!("a", self.super_text())"#),
+        ("Own::one_text", r#"jvm::concat!("1", self.super_text())"#),
+        ("Own::own_text", r#"jvm::concat!("o", self.named_super_text())"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "ann 1onon\n");
 }
 
 /// `equals(Q)` alone is not the `equals` that an `Option` has too, and
@@ -6724,6 +7032,28 @@ fn what_cannot_be_written_stops_with_its_place() {
             &format!("Main.java:24: {longer}"),
         ],
     );
+    // Nor that of an entry of a map, unless a `getValue` of the program can
+    // give another one.
+    for (own, there) in [
+        ("", None),
+        ("java.util.List<String> getValue() { return all; }", None),
+        (
+            "java.util.List<String> getValue() { return new java.util.ArrayList<>(all); }",
+            Some(format!("Main.java:5: {longer}")),
+        ),
+    ] {
+        let there: Vec<&str> = there.iter().map(String::as_str).collect();
+        stops(
+            &r#"    static class Own { java.util.List<String> all; OWN }
+    static void of(java.util.Map<String, java.util.List<String>> by) {
+        for (java.util.Map.Entry<String, java.util.List<String>> e : by.entrySet()) {
+            String[] a = e.getValue().toArray(new String[e.getValue().size()]);
+        }
+    }"#
+            .replace("OWN", own),
+            &there,
+        );
+    }
     // A `get` of the program can give another one each time.
     stops(
         r#"    static java.util.List<String> get(int i) { return new java.util.ArrayList<>(); }

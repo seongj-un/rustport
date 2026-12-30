@@ -363,10 +363,18 @@ impl<'p> Gen<'p> {
         None
     }
 
-    /// The `compareTo` that answers for `java.lang.Comparable`.
+    /// The `compareTo` that answers for `java.lang.Comparable`, of a type that
+    /// is one: a class below can be `Comparable` with the method of a class
+    /// that is not.
     pub(super) fn comparison(&self, id: Id) -> Option<(Id, usize)> {
         let mut ids = vec![id];
         ids.extend(self.decls.above(id));
+        let is_comparable =
+            |ty: &Type| matches!(ty, Type::Runtime { name, .. } if name == "java.lang.Comparable");
+        let mut said = ids.iter().flat_map(|id| &self.decls[*id].jvm.implements);
+        if !said.any(is_comparable) {
+            return None;
+        }
         ids.into_iter().find_map(|id| {
             let at = self.decls[id].methods.iter().position(|m| {
                 let jvm = m.func.and_then(|f| f.jvm.as_ref());
