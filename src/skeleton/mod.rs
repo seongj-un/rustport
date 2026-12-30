@@ -3689,8 +3689,13 @@ impl Skeleton {
     /// Whether `owner` in `module` is a generic class (its methods go in
     /// an `impl<T: ...> Owner<T>` block).
     pub fn generic_owner(&self, module: &str, owner: &str) -> bool {
-        self.impl_generics
-            .contains_key(&(module.to_string(), owner.to_string()))
+        let key = (module.to_string(), owner.to_string());
+        // Java has its heads as they are written, and only for these.
+        self.impl_generics.contains_key(&key)
+            || self
+                .java
+                .as_ref()
+                .is_some_and(|java| java.heads.contains_key(&key))
     }
 
     /// `impl Owner`, or for a generic class `impl<T: Clone + PartialEq +
