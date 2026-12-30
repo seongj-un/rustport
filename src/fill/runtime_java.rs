@@ -59,7 +59,9 @@ pub(super) fn outline(used: &JavaUsed, said: &str) -> String {
     let mut out = String::new();
     let mut told: BTreeMap<&str, &Made> = BTreeMap::new();
     for file in &runtime.files {
-        if !files.contains(file.stem) {
+        // One that only writes what others call has nothing to show.
+        let nothing = file.items.is_empty() && file.traits.is_empty();
+        if !files.contains(file.stem) || nothing {
             continue;
         }
         let there = |name: &String| runtime.homes.get(name).is_none_or(|h| files.contains(h));
@@ -520,6 +522,8 @@ impl Reader<'_> {
         of.retain(|n| n != "super");
         let own = |n: &String| (self.visible)(n) && !UNLISTED.contains(&n.as_str());
         let own = of.first().is_none_or(own);
+        // `collect` of a `Stream` is written beside the `Collector`.
+        let others = of.first().filter(|n| !own && self.homes.contains_key(*n));
         let ty = bare(&squash(&imp.self_ty.to_token_stream().to_string()));
         if let Some((_, path, _)) = &imp.trait_ {
             let Some(last) = path.segments.last() else {
@@ -559,11 +563,14 @@ impl Reader<'_> {
             });
             return;
         }
-        if !own {
+        if !own && others.is_none() {
             return;
         }
         let mut decls = Vec::new();
         self.methods(&imp.items, &mut decls);
+        for decl in &mut decls {
+            decl.types.extend(others.cloned());
+        }
         if decls.is_empty() {
             return;
         }
