@@ -36,6 +36,11 @@
 //!   `FileReader::open(name)?`. The functions of `Files` are in [`files`].
 //!   As in the JDK, a writer that is never closed or flushed loses the text
 //!   it still keeps.
+//! - What makes a file or a folder, or opens a file to write, has a name
+//!   that starts with `rt_`: `new FileWriter(name)` is
+//!   `FileWriter::rt_open(name)?`, `f.mkdirs()` is `f.rt_mkdirs()` and
+//!   `Files.createFile(path)` is `files::rt_create_file(&path)?`. What
+//!   writes to a stream that is open keeps its name.
 //! - Where the JDK's answer is not known here, the program stops with a
 //!   message (a panic, which no `catch` sees) instead of going on with
 //!   another one.
