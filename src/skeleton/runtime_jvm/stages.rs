@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::exceptions::illegal_argument;
+use super::object::asks_within;
 use super::pipeline::{
     Closing, Facts, How, LONGEST, Link, Order, Pipe, Rules, Sink, Size, Step, Varied, check_length,
 };
@@ -471,7 +472,7 @@ impl<T: Object> SortSink<'_, T> {
 /// them is the first. An `equals` of the program is not asked: the JDK does
 /// not, and it can say so of two that the program tells apart.
 fn is_tie<T: Object>(order: i32, a: &T, b: &T) -> bool {
-    order == 0 && !a.same(b) && (a.asks() || !a.equals(b))
+    order == 0 && !a.same(b) && (asks_within(&a.to_v()) || !a.equals(b))
 }
 
 const TIE: &str = "the order of equal elements of a Set or Map without a fixed order";

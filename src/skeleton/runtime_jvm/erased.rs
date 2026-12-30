@@ -86,6 +86,12 @@ impl Erased {
         ))
     }
 
+    /// Whether one of the elements, keys or values is so.
+    pub(super) fn any(&self, is_so: fn(&V) -> bool) -> bool {
+        let items = self.0.items();
+        items.iter().any(|(x, value)| is_so(x) || is_so(value))
+    }
+
     /// `a == b`.
     pub(super) fn same(&self, other: &Erased) -> bool {
         self.0.same(other.0.as_any()).unwrap_or(false)

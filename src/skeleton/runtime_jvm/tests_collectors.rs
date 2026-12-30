@@ -10,12 +10,12 @@ use super::streams::{
     End, Got, Program, Thing, Things, below, by_digit, call, logged, note, nums, run_all,
     some_double, stops, text, thing, things,
 };
-use super::{Cases, Digest, Rng, jvm, rs};
+use super::{Cases, Digest, Rng, js, jvm, rs};
 use jvm::collectors::*;
 use jvm::{
     ArrayDeque, ArrayList, Collector, Comparator, Entry, Enum, EnumMap, HashMap, HashSet,
-    IntStream, JString, LinkedHashMap, LinkedHashSet, LinkedList, List, Map, Object, OrThrow, Set,
-    Stream, Throwable, TreeMap, TreeSet, collections,
+    IntStream, JString, LinkedHashMap, LinkedHashSet, LinkedList, List, Map, Object, Optional,
+    OrThrow, Set, Stream, Throwable, TreeMap, TreeSet, collections,
 };
 
 include!("expected_collectors.rs");
@@ -1259,6 +1259,59 @@ fn a_key_that_equals_another_shows_which_came_first() {
     })];
     let got = stops(&|| Stream::of([1]), ends);
     assert!(got[0].contains(": the order of "), "{got:?}");
+}
+
+/// The same for a list, an entry and the others whose `equals` asks what
+/// they hold.
+#[test]
+fn what_holds_a_key_that_equals_another_shows_which_came_first() {
+    fn best<T: Object>(one: fn(Named) -> T) -> Vec<String> {
+        fn by<T: Object>() -> Comparator<T> {
+            Comparator::new(|_, _| Ok(0))
+        }
+        let ends: &[End<T>] = &[
+            ("min", |s| Ok(text(&s.min(&by())?.is_present()))),
+            ("max", |s| Ok(text(&s.max(&by())?.is_present()))),
+            ("sorted", |s| {
+                Ok(text(&s.sorted_by(&by()).to_list()?.size()))
+            }),
+        ];
+        let named = |x: i32| Named(Rc::new(["a", "A"][x as usize].into()));
+        let all = move || Set::of([0, 1]).stream().map(move |x| Ok(one(named(x))));
+        stops(&all, ends)
+    }
+    let ties = ["min", "max", "sorted"].map(|end| {
+        format!("{end}: the order of equal elements of a Set or Map without a fixed order")
+    });
+    let holding = [
+        ("a key", best(|x| x)),
+        ("a list", best(|x| List::of([x]))),
+        ("a list of a list", best(|x| List::of([List::of([x])]))),
+        ("a set", best(|x| Set::of([x]))),
+        ("a map", best(|x| Map::of([(1, x)]))),
+        ("the key of an entry", best(|x| Map::entry(x, 1))),
+        ("the value of an entry", best(|x| Map::entry(1, Some(x)))),
+        ("an Optional", best(Optional::of)),
+        (
+            "an Optional of a list",
+            best(|x| Optional::of(List::of([x]))),
+        ),
+        (
+            "a list of an Optional",
+            best(|x| List::of([Optional::of(x)])),
+        ),
+        ("an Object", best(|x| List::of([x]).to_v())),
+    ];
+    let missed = holding.iter().filter(|(_, got)| *got != ties);
+    let missed: Vec<&str> = missed.map(|(what, _)| *what).collect();
+    assert_eq!(missed, [] as [&str; 0]);
+    // No equals of the program is asked, or none can be.
+    let gives = ["min: =true", "max: =true", "sorted: =2"];
+    assert_eq!(best(|_| List::of([js("a")])), gives);
+    assert_eq!(best(|_| Map::entry(1, js("a"))), gives);
+    assert_eq!(best(|_| Optional::of(js("a"))), gives);
+    assert_eq!(best(|_| Optional::<Named>::empty()), gives);
+    assert_eq!(best(|_| List::<Named>::of([])), gives);
 }
 
 /// Some elements come with a key that is there. When the last of 13 keys
