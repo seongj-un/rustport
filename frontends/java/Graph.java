@@ -1,6 +1,7 @@
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.IntConsumer;
 
 /**
  * Where values go: a node for every place a value can be (a field, a
@@ -24,11 +25,17 @@ final class Graph {
     static final int TEXT = 8;
     /** A value whose hash code differs from run to run: the {@code hashCode} of Object. */
     static final int HASH = 16;
-    /** A collection that fails on a null: one of {@code List.of}, a TreeMap. */
+    /** A collection or a comparator that fails on a null: one of {@code List.of}, a TreeMap, {@code naturalOrder()}. */
     static final int REFUSES = 32;
+    /** A comparator that fails whatever it gets: what it compares has a null key. No comparator is a collection. */
+    static final int FAILS = FIXED;
     /** A value of a type parameter: null where the argument says so, which its own class does not see. */
     static final int OPEN = 64;
     static final int ALL = 127;
+    /** The null is there for certain. NULL alone is also where the frontend cannot tell. */
+    static final int PUT = NULL << 7;
+    /** A place of a container that {@link SamePlace} has other names of. It goes from one name of a place to another only. */
+    static final int NAMED = 1 << 14;
     /** What a container shows of what it holds. */
     static final int SHOWN = ORDER | TEXT | HASH;
     /** How far the second form of a mark is from the first. */
@@ -52,6 +59,10 @@ final class Graph {
     private final List<String> reasons = new ArrayList<>();
     private int[] queue = new int[1024];
     private short[] queued = new short[1024];
+    /** The edges the other way round: the last one to a node, the next one to it, and where it comes from. */
+    private int[] into = {};
+    private int[] nextInto = {};
+    private int[] source = {};
 
     int node() {
         if (nodes == first.length) {
@@ -71,6 +82,59 @@ final class Graph {
 
     void edge(int from, int to, int marks) {
         edge(from, to, marks | marks << HELD, 0);
+    }
+
+    /** Two names of one place: what either gets, both have. */
+    void same(int a, int b) {
+        edge(a, b, ALL | ALL << HELD | NAMED, 0);
+        edge(b, a, ALL | ALL << HELD | NAMED, 0);
+    }
+
+    /** What goes in by {@code name} is in the place too, but of its marks only the text and the order go there. */
+    void alsoNamed(int name, int place) {
+        edge(name, place, SHOWN | SHOWN << HELD | NAMED, 0);
+        edge(place, name, NAMED, 0);
+    }
+
+    /** The nodes that are known to be the same place as {@code node}. */
+    void names(int node, IntConsumer each) {
+        for (int edge = first[node]; edge != -1; edge = next[edge]) {
+            if ((lets[edge] & NAMED) != 0) {
+                each.accept(target[edge]);
+            }
+        }
+    }
+
+    /** Makes ready for {@link #sources}: edges that are made later are not in there. */
+    void readBackwards() {
+        into = new int[nodes];
+        Arrays.fill(into, -1);
+        nextInto = new int[edges];
+        source = new int[edges];
+        for (int node = 0; node < nodes; node++) {
+            for (int edge = first[node]; edge != -1; edge = next[edge]) {
+                source[edge] = node;
+                nextInto[edge] = into[target[edge]];
+                into[target[edge]] = edge;
+            }
+        }
+    }
+
+    void forgetBackwards() {
+        into = new int[0];
+        nextInto = into;
+        source = into;
+    }
+
+    /** Where the values at a node come from, and what they are known to hold. */
+    void sources(int node, Source each) {
+        for (int edge = node < into.length ? into[node] : -1; edge != -1; edge = nextInto[edge]) {
+            each.accept(source[edge], moves[edge] > 0 || moves[edge] == 0 && (lets[edge] & ALL) == 0);
+        }
+    }
+
+    interface Source {
+        void accept(int from, boolean isHeld);
     }
 
     /** {@code value} shows {@code part}, whose type says what it is. */
@@ -142,6 +206,21 @@ final class Graph {
             reasons.add(reason);
             spread(node, mark, reasons.size() - 1);
         }
+        if (node != NONE && mark == NULL) {
+            spread(node, PUT, 0);
+        }
+    }
+
+    /** As far as the frontend can tell the value may be null. */
+    void mayBeNull(int node) {
+        if (node != NONE) {
+            spread(node, NULL, 0);
+        }
+    }
+
+    /** All nodes so far are below this one. */
+    int size() {
+        return nodes;
     }
 
     boolean has(int node, int mark) {

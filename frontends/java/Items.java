@@ -1,4 +1,5 @@
 import com.sun.source.tree.BlockTree;
+import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.ImportTree;
 import com.sun.source.tree.MemberSelectTree;
@@ -149,9 +150,15 @@ final class Items {
     private void snippet(Source.Unit unit, Tree tree) {
         long start = unit.start(tree);
         long end = Math.max(start, unit.end(tree));
+        if (end == start && tree instanceof ClassTree type) {
+            // The class of a file that declares none: the text is that of its members.
+            List<? extends Tree> members = type.getMembers().stream().filter(m -> unit.end(m) > unit.start(m)).toList();
+            start = members.stream().mapToLong(unit::start).min().orElse(start);
+            end = members.stream().mapToLong(unit::end).max().orElse(end);
+        }
         int line = unit.line(start);
         json.key("snippet").open('{').key("span").open('{').field("line", line).field("column", unit.column(start))
-                .field("end_line", end > start ? unit.line(end - 1) : line).close('}').field("source", unit.text(tree)).close('}');
+                .field("end_line", end > start ? unit.line(end - 1) : line).close('}').field("source", unit.text(start, end)).close('}');
     }
 
     private void fields(Project.TypeInfo type) {
