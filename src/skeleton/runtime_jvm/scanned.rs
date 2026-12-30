@@ -87,7 +87,7 @@ fn without_commas(token: &[u16]) -> JString {
 }
 
 fn whole(token: &[u16]) -> Result<JString, Option<JString>> {
-    let text = JString::from_units(token).code_points();
+    let text: Vec<i32> = JString::from_units(token).points().collect();
     match is_numeral(without_sign(&text)) {
         true => Ok(without_commas(token)),
         false => Err(None),
@@ -104,7 +104,7 @@ pub(super) fn long(token: &[u16]) -> Result<i64, Option<JString>> {
 
 pub(super) fn double(token: &[u16]) -> Result<f64, Option<JString>> {
     let given = JString::from_units(token);
-    let text = given.code_points();
+    let text: Vec<i32> = given.points().collect();
     let unsigned = without_sign(&text);
     let number = if is_decimal(unsigned) {
         // `Double.parseDouble` knows the digits of ASCII only. The JDK goes by

@@ -5644,6 +5644,303 @@ fn what_differs_from_run_to_run_is_listed_and_nothing_else() {
     );
 }
 
+/// The end of these streams gives the same in every order, but their
+/// functions show in which order they were called: one in a line.
+#[test]
+fn a_function_of_a_stream_that_shows_the_order_is_listed() {
+    let program = read_files(&[
+        (
+            "Fields.java",
+            r#"import java.util.*;
+import java.util.stream.*;
+
+class Fields {
+    static int calls;
+    int seen;
+
+    int own(Set<Integer> in) {
+        return in.stream().mapToInt(x -> { seen = x; return x; }).sum();
+    }
+
+    static long run(Item item, int[] total) {
+        Set<Integer> all = Set.of(1, 2, 3);
+        return all.stream().filter(x -> total[0]++ > 0).count()
+            + all.stream().collect(Collectors.toMap(x -> x, x -> calls += x)).size()
+            + all.stream().sorted((a, b) -> { item.count += a; return a - b; }).toList().size();
+    }
+}
+
+class Item {
+    int count;
+}
+"#,
+        ),
+        (
+            "Calls.java",
+            r#"import java.util.*;
+import java.util.function.*;
+import java.util.stream.*;
+
+class Calls {
+    static long one(Set<Integer> kept) {
+        Set<Integer> all = Set.of(1, 2, 3);
+        return all.stream().map(x -> { System.out.println(x); return x; }).count()
+            + all.stream().filter(kept::add).count()
+            + all.stream().filter(x -> kept.add(x / 2)).count();
+    }
+}
+
+class More {
+    static long two(Iterator<String> names, Random random) {
+        Set<Integer> all = Set.of(1, 2, 3);
+        return all.stream().map(x -> names.next() + x).collect(Collectors.toSet()).size()
+            + all.stream().mapToInt(x -> x * random.nextInt(9)).sum();
+    }
+}
+"#,
+        ),
+        (
+            "Main.java",
+            r#"import java.util.*;
+import java.util.function.*;
+import java.util.stream.*;
+
+class Main {
+    static int twice(int x) {
+        return x * 2;
+    }
+
+    static long three(StringBuilder text, List<Integer> list) {
+        Set<Integer> all = Set.of(1, 2, 3);
+        long n = all.stream().anyMatch(x -> { text.append(x); return x == 2; }) ? 1 : 0;
+        return n + all.stream().collect(Collectors.summingInt(new ToIntFunction<Integer>() {
+            public int applyAsInt(Integer x) {
+                Collections.addAll(list, x);
+                return x;
+            }
+        }));
+    }
+
+    /** None of these shows it. */
+    static long quiet(int[] total, Set<Integer> kept) {
+        Set<Integer> all = Set.of(1, 2, 3);
+        int calls = 0;
+        return all.stream().map(x -> { int y = x; y += 1; y++; return y; }).count()
+            + all.stream().map(x -> { List<Integer> two = new ArrayList<>(); two.add(x); two.add(x); return two; }).count()
+            + all.stream().map(x -> { int[] a = new int[2]; a[0] = x; a[1]++; return a[0] + a[1]; }).mapToInt(x -> x).sum()
+            + all.stream().map(x -> new StringBuilder().append(x).append(kept.size()).toString()).collect(Collectors.toSet()).size()
+            + all.stream().map(x -> { Item made = new Item(); made.count = x; return made; }).mapToInt(i -> ++i.count).sum()
+            + all.stream().map(Main::twice).sorted().peek(System.out::println).filter(x -> total[0]++ > 0).count()
+            + all.stream().filter(new HashSet<>(List.of(calls++, 2))::contains).count()
+            + List.of(1, 2, 3).stream().filter(x -> kept.add(x)).peek(x -> total[0] += x).count();
+    }
+
+    public static void main(String[] args) {
+        long n = new Fields().own(Set.of(1, 2)) + Fields.run(new Item(), new int[1]);
+        n += Calls.one(new HashSet<>()) + More.two(List.of("a", "b", "c").iterator(), new Random(1));
+        n += three(new StringBuilder(), new ArrayList<>()) + quiet(new int[1], new HashSet<>());
+        System.out.println(n);
+    }
+}
+"#,
+        ),
+    ]);
+    let listed = program.unsupported.iter().map(|u| {
+        assert!(
+            u.construct == "order that differs from run to run (Set.of)",
+            "{u:?}"
+        );
+        (u.file.as_str(), u.line)
+    });
+    assert_eq!(
+        listed.collect::<Vec<_>>(),
+        [
+            ("Calls.java", 8),
+            ("Calls.java", 9),
+            ("Calls.java", 10),
+            ("Calls.java", 17),
+            ("Calls.java", 18),
+            ("Fields.java", 9),
+            ("Fields.java", 14),
+            ("Fields.java", 15),
+            ("Fields.java", 16),
+            ("Main.java", 12),
+            ("Main.java", 13),
+        ]
+    );
+}
+
+/// A function of a stream shows the order in what it changes, unless that is
+/// known to be its own: made in it, or the element. Each statement here is
+/// the function of one stream of a `Set.of`.
+#[test]
+fn a_function_of_a_stream_changes_only_what_it_made() {
+    let shows = [
+        // Calls that change what they are called on or given.
+        "text.setLength(x);",
+        "text.setCharAt(0, (char) ('a' + x));",
+        "text.delete(0, 1);",
+        "text.replace(0, 1, \"\" + x);",
+        "text.append(x).append(x);",
+        "joiner.add(\"\" + x);",
+        "Arrays.fill(array, x);",
+        "Arrays.setAll(array, i -> x);",
+        "fill(array, x);",
+        "System.arraycopy(new int[] {x}, 0, array, 0, 1);",
+        "Collections.shuffle(new ArrayList<>(list), random);",
+        "random.setSeed(x);",
+        "queue.offer(x);",
+        "if (x == 2) System.exit(x);",
+        // What a call gives, or a variable holds, can be from outside.
+        "groups.get(x % 2).add(x);",
+        "all().add(x);",
+        "one()[0] = x;",
+        "List<Integer> m = list; m.add(x);",
+        "List<Integer> m = new ArrayList<>(); if (x == 2) m = list; m.add(x);",
+        "List<Integer> m; List<Integer> n = m = list; n.add(x);",
+        "List<Integer> m = x == 1 ? new ArrayList<>() : list; m.add(x);",
+        "for (List<Integer> l : lists) l.add(x);",
+        "for (Map.Entry<Integer, Integer> e : counts.entrySet()) e.setValue(x);",
+        "if ((Object) list instanceof ArrayList<?> l) l.remove(0);",
+        "int[][] rows = {array}; rows[0][0] = x;",
+        "Item made = new Item(list); made.list.add(x);",
+        "lists.stream().filter(l -> l.add(x)).count();",
+        "Runnable r = new Runnable() { int n; public void run() { n += x; } }; r.run();",
+        "counts.keySet().remove(x);",
+        "Integer[] a = list.toArray(boxes); a[0] = x;",
+        "List.of(x).toArray(boxes);",
+    ];
+    let quiet = [
+        "StringBuilder b = new StringBuilder(text); b.setLength(1); b.reverse().append(x).insert(0, x).setCharAt(0, 'a');",
+        "char[] c = (\"\" + x).toCharArray(); Arrays.sort(c); c[0] = 'a';",
+        "int[] a = array.clone(), b = Arrays.copyOf(array, 9); a[0] = x; Arrays.fill(b, x); System.arraycopy(array, 0, b, 0, 1);",
+        "Integer[] a = list.toArray(new Integer[0]); Arrays.sort(a); list.forEach(new ArrayList<>()::add);",
+        "List<Integer> m; m = new ArrayList<>(list); List<Integer> n = m; n.add(x); n.subList(0, 1).clear();",
+        "Map<Integer, Integer> m = new HashMap<>(counts); m.merge(x, 1, Integer::sum); m.keySet().remove(x); m.values().removeIf(v -> v > x);",
+        "Item made = new Item(list); made.count = x; made.count++;",
+        "Random own = new Random(x); own.nextInt(9); Collections.shuffle(new ArrayList<>(list), own);",
+        "int sum = 0; for (int i : list) sum += i; for (int i = 0; i < x; i++) sum -= i;",
+        "list.contains(x); list.indexOf(x); list.get(0); list.subList(0, 1).size(); list.isEmpty(); list.equals(lists);",
+        "counts.get(x); counts.containsKey(x); counts.getOrDefault(x, 1); counts.entrySet().size(); counts.forEach((k, v) -> twice(k));",
+        "text.length(); text.charAt(0); text.indexOf(\"a\"); text.substring(0, 1); text.toString(); queue.peek(); System.lineSeparator();",
+        "Collections.max(list); Collections.frequency(list, x); Arrays.toString(array); Arrays.stream(array).map(i -> i + x).sum();",
+        "Optional.of(x).map(y -> y + 1).orElse(1); Comparator.<Integer>naturalOrder().compare(x, 1);",
+        "try { List.of(x).get(x); } catch (IndexOutOfBoundsException e) { e.getMessage(); }",
+    ];
+    let elements = [
+        (
+            "Stream.of(new int[] {1}).map(a -> a)",
+            "a -> { a[0] = 1; Arrays.sort(a); a[0]++; return true; }",
+        ),
+        ("Stream.of(new ArrayList<>(List.of(1)))", "l -> l.add(1)"),
+        (
+            "Stream.of(new ArrayList<>(List.of(1)))",
+            "l -> { for (int i = 0; i < 2; i++) l.add(i); List<Integer> same = l; return same.add(1); }",
+        ),
+    ];
+    // The front end lists five of a kind in one file.
+    let mut files = Vec::new();
+    let mut want = Vec::new();
+    let mut file = |kind: &str, at: usize, functions: Vec<String>, listed: bool| {
+        let name = format!("{kind}{at}");
+        let streams = functions.iter().enumerate().map(|(i, function)| {
+            if listed {
+                want.push((format!("{name}.java"), 6 + i as u32));
+            }
+            format!("        total += {function};\n")
+        });
+        let streams: String = streams.collect();
+        files.push((
+            format!("{name}.java"),
+            format!(
+                "import java.util.*;\nimport java.util.stream.*;\nimport static java.util.Arrays.fill;\nclass {name} extends Base {{\n    long n(StringBuilder text, StringJoiner joiner, int[] array, Integer[] boxes, List<Integer> list, List<List<Integer>> lists, Map<Integer, List<Integer>> groups, Map<Integer, Integer> counts, Deque<Integer> queue, Random random) {{ long total = 0;\n{streams}        return total;\n    }}\n}}\n"
+            ),
+        ));
+    };
+    let of = |all: &[&str]| -> Vec<String> {
+        let one = |body: &&str| {
+            format!("Set.of(1, 2, 3).stream().filter(x -> {{ {body} return true; }}).count()")
+        };
+        all.iter().map(one).collect()
+    };
+    for (at, some) in of(&shows).chunks(5).enumerate() {
+        file("Shows", at, some.to_vec(), true);
+    }
+    file("Quiet", 0, of(&quiet), false);
+    let elements = elements.map(|(made, function)| {
+        format!("Set.of(1, 2, 3).stream().flatMap(x -> {made}).filter({function}).count()")
+    });
+    file("Elements", 0, elements.to_vec(), false);
+    let others = [
+        "Set.of(1, 2, 3).stream().map(x -> List.of(x)).filter(l -> { l = list; return l.add(1); }).count()",
+        // Made once, not for each element.
+        "Set.of(1, 2, 3).stream().mapToInt(new Random(1)::nextInt).sum()",
+        "Set.of(1, 2, 3).stream().map(new StringBuilder()::append).count()",
+    ];
+    file("Others", 0, others.map(String::from).to_vec(), true);
+    // The streams that a function gives have an order too.
+    let flat = |of: &str, end: &str| format!("List.of(1, 2).stream().flatMap(x -> {of}){end}");
+    let order = [
+        flat("Set.of(1, 2, x + 3).stream()", ".toList().size()"),
+        flat("Set.of(1, 2, x + 3).stream().map(y -> y + x)", ".findFirst().get()"),
+        "IntStream.range(0, 2).flatMap(x -> Set.of(1, 2, x + 3).stream().mapToInt(y -> y)).limit(2).sum()".into(),
+    ];
+    file("Flat", 0, order.to_vec(), true);
+    let none = [
+        flat("Set.of(1, 2, x + 3).stream()", ".count()"),
+        flat("Set.of(1, 2, x + 3).stream()", ".sorted().toList().size()"),
+        flat("List.of(1, 2, x + 3).stream()", ".toList().size()"),
+    ];
+    file("Level", 0, none.to_vec(), false);
+    let main = r#"import java.util.*;
+class Base {
+    static List<Integer> kept = new ArrayList<>();
+    static List<Integer> all() { return kept; }
+    static int[] one() { return new int[1]; }
+    static int twice(int x) { return x * 2; }
+}
+class Item {
+    int count;
+    final List<Integer> list;
+    Item(List<Integer> list) { this.list = list; }
+}
+class Main {
+    public static void main(String[] args) { }
+}
+"#;
+    files.push(("Main.java".into(), main.into()));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    let program = read_files(&files);
+    let differs = "order that differs from run to run (Set.of)";
+    let listed = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct == differs);
+    let listed: Vec<(String, u32)> = listed.map(|u| (u.file.clone(), u.line)).collect();
+    let told = |all: &[(String, u32)], but: &[(String, u32)]| -> Vec<String> {
+        let lines = all.iter().filter(|at| !but.contains(at));
+        let line = |(f, l): &(String, u32)| {
+            let text = files.iter().find(|x| x.0 == f).unwrap().1;
+            text.lines()
+                .nth(*l as usize - 1)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        lines.map(line).collect()
+    };
+    assert_eq!(told(&want, &listed), [] as [&str; 0], "not listed");
+    assert_eq!(told(&listed, &want), [] as [&str; 0], "listed");
+    let other = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct != differs);
+    assert_eq!(other.count(), 0, "{:?}", program.unsupported);
+}
+
 #[test]
 fn patterns_in_a_switch_are_read_where_the_jdk_has_them() {
     let read = extract_java(&fixture("modern"));

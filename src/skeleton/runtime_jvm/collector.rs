@@ -5,7 +5,6 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use super::object::identity_methods;
 use super::pipeline::{How, Sink, Step, Varied};
 use super::{JString, Object, Stream, Throwable, identity_text, unsupported};
 
@@ -130,12 +129,29 @@ pub(super) fn stop_for_order() -> ! {
     unsupported("the order of the elements of a collect, which changes from run to run,")
 }
 
-/// A collector equals only itself.
+/// The JDK's is a record of functions: two equal each other when their
+/// functions are the same objects, as those of two `toList()` and not those
+/// of two `counting()`.
 impl<T: 'static, R: 'static> Object for Collector<'static, T, R> {
-    identity_methods!("java.util.stream.Collectors$CollectorImpl");
+    fn class_name(&self) -> &str {
+        "java.util.stream.Collectors$CollectorImpl"
+    }
+
+    fn equals(&self, other: &Self) -> bool {
+        self.same(other) || unsupported("the equals of a Collector")
+    }
+
+    fn hash_code(&self) -> i32 {
+        unsupported("the hashCode of a Collector")
+    }
 
     fn to_jstring(&self) -> JString {
         identity_text(self.class_name())
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        // The method of the handle itself.
+        self.same(other)
     }
 }
 

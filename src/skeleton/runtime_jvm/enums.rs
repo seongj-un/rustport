@@ -52,6 +52,10 @@ impl<E: Enum> Object for E {
     fn compared_to_null(&self) -> &'static str {
         NO_ENUM
     }
+
+    fn same(&self, other: &E) -> bool {
+        self.ordinal() == other.ordinal()
+    }
 }
 
 /// `Color.valueOf(name)`: `IllegalArgumentException: No enum constant

@@ -4203,6 +4203,99 @@ true null false true
     );
 }
 
+/// Two records that a comparator takes for equal: the JDK keeps the first,
+/// which of them that is changes with the order of a `Set`, and an `equals`
+/// of the program inside them can say that they are equal although one tells
+/// them apart. The JDK does not ask it. The frontend lists the order that it
+/// sees; the runtime looks for itself.
+#[test]
+fn a_record_is_not_the_same_where_an_equals_of_the_program_says_so() {
+    let made = Made::early(
+        r#"
+import java.util.*;
+import java.util.stream.*;
+public class Main {
+    interface Mark { }
+    record Id(int n, String note) implements Mark {
+        @Override public boolean equals(Object o) {
+            System.out.println("asked");
+            return o instanceof Id i && i.n == n;
+        }
+        @Override public int hashCode() { return n; }
+    }
+    record Row(Id id, int k) { }
+    record Far(int k, List<Row> rows) { }
+    record Marked(Mark mark, Integer k) { }
+    record Pair<A, B>(A a, B b) { }
+    record Plain(int n, String note) { }
+    static Id id(int x) { return new Id(1, "n" + x); }
+    static <T> String best(Stream<T> s, Comparator<T> by, boolean sorted) {
+        return "" + (sorted ? s.sorted(by).findFirst() : s.min(by));
+    }
+    public static void main(String[] args) {
+        for (boolean sorted : new boolean[] {false, true}) {
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Row(id(x), 1)), Comparator.comparing(Row::k), sorted));
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Far(1, List.of(new Row(id(x), 1)))), Comparator.comparing(Far::k), sorted));
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Marked(id(x), 1)), Comparator.comparing(Marked::k), sorted));
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Pair<>(id(x), 1)), Comparator.comparing(Pair::b), sorted));
+            Row same = new Row(id(1), 1);
+            System.out.println(best(Set.of(1, 2).stream().map(x -> same), Comparator.comparing(Row::k), sorted));
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Pair<>("a", 1)), Comparator.comparing(Pair::b), sorted));
+            System.out.println(best(Set.of(1, 2).stream().map(x -> new Plain(1, "a")), Comparator.comparing(Plain::n), sorted));
+        }
+    }
+}
+"#,
+    );
+    let listed = "Main.java:20: order that differs from run to run (Set.of)";
+    assert_eq!(made.stops(), [listed]);
+    let printed = made.runs(&[
+        ("Main::id", r#"Id::new(1, jvm::concat!("n", x))"#),
+        (
+            "Main::best",
+            r#"let best = if sorted { s.sorted_by(by).find_first() } else { s.min(by) };
+jvm::string_of(&best.or_throw())"#,
+        ),
+        (
+            "Main::main",
+            r#"std::panic::set_hook(Box::new(|_| ()));
+fn told<T: jvm::Object>(sorted: bool, one: impl Fn(i32) -> T + 'static, key: fn(&T) -> i32) {
+    let best = || {
+        let of = jvm::Set::of([1, 2]).stream().map(move |x| Ok(one(x)));
+        Main::best(&of, &jvm::Comparator::comparing(move |x: T| Ok(key(&x))), sorted)
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(best)) {
+        Ok(best) => jvm::system::out_println(&best),
+        Err(stop) => jvm::system::out_println(&stop.downcast_ref::<String>().unwrap()[..45]),
+    }
+}
+for sorted in [false, true] {
+    told(sorted, |x| Row::new(Main::id(x), 1), |r| r.k());
+    told(sorted, |x| Far::new(1, jvm::List::of([Row::new(Main::id(x), 1)])), |r| r.k());
+    told(sorted, |x| Marked::new(Main::id(x).into(), 1), |r| r.k());
+    told(sorted, |x| Pair::new(Main::id(x), 1), |r| r.b());
+    let same = Row::new(Main::id(1), 1);
+    told(sorted, move |_| same.clone(), |r| r.k());
+    told(sorted, |_| Pair::new(jvm::JString::from("a"), 1), |r| r.b());
+    told(sorted, |_| Plain::new(1, "a".into()), |r| r.n());
+}"#,
+        ),
+        (
+            "Id::equals",
+            r#"jvm::system::out_println("asked");
+o.as_ref().and_then(|o| o.downcast::<Id>()).is_some_and(|i| i.n == self.n)"#,
+        ),
+        ("Id::hash_code", r#"self.n"#),
+    ]);
+    let stops = "the order of equal elements of a Set or Map w\n".repeat(4);
+    // What does not change from run to run is what JDK 25 prints.
+    let same = r#"Optional[Row[id=Id[n=1, note=n1], k=1]]
+Optional[Pair[a=a, b=1]]
+Optional[Plain[n=1, note=a]]
+"#;
+    assert_eq!(printed, format!("{stops}{same}").repeat(2));
+}
+
 /// `class A extends Base` with `Base implements Comparable<Base>`: an `A` in a
 /// `List<Object>` is compared with every other `Base`.
 #[test]
@@ -5939,6 +6032,313 @@ true"#,
     assert_eq!(
         printed,
         "[pin,pen,cup,lamp]true[lamp,pen,cup,pin]\n[cup,lamp,pen,pin][pin,pen,cup,lamp]\n{desk=23, small=4} desk null\npenfalse1\n[1, 2, 3] true[]true[9]false\n[1] null 30\ntruefalse1Item[name=a, price=1, tags=[x]]\n"
+    );
+}
+
+/// `Name` has no `hashCode`, so where a `Set.of` keeps a record that holds
+/// one is up to the JVM, and with it what `contains` says of an equal record.
+#[test]
+fn a_record_that_holds_one_without_a_hash_code_is_not_looked_for() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static final class Name {
+        final String text;
+        Name(String text) { this.text = text; }
+        @Override public boolean equals(Object o) { return o instanceof Name n && n.text.equals(text); }
+    }
+    record Held(Name name, int n) { }
+    record Plain(String name, int n) { }
+    static Held held(int n) { return new Held(new Name("a"), n); }
+    public static void main(String[] args) {
+        Set<Plain> plain = Set.of(new Plain("a", 1), new Plain("a", 2), new Plain("a", 3));
+        System.out.println(plain.contains(new Plain("a", 1)) + " " + plain.contains(new Plain("a", 4)));
+        Held one = held(1);
+        Set<Held> all = Set.of(one, held(2), held(3));
+        System.out.println(all.contains(one));
+        System.out.println(all.contains(held(1)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        ("Name::new", "Name(Rc::new(NameFields { text }))"),
+        (
+            "Name::equals",
+            "o.as_ref().and_then(|o| o.downcast::<Name>()).is_some_and(|n| n.text.equals(&self.text))",
+        ),
+        ("Main::held", r#"Held::new(Name::new("a".into()), n)"#),
+        (
+            "Main::main",
+            r#"let row = |n| Plain::new("a".into(), n);
+let plain = jvm::Set::of([row(1), row(2), row(3)]);
+jvm::system::out_println(&jvm::concat!(plain.contains(&row(1)), " ", plain.contains(&row(4))));
+let one = Main::held(1);
+let all = jvm::Set::of([one.clone(), Main::held(2), Main::held(3)]);
+jvm::system::out_println(&all.contains(&one));
+jvm::system::out_println(&all.contains(&Main::held(1)));"#,
+        ),
+    ]);
+    // JDK 25 ends with true or false: that changes with the number of objects
+    // whose hash code was asked for before.
+    assert!(printed.starts_with("true false\ntrue\n"), "{printed}");
+    let reason = "where the answer changes from run to run, is outside rustport's JVM runtime";
+    assert!(printed.contains(reason), "{printed}");
+}
+
+/// A stream that is a parameter, a result or a field owns its closures, and
+/// each member goes to the function for its arguments.
+#[test]
+fn a_program_with_streams_runs() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+import java.util.stream.*;
+
+record Word(String text, int line) {
+    boolean longer(int than) {
+        return text.length() > than;
+    }
+}
+
+class Shelf {
+    private final List<Word> words = new ArrayList<>();
+    private Stream<Word> left = Stream.empty();
+
+    void add(Stream<String> texts) {
+        texts.forEach(t -> words.add(new Word(t, words.size())));
+    }
+
+    Stream<Word> all() {
+        return words.stream();
+    }
+
+    Stream<String> longer(int than) {
+        return all().filter(w -> w.longer(than)).map(Word::text);
+    }
+
+    OptionalInt longest() {
+        return words.stream().mapToInt(w -> w.text().length()).max();
+    }
+
+    IntSummaryStatistics sizes() {
+        return words.stream().mapToInt(w -> w.text().length()).summaryStatistics();
+    }
+
+    static Collector<Word, ?, Map<Integer, List<String>>> bySize() {
+        return Collectors.groupingBy(w -> w.text().length(), Collectors.mapping(Word::text, Collectors.toList()));
+    }
+
+    long rest() {
+        left = words.stream().skip(1);
+        return left.count();
+    }
+}
+
+public class Main {
+    static String letters(String text) {
+        return text.chars().filter(Character::isLetter).mapToObj(c -> String.valueOf((char) c)).sorted()
+            .collect(Collectors.joining("|", "<", ">"));
+    }
+
+    static double share(int[] parts, double... more) {
+        return Arrays.stream(parts).average().orElse(-1) + DoubleStream.of(more).sum();
+    }
+
+    static IntStream odd(IntStream all) {
+        return all.filter(n -> n % 2 != 0);
+    }
+
+    static String values(int[] row, Integer[] boxes) {
+        return Stream.of(row).map(r -> r.length).toList() + "" + Stream.of(boxes).toList();
+    }
+
+    static List<String> part(String[] all, int from) {
+        return Arrays.stream(all, from, all.length).toList();
+    }
+
+    public static void main(String[] args) {
+        Shelf shelf = new Shelf();
+        shelf.add(Stream.of("pear", "fig", "banana", "kiwi"));
+        System.out.println(shelf.longer(3).toList() + " " + shelf.longest() + shelf.longest().getAsInt() + " " + shelf.rest());
+        System.out.println(shelf.sizes());
+        System.out.println(shelf.all().collect(Shelf.bySize()));
+        System.out.println(letters("b-a c") + share(new int[] {1, 2, 4}, 0.5, 0.25) + odd(IntStream.rangeClosed(1, 5)).boxed().toList()
+            + part(new String[] {"x", "y", "z"}, 1) + values(new int[] {7, 8}, new Integer[] {7, 8}));
+        try {
+            shelf.all().map(w -> w.text().charAt(w.line() + 2)).forEach(c -> System.out.print(c));
+        } catch (StringIndexOutOfBoundsException e) {
+            System.out.println("!" + e.getMessage());
+        }
+        try {
+            Stream<Word> once = shelf.all();
+            once.count();
+            once.count();
+        } catch (IllegalStateException e) {
+            System.out.println(e.getMessage());
+        }
+    }
+}
+"#,
+    );
+    for (id, signature) in [
+        (
+            "Shelf::add",
+            "pub fn add(&self, texts: &jvm::Stream<'static, jvm::JString>) -> Result<(), jvm::Throwable>",
+        ),
+        (
+            "Shelf::longer",
+            "pub fn longer(&self, than: i32) -> Result<jvm::Stream<'static, jvm::JString>, jvm::Throwable>",
+        ),
+        (
+            "Shelf::longest",
+            "pub fn longest(&self) -> jvm::OptionalInt",
+        ),
+        (
+            "Shelf::sizes",
+            "pub fn sizes(&self) -> jvm::IntSummaryStatistics",
+        ),
+        (
+            "Shelf::by_size",
+            "pub fn by_size() -> jvm::Collector<'static, Word, jvm::Map<i32, jvm::List<jvm::JString>>>",
+        ),
+        (
+            "Main::odd",
+            "pub fn odd(all: &jvm::IntStream<'static>) -> Result<jvm::IntStream<'static>, jvm::Throwable>",
+        ),
+    ] {
+        assert_eq!(made.signature(id), signature);
+    }
+    let said = |id: &str, word: &str| made.slot(id).hints.iter().any(|h| h.contains(word));
+    for (id, word) in [
+        ("Shelf::add", "gives a `Result`"),
+        ("Shelf::add", "a clone of each handle"),
+        ("Shelf::by_size", "says the type of its parameter"),
+        ("Main::letters", "`c as u16`"),
+        ("Main::share", "`double_stream(&a)`"),
+        // An `int[]` is one element of a `Stream`, an `Integer[]` all of them.
+        ("Main::values", "`Stream::of([a.clone()])`"),
+        ("Main::values", "`jvm::arrays::stream(&a)`"),
+    ] {
+        assert!(said(id, word), "{id}: {:?}", made.slot(id).hints);
+    }
+    // Only what the source of the method shows.
+    assert!(!said("Shelf::sizes", "clone") && !said("Main::share", "u16"));
+    assert!(!said("Main::values", "int_stream") && !said("Main::share", "clone"));
+    let printed = made.runs(&[
+        (
+            "Main::letters",
+            r#"text.chars()
+    .filter(|c| Ok(jvm::character::is_letter(c)))
+    .map_to_obj(|c| Ok(jvm::string_of(&(c as u16))))
+    .sorted()
+    .collect(&jvm::collectors::joining_between("|", "<", ">"))
+    .or_throw()"#,
+        ),
+        (
+            "Main::share",
+            r#"Ok(jvm::arrays::int_stream(parts).average()?.or_else(-1.0) + jvm::arrays::double_stream(more).sum()?)"#,
+        ),
+        (
+            "Main::odd",
+            r#"Ok(all.filter(|n| Ok(n % 2 != 0)))"#,
+        ),
+        (
+            "Main::values",
+            r#"let row = jvm::Stream::of([row.clone()]).map(|r| Ok(r.length())).to_list()?;
+Ok(jvm::concat!(row, "", jvm::arrays::stream(boxes).to_list()?))"#,
+        ),
+        (
+            "Main::part",
+            r#"jvm::arrays::stream_range(all, from, all.length()).or_throw().to_list().or_throw()"#,
+        ),
+        (
+            "Main::main",
+            r#"let shelf = Shelf::new()?;
+shelf.add(&jvm::Stream::of(["pear", "fig", "banana", "kiwi"].map(jvm::JString::from)))?;
+jvm::system::out_println(&jvm::concat!(shelf.longer(3)?.to_list()?, " ", shelf.longest(), shelf.longest().get_as_int()?, " ", shelf.rest()?));
+jvm::system::out_println(&shelf.sizes());
+jvm::system::out_println(&shelf.all().collect(&Shelf::by_size())?);
+let odd = Main::odd(&jvm::IntStream::range_closed(1, 5))?.boxed().to_list()?;
+jvm::system::out_println(&jvm::concat!(
+    Main::letters(&"b-a c".into()),
+    Main::share(&jvm::Array::of([1, 2, 4]), &jvm::Array::of([0.5, 0.25]))?,
+    odd,
+    Main::part(&jvm::Array::of(["x", "y", "z"].map(jvm::JString::from)), 1),
+    Main::values(&jvm::Array::of([7, 8]), &jvm::Array::of([7, 8]))?
+));
+let printed = jvm::attempt(|| {
+    shelf.all().map(|w| w.text().char_at(w.line() + 2)).for_each(|c| {
+        jvm::system::out_print(&c);
+        Ok(())
+    })
+});
+if let Err(e) = printed {
+    jvm::system::out_println(&jvm::concat!("!", e.get_message()));
+}
+let twice = jvm::attempt(|| {
+    let once = shelf.all();
+    once.count()?;
+    once.count()
+});
+if let Err(e) = twice {
+    jvm::system::out_println(&e.get_message());
+}
+Ok(())"#,
+        ),
+        ("Word::longer", r#"self.text.length() > than"#),
+        ("Shelf::all", r#"self.words.stream()"#),
+        (
+            "Shelf::new",
+            r#"Ok(Shelf(Rc::new(ShelfFields {
+    words: jvm::ArrayList::new(),
+    left: jvm::Field::new(jvm::Stream::empty()),
+})))"#,
+        ),
+        (
+            "Shelf::add",
+            r#"let words = self.words.clone();
+texts.for_each(|t| {
+    words.add(Word::new(t, words.size()));
+    Ok(())
+})"#,
+        ),
+        (
+            "Shelf::longer",
+            r#"Ok(self.all().filter(move |w| Ok(w.longer(than))).map(|w| Ok(w.text())))"#,
+        ),
+        (
+            "Shelf::longest",
+            r#"self.words.stream().map_to_int(|w| Ok(w.text().length())).max().or_throw()"#,
+        ),
+        (
+            "Shelf::sizes",
+            r#"self.words.stream().map_to_int(|w| Ok(w.text().length())).summary_statistics().or_throw()"#,
+        ),
+        (
+            "Shelf::by_size",
+            r#"jvm::collectors::grouping_by_with(
+    |w: Word| Ok(w.text().length()),
+    &jvm::collectors::mapping(|w: Word| Ok(w.text()), &jvm::collectors::to_list()),
+)"#,
+        ),
+        (
+            "Shelf::rest",
+            r#"let left = self.words.stream().skip(1)?;
+self.left.set(left.clone());
+left.count()"#,
+        ),
+    ]);
+    assert_eq!(
+        printed,
+        "[pear, banana, kiwi] OptionalInt[6]6 3
+IntSummaryStatistics{count=4, sum=17, min=3, average=4.250000, max=6}
+{3=[fig], 4=[pear, kiwi], 6=[banana]}
+<a|b|c>3.0833333333333335[1, 3, 5][y, z][2][7, 8]
+a!Index 3 out of bounds for length 3
+stream has already been operated upon or closed
+"
     );
 }
 
@@ -9052,10 +9452,6 @@ public class Main {
             "Main.java:18: standard library function outside the v1 runtime (java.nio.charset.StandardCharsets.ISO_8859_1)",
             // A `Locale` that comes from elsewhere may be any.
             "Main.java:7: the JVM runtime has no java.util.Locale",
-            "Main.java:14: the JVM runtime has no java.io.BufferedReader.lines()",
-            "Main.java:14: the JVM runtime has no java.util.stream.Stream.forEach(Consumer)",
-            "Main.java:15: the JVM runtime has no java.nio.file.Files.lines(Path)",
-            "Main.java:15: the JVM runtime has no java.util.stream.Stream.close()",
             // The runtime has one type for what reads and one for what writes.
             "Main.java:24: instanceof java.io.FileReader: the JVM runtime cannot tell whether an object is one",
             "Main.java:25: instanceof java.io.BufferedReader: the JVM runtime cannot tell whether an object is one",
@@ -9085,12 +9481,6 @@ fn the_sample_compiles_and_tells_what_the_runtime_lacks() {
         made.stops(),
         [
             "tabbook/BookReader.java:52: the JVM runtime has no String.split with the pattern \"\\\\s+\"",
-            "tabbook/Main.java:49: the JVM runtime has no java.util.stream.Stream.filter(Predicate)",
-            "tabbook/Main.java:50: the JVM runtime has no java.util.stream.Stream.map(Function)",
-            "tabbook/Main.java:51: the JVM runtime has no java.util.stream.Collectors.joining(CharSequence)",
-            "tabbook/Main.java:51: the JVM runtime has no java.util.stream.Stream.collect(Collector)",
-            "tabbook/Tab.java:46: the JVM runtime has no java.util.stream.DoubleStream.sum()",
-            "tabbook/Tab.java:46: the JVM runtime has no java.util.stream.Stream.mapToDouble(ToDoubleFunction)",
         ]
     );
 }

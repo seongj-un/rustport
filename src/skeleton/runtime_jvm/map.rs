@@ -1,5 +1,6 @@
 //! `java.util.Map`.
 
+use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -152,7 +153,7 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
         if other.0.varies() {
             let pairs = other.0.clone().in_any_order().into_iter();
             let entries = pairs.map(|pair| (pair.key(), pair.value()));
-            if self.put_in_any_order(entries.collect()) {
+            if self.put_in_any_order(entries.collect(), By::Put) {
                 return;
             }
         }
@@ -245,9 +246,9 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
         None
     }
 
-    /// Puts entries whose order changes from run to run. `false` when the
-    /// order of this map would show it.
-    fn put_in_any_order(&self, _entries: Vec<(K, V)>) -> bool {
+    /// Puts entries whose order changes from run to run. `false` when this
+    /// map would show it.
+    fn put_in_any_order(&self, _entries: Vec<(K, V)>, _by: By) -> bool {
         false
     }
 
@@ -302,10 +303,18 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
     }
 }
 
+/// What puts entries into a map. A `HashMap` grows after a `put` and before
+/// a `merge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum By {
+    Put,
+    Merge,
+}
+
 /// A `groupingBy` knows the value of a key only at its end, and the JDK's
 /// map has something else in its place until then. So the keys go to another
 /// map of the same kind first, and at the end to the same places in the real
-/// one.
+/// one, which is [`Unfilled`] until then.
 pub(super) struct Groups<K: Object, V: Object> {
     /// The keys, with a number for each.
     pub(super) numbers: Map<K, i32>,
@@ -315,7 +324,42 @@ pub(super) struct Groups<K: Object, V: Object> {
 }
 
 pub(super) type Fill<V> =
-    dyn FnOnce(&mut dyn FnMut(i32) -> Result<V, Throwable>) -> Result<(), Throwable>;
+    dyn FnOnce(Came, &mut dyn FnMut(i32) -> Result<V, Throwable>) -> Result<(), Throwable>;
+
+/// How the elements of a `groupingBy` came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Came {
+    InOrder,
+    /// In an order that changes from run to run.
+    InAnyOrder {
+        /// Whether one of them had a key that was there.
+        again: bool,
+    },
+}
+
+/// Whether a `groupingBy` is at work on a map. The JDK's map shows the groups
+/// that there are so far, also after an exception, and this one has none. So
+/// the program stops when it asks.
+#[derive(Debug, Default)]
+pub(super) struct Unfilled(Cell<bool>);
+
+impl Unfilled {
+    pub(super) fn start(&self) {
+        self.check();
+        self.0.set(true);
+    }
+
+    pub(super) fn end(&self) {
+        self.0.set(false);
+    }
+
+    /// For whatever looks at the map or changes it.
+    pub(super) fn check(&self) {
+        if self.0.get() {
+            unsupported("a map that is used before a groupingBy has filled it");
+        }
+    }
+}
 
 /// How the views of a map that cannot be changed refuse a removal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

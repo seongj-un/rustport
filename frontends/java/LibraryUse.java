@@ -664,7 +664,14 @@ final class LibraryUse {
         if (OPTIONAL.contains(name) && args.size() <= 1 && element != null) {
             flow.needs(site, null, element);
         }
-        if (STEPS.contains(name) || name.equals("sorted") && element != null && !isTotal(trees, 0, element)) {
+        Shapes.Shape function = name.equals("flatMap") ? args.get(0) : null;
+        if (function != null && function.args().length > 0) {
+            // The elements come in the order of the streams that the function gives.
+            graph.edge(function.args()[function.args().length - 1].node(), result.node(), Graph.ORDER);
+        }
+        if (Loud.isLoud(project, flow, trees)) {
+            flow.order(site, receiver);
+        } else if (STEPS.contains(name) || name.equals("sorted") && element != null && !isTotal(trees, 0, element)) {
             graph.edge(receiver.node(), result.node(), Graph.ORDER);
         } else if (name.equals("collect")) {
             if (trees != null && isFree(trees.get(0))) {

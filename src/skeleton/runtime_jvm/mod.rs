@@ -440,8 +440,8 @@ pub(crate) mod for_tests {
 
     use super::input_stream::Most;
     use super::{
-        Array, InputStream, InputStreamReader, OutputStream, OutputStreamWriter, Path, PrintStream,
-        Reader, Throwable, Writer, files,
+        Array, InputStream, InputStreamReader, Object, OutputStream, OutputStreamWriter, Path,
+        PrintStream, Reader, Stream, Throwable, Writer, files,
     };
 
     /// `System.in` when it is a file.
@@ -495,5 +495,26 @@ pub(crate) mod for_tests {
     /// `Files.readAllBytes` where an array holds no more than `room`.
     pub(crate) fn file_length(path: &Path, room: [u64; 2]) -> Result<usize, Throwable> {
         files::bytes(path, most(room)).map(|bytes| bytes.len())
+    }
+
+    /// The first number of elements that is too many for a stream's array.
+    pub(crate) const MOST_OF_A_STREAM: i64 = super::pipeline::LONGEST;
+
+    /// How long `s.toArray()` is where an array is shorter than `longest`.
+    pub(crate) fn length_within<T: Object>(
+        s: &Stream<'_, T>,
+        longest: i64,
+    ) -> Result<usize, Throwable> {
+        s.0.to_vec_within(longest).map(|all| all.len())
+    }
+
+    /// The same for `s.sorted().toArray()`, where only `sorted` has less room.
+    pub(crate) fn sorted_within<T: Object>(
+        s: &Stream<'_, T>,
+        longest: i64,
+    ) -> Result<usize, Throwable> {
+        s.0.sorted_within(None, longest)
+            .to_vec()
+            .map(|all| all.len())
     }
 }

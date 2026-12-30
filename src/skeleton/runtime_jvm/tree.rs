@@ -11,7 +11,8 @@ use super::collection::Action;
 use super::comparator::natural;
 use super::entry::{Pair, Slot};
 use super::exceptions::{concurrent_modification, illegal_state, no_such_element, null_pointer};
-use super::map::{Change, Each, Groups, MapOps, View, When, not_null};
+use super::map::{By, Change, Each, Groups, MapOps, Unfilled, View, When, not_null};
+use super::object::is_one;
 use super::pipeline::{Source, Step};
 use super::red_black::{LEFT, NONE, RIGHT, RedBlack};
 use super::stream_sources::{Start, key_facts};
@@ -30,6 +31,7 @@ pub(super) struct Tree<K: Object, V: Object> {
     times_cleared: Cell<u32>,
     /// `None` for the natural order.
     by: Option<Comparator<K>>,
+    unfilled: Unfilled,
 }
 
 /// Where a key is, or where it belongs: below an entry, on a side.
@@ -58,6 +60,7 @@ impl<K: Object, V: Object> Tree<K, V> {
             changes: Cell::default(),
             times_cleared: Cell::default(),
             by,
+            unfilled: Unfilled::default(),
         }
     }
 
@@ -65,7 +68,18 @@ impl<K: Object, V: Object> Tree<K, V> {
         self.by.clone()
     }
 
+    fn root(&self) -> u32 {
+        self.unfilled.check();
+        self.root.get()
+    }
+
+    fn len(&self) -> usize {
+        self.unfilled.check();
+        self.size.get()
+    }
+
     fn changed(&self) {
+        self.unfilled.check();
         self.changes.set(self.changes.get().wrapping_add(1));
     }
 
@@ -104,7 +118,7 @@ impl<K: Object, V: Object> Tree<K, V> {
             null_pointer();
         }
         let mut place = Place::Below(NONE, LEFT);
-        let mut at = self.root.get();
+        let mut at = self.root();
         while at != NONE {
             let side = match self.compare(key, &self.entry(at).key()) {
                 0 => return Place::At(at),
@@ -119,7 +133,7 @@ impl<K: Object, V: Object> Tree<K, V> {
     /// `ceiling`, `higher`, `floor` and `lower`: the entry nearest to a key
     /// on a side of it, or its own when that counts.
     pub(super) fn near(&self, key: &K, side: usize, inclusive: bool) -> u32 {
-        let (mut nearest, mut at) = (NONE, self.root.get());
+        let (mut nearest, mut at) = (NONE, self.root());
         while at != NONE {
             let order = self.compare(key, &self.entry(at).key());
             if order == 0 && inclusive {
@@ -141,10 +155,11 @@ impl<K: Object, V: Object> Tree<K, V> {
 
     /// The first entry or, for the right side, the last.
     pub(super) fn end(&self, side: usize) -> u32 {
-        self.shape.end(self.root.get(), side)
+        self.shape.end(self.root(), side)
     }
 
     pub(super) fn changes(&self) -> u32 {
+        self.unfilled.check();
         self.changes.get()
     }
 
@@ -197,7 +212,7 @@ impl<K: Object, V: Object> Tree<K, V> {
             gone = self.shape.beside(at, RIGHT);
             self.entry(at).become_copy_of(&self.entry(gone));
         }
-        let root = self.root.get();
+        let root = self.root();
         let below = self
             .shape
             .child(gone, LEFT)
@@ -240,11 +255,9 @@ impl<K: Object, V: Object> Tree<K, V> {
 
     /// Takes the entries of `other`, which has the same comparator, each in
     /// its place. `value` gives the new values in the order of the keys.
-    /// This one had `changes` when `other` was made.
     fn take_all_of<W: Object>(
         &self,
         other: &Tree<K, W>,
-        changes: u32,
         value: &mut dyn FnMut(W) -> Result<V, Throwable>,
     ) -> Step {
         let mut pairs = vec![None; other.pairs.borrow().len()];
@@ -254,11 +267,11 @@ impl<K: Object, V: Object> Tree<K, V> {
             pairs[at as usize] = Some(Pair::new(pair.key(), value(pair.value())?));
             at = other.shape.beside(at, RIGHT);
         }
-        if self.changes.get() != changes {
-            unsupported("a map that is changed while a groupingBy fills it");
-        }
+        self.unfilled.end();
         self.changed();
         self.pairs.replace(pairs);
+        // What was removed from this one left places that are taken now.
+        self.free.take();
         self.shape.become_that_of(&other.shape);
         self.root.set(other.root.get());
         self.size.set(other.size.get());
@@ -373,7 +386,7 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
     }
 
     fn size(&self) -> i32 {
-        self.size.get() as i32
+        self.len() as i32
     }
 
     fn find(&self, key: &K) -> Option<Rc<Pair<K, V>>> {
@@ -393,7 +406,7 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
     }
 
     fn put(&self, key: K, value: V) -> Option<V> {
-        if self.root.get() == NONE {
+        if self.root() == NONE {
             self.add_first(key, value);
             return None;
         }
@@ -407,7 +420,7 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
     }
 
     fn put_if_absent(&self, key: K, value: V) -> Option<V> {
-        if self.root.get() == NONE {
+        if self.root() == NONE {
             return self.put(key, value);
         }
         match self.seek(&key) {
@@ -496,7 +509,7 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
         when: When,
         change: &mut Change<'_, V>,
     ) -> Result<Option<V>, Throwable> {
-        let place = match self.root.get() {
+        let place = match self.root() {
             NONE if when != When::Present => Place::Below(NONE, LEFT),
             _ => self.seek(&key),
         };
@@ -551,22 +564,32 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
 
     fn groups(self: Rc<Self>) -> Option<Groups<K, V>> {
         let tree = Rc::new(Tree::new(self.comparator()));
-        let changes = self.changes();
+        self.unfilled.start();
         Some(Groups {
             numbers: Map(tree.clone()),
-            fill: Box::new(move |value| self.take_all_of(&tree, changes, value)),
+            fill: Box::new(move |_, value| self.take_all_of(&tree, value)),
         })
     }
 
-    fn put_in_any_order(&self, entries: Vec<(K, V)>) -> bool {
-        // A comparator may take two keys for one, and the first stays.
-        if self.by.is_some() {
-            return false;
-        }
+    /// Two keys that the order takes for one show it: the first stays.
+    fn put_in_any_order(&self, entries: Vec<(K, V)>, _by: By) -> bool {
+        let there: Vec<bool> = self.pairs.borrow().iter().map(Option::is_some).collect();
+        let mut shows = false;
         for (key, value) in entries {
-            self.put(key, value);
+            match self.root() {
+                NONE => self.add_first(key, value),
+                _ => match self.seek(&key) {
+                    Place::At(at) => {
+                        let pair = self.entry(at);
+                        let was_there = there.get(at as usize) == Some(&true);
+                        shows |= !was_there && !is_one(&key, &pair.key());
+                        pair.set_value(value);
+                    }
+                    Place::Below(parent, side) => self.add(parent, side, key, value),
+                },
+            }
         }
-        true
+        !shows
     }
 
     fn fill_sorted(
@@ -574,7 +597,7 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
         order: &Option<Comparator<K>>,
         entries: &dyn Fn() -> Vec<(K, V)>,
     ) -> bool {
-        if self.size.get() > 0 || !same_order(&self.by, order) {
+        if self.len() > 0 || !same_order(&self.by, order) {
             return false;
         }
         let entries = entries();

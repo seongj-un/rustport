@@ -394,3 +394,38 @@ pub(super) fn of_places<'a, T: Object>(array: &Array<T>, from: i32, to: i32) -> 
     };
     Pipe::of(source, Facts::default())
 }
+
+/// What an iterator of Rust gives, which looks at nothing that can change.
+struct InTurn<I> {
+    of: I,
+    size: Option<i64>,
+}
+
+impl<I: std::iter::Iterator> Source<I::Item> for InTurn<I> {
+    fn size(&mut self) -> Option<i64> {
+        self.size
+    }
+
+    fn all(&mut self, to: &mut Action<'_, I::Item>) -> Step {
+        self.of.by_ref().try_for_each(to)
+    }
+
+    fn one(&mut self, to: &mut Action<'_, I::Item>) -> Result<bool, Throwable> {
+        let Some(x) = self.of.next() else {
+            return Ok(false);
+        };
+        self.size = self.size.map(|size| size - 1);
+        to(x)?;
+        Ok(true)
+    }
+}
+
+/// A stream of what `of` gives. `size` is how many there are, where the JDK
+/// knows it.
+pub(super) fn in_turn<'a, T: 'static>(
+    of: impl std::iter::Iterator<Item = T> + 'a,
+    size: Option<i32>,
+) -> Pipe<'a, T> {
+    let size = size.map(i64::from);
+    Pipe::of(InTurn { of, size }, Facts::default())
+}

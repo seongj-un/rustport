@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use super::collection::{CollectionOps, Sort, collection_handle, remove_where};
-use super::map::{MapOps, View};
+use super::map::{By, MapOps, View};
 use super::stream_sources::Start;
 use super::{Collection, Comparator, Iterator, Object, OrThrow, ToCollection, fixed_set};
 
@@ -103,7 +103,7 @@ impl<T: Object> CollectionOps<T> for SetOf<T> {
             }
             _ if other.0.varies() => {
                 let entries = other.any_order().map(|x| (x, ()));
-                self.map.put_in_any_order(entries.collect())
+                self.map.put_in_any_order(entries.collect(), By::Put)
             }
             _ => false,
         };

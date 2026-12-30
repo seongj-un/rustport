@@ -2,7 +2,7 @@
 
 use super::exceptions::null_pointer;
 use super::map::not_null;
-use super::{JString, Object, Throwable};
+use super::{JString, Object, Stream, Throwable};
 
 /// An `Optional<T>`: a value that never changes.
 #[derive(Debug, Clone)]
@@ -131,6 +131,11 @@ impl<T: Object> Optional<T> {
             Some(x) if !test(x.clone())? => Ok(Optional(None)),
             _ => Ok(self.clone()),
         }
+    }
+
+    /// `o.stream()`: of the value, or empty.
+    pub fn stream(&self) -> Stream<'static, T> {
+        Stream::of(self.0.clone())
     }
 
     /// `o.or(make)`.
