@@ -99,8 +99,10 @@ final class Source {
         }
 
         String text(Tree at) {
-            long from = start(at);
-            long to = end(at);
+            return text(start(at), end(at));
+        }
+
+        String text(long from, long to) {
             return from < 0 || to < from ? "" : text.substring((int) from, (int) to);
         }
     }
