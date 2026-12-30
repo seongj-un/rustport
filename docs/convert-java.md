@@ -43,8 +43,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 | `samples/ts/ledger` | 5,008 | 9,534 | 13,919 | 4 | 30,901 |
 | `samples/python/csvsum` | 5,531 | 33,905 | 4,433 | 3 | 43,627 |
 | `samples/go/invstock` | 6,202 | 34,792 | 6,715 | 3 | 46,766 |
-| `samples/java/tabbook` | 8,938 | 66,771 | 18,550 | 9 | 90,816 |
-| 범위 안의 공개 Java 프로그램 24개 | 8,938 | 19,567~36,214 | 309~13,782 | 1~8 | 26,043~68,275 |
+| `samples/java/tabbook` | 9,667 | 67,085 | 18,628 | 9 | 91,208 |
+| 범위 안의 공개 Java 프로그램 24개 | 9,667 | 19,881~36,528 | 309~13,782 | 1~8 | 26,357~68,589 |
 
 ## 필요한 것
 
