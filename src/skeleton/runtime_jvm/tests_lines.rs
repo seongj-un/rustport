@@ -2,6 +2,9 @@
 //! `JvmLines.java`, which wrote `expected_lines.rs`.
 
 use std::cell::Cell;
+use std::fs::File;
+use std::io::{PipeWriter, Read as _, Seek as _, Write as _};
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::rc::Rc;
 
 use super::collections::sweep;
@@ -10,8 +13,8 @@ use super::io::{brief, broken_pipe, pick, pipe};
 use super::streams::{Got, below, call, note, text};
 use super::{Cases, Digest, Rng, js, jvm, res, rs};
 use jvm::{
-    BufferedReader, Comparator, InputStreamReader, IntStream, Iterator, JString, Object, Optional,
-    Stream, StringReader, Throwable, files,
+    BufferedReader, Comparator, InputStreamReader, IntStream, Iterator, JString, List, Object,
+    Optional, Path, Stream, StringReader, Throwable, files, for_tests,
 };
 
 include!("expected_lines.rs");
@@ -496,6 +499,39 @@ fn the_lines_of_a_file_match_the_jdk() {
         b
     });
     c.report();
+}
+
+/// What has one file open twice can share the place where it reads: so does
+/// `/dev/stdin` with standard input on macOS. The JDK says where it reads.
+#[test]
+fn the_lines_of_a_file_have_a_place_of_their_own() {
+    let folder = Folder::new("place");
+    std::fs::write(folder.join("file"), "one\ntwo\n").unwrap();
+    let mut file = File::open(folder.join("file")).unwrap();
+    file.read_exact(&mut [0; 5]).unwrap();
+    let part = |length| for_tests::part(file.try_clone().unwrap(), length);
+    let (whole, cut) = (part(8), part(6));
+    let first = [whole.read().unwrap(), cut.read().unwrap()];
+    assert_eq!(first, [b'o'.into(); 2]);
+    let rest = |from: &jvm::InputStream| {
+        let bytes = from.read_all_bytes().unwrap().to_vec();
+        String::from_utf8(bytes.iter().map(|b| *b as u8).collect()).unwrap()
+    };
+    assert_eq!([rest(&whole), rest(&cut)], ["ne\ntwo\n", "ne\ntw"]);
+    assert_eq!(whole.read().unwrap(), -1);
+    let open = Path::of(format!("/dev/fd/{}", file.as_raw_fd()), &[]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            text(&files::lines(&open).unwrap().to_list().unwrap()),
+            "[one, two]"
+        );
+    }
+    assert_eq!(file.stream_position().unwrap(), 5);
+    // A pipe has no place. macOS says how much is in it, as of a file.
+    let (from, mut to): (_, PipeWriter) = std::io::pipe().unwrap();
+    to.write_all(b"one\n").unwrap();
+    let from = for_tests::part(OwnedFd::from(from).into(), 4);
+    assert_eq!(res(from.read()), "!java.io.IOException: Illegal seek");
 }
 
 // ----------------------------------------------------- random programs
