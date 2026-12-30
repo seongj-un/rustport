@@ -6274,6 +6274,16 @@ jvm::system::out_println(&jvm::concat!(asked, " ", Main::tell(&Any::new().into()
     let made = Made::from(&program(won, r#"ask(new Won(), "a") + " " + "#));
     let differ = "Main.java:11: the class Main.Won with the method who of Main.Base and that of Main.Named, which differ in what they give";
     assert_eq!(made.stops(), [differ]);
+    // One that overrides the two together leaves them two for `Won`.
+    let own = r#"static class Own extends Base implements Named<Object> { @Override public String who(Object x) { return "own" + x; } }"#;
+    let main = r#"ask(new Won(), "a") + " " + ask(new Own(), "b") + " " + "#;
+    let made = Made::from(&program(&format!("{own} {won}"), main));
+    assert_eq!(made.stops(), [differ]);
+    // Nor does an interface that overrides the one: `S` is what is printed.
+    let short = r#"interface Short extends Named<String> { @Override default Object who(String x) { return "S" + x; } } static class Won extends Base implements Short { }"#;
+    let made = Made::from(&program(short, r#"ask(new Won(), "a") + " " + "#));
+    let differ = "Main.java:11: the class Main.Won with the method who of Main.Base and that of Main.Short, which differ in what they take";
+    assert_eq!(made.stops(), [differ]);
     // It calls that of `Base`, but the compiler has not said so.
     let made = Made::from(
         r#"
@@ -6287,6 +6297,148 @@ public class Main {
     );
     let runs = "Main.java:5: a method of a superclass that takes the place of one of an interface only when it runs (Main.Pair.two(java.lang.Object) for Main.Two.two(java.lang.Object))";
     assert_eq!(made.stops(), [runs]);
+}
+
+/// A class that overrides the method of a class and that of an interface makes
+/// them one for itself and those below it.
+#[test]
+fn two_methods_are_one_where_a_class_overrides_both() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Named<T> { default Object who(T x) { return "N" + x; } }
+    interface Loud<T> extends Named<T> { }
+    static class Base { public String who(Object x) { return "obj" + x; } }
+    static class Own extends Base implements Named<Object> { @Override public String who(Object x) { return "own" + x; } }
+    static class Low extends Own { }
+    static class Any extends Base implements Loud<Object> { }
+    static class Late extends Any { @Override public String who(Object x) { return "late" + x; } }
+    interface Taker<T> { default String take(T x) { return "T"; } }
+    static class Bag { public String take(ArrayList<String> x) { return "bag"; } }
+    static class Case extends Bag implements Taker<ArrayList<String>> { }
+    static class Crate extends Bag implements Taker<List<String>> { }
+    static String all(Named<Object> n, Base b) { return n.who("a") + " " + b.who("b") + " "; }
+    static <T> String take(Taker<T> t, T x, Bag b) { return t.take(x) + " " + b.take(new ArrayList<>()) + " "; }
+    public static void main(String[] args) {
+        System.out.println(all(new Own(), new Own()) + all(new Low(), new Low()) + all(new Any(), new Any()) + all(new Late(), new Late())
+            + take(new Case(), new ArrayList<>(), new Case()) + take(new Crate(), new ArrayList<>(), new Crate()));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let list = || jvm::List::<jvm::JString>::of([]);
+let mut text = String::new();
+text += &Main::all(&Own::new().into(), &Own::new().into()).to_string();
+text += &Main::all(&Low::new().into(), &Low::new().into()).to_string();
+text += &Main::all(&Any::new().into(), &Any::new().into()).to_string();
+text += &Main::all(&Late::new().into(), &Late::new().into()).to_string();
+text += &Main::take(&Case::new().into(), &list().into(), &Case::new().into()).to_string();
+text += &Main::take(&Crate::new().into(), &list().into(), &Crate::new().into()).to_string();
+jvm::system::out_println(&jvm::JString::from(text.as_str()));"#,
+        ),
+        (
+            "Main::all",
+            r#"let text = |x: &str| Some(jvm::v(&jvm::JString::from(x)));
+jvm::concat!(n.who(&text("a")), " ", b.who(&text("b")), " ")"#,
+        ),
+        (
+            "Main::take",
+            r#"jvm::concat!(t.take_object(x), " ", b.take_array_list(&Some(jvm::ArrayList::new())), " ")"#,
+        ),
+        ("Named::named_who", r#"jvm::v(&jvm::concat!("N", x))"#),
+        ("Base::base_who", r#"jvm::concat!("obj", x)"#),
+        ("Own::who", r#"jvm::concat!("own", x)"#),
+        ("Late::who", r#"jvm::concat!("late", x)"#),
+        ("Taker::taker_take_object", r#""T".into()"#),
+        ("Bag::take_array_list", r#""bag".into()"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        "owna ownb owna ownb obja objb latea lateb bag bag T bag \n"
+    );
+}
+
+/// A method that another package does not see is overridden by none there.
+#[test]
+fn a_method_of_another_package_stays_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, code) in [
+        (
+            "Main.java",
+            "public class Main { public static void main(String[] args) { System.out.println(p.Base.tell(new q.Won())); } }",
+        ),
+        (
+            "p/Base.java",
+            r#"package p;
+public class Base {
+    String who() { return "base"; }
+    public static String tell(Base b) { return b.who(); }
+}"#,
+        ),
+        (
+            "q/Won.java",
+            r#"package q;
+public class Won extends p.Base { String who() { return "won"; } }"#,
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, code).unwrap();
+    }
+    let made = Made::of(dir.path());
+    assert_eq!(made.stops(), [] as [&str; 0]);
+    made.compiles();
+    // JDK 25 prints `base`: a call of it is that of `Base` in every object.
+    let who = made.skeleton.slot("p_base::Base::who").unwrap();
+    assert_eq!(who.rule_body, None);
+}
+
+/// Two methods with other parameters are one function in Rust where a class
+/// overrides both, so a class next to it that has the two stops. `ArrayList`
+/// and `List` are one type in Rust: nothing else would tell them apart.
+#[test]
+fn two_methods_that_another_class_makes_one_stop() {
+    let stops = |of: &str, code: &str| {
+        let made = Made::from(&format!(
+            r#"
+import java.util.*;
+public class Main {{
+    interface Taker<T> {{ default String take(T x) {{ return "T"; }} }}
+    static class Bag {{ public String take(ArrayList<String> x) {{ return "bag"; }} }}
+    static class Box extends Bag implements Taker<ArrayList<String>> {{ @Override public String take(ArrayList<String> x) {{ return "box"; }} }}
+    static class Crate extends Bag implements Taker<{of}> {{ {code} }}
+    public static void main(String[] args) {{
+        System.out.println(new Box().take(new ArrayList<>()) + new Crate().take(new ArrayList<>()));
+    }}
+}}
+"#
+        ));
+        made.stops()
+    };
+    assert_eq!(stops("ArrayList<String>", ""), [] as [&str; 0]);
+    // JDK 25 calls the method of `Taker` for a `Taker`, that of `Bag` for a `Bag`.
+    assert_eq!(
+        stops("List<String>", ""),
+        [
+            "Main.java:7: the class Main.Crate with the method take of Main.Bag and that of Main.Taker, which differ in what they take"
+        ]
+    );
+    // And here that of `Crate` for a `Taker`.
+    assert_eq!(
+        stops(
+            "List<String>",
+            r#"@Override public String take(List<String> x) { return "crate"; }
+static void none() { new Bag().take(null); new Crate().take((List<String>) null); }"#
+        ),
+        [
+            "Main.java:7: the class Main.Crate with the method take of Main.Crate and that of Main.Bag, which differ in what they take"
+        ]
+    );
 }
 
 /// A method can have a name of its own for the type parameter of the one that
