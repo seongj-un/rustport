@@ -679,14 +679,48 @@ impl<'p> Decls<'p> {
         })
     }
 
-    /// Whether two methods are one in the class `id`, which has them from two
-    /// types above it: by the parameters that they have there. `who(T)` of
-    /// `Named<T>` is `who(String)` in a class that implements
-    /// `Named<String>`.
+    /// Whether `a`, a method of a superclass of `id`, answers there for `b`,
+    /// that of an interface: the JVM sees one method in the two, by their
+    /// erased types and what they give, or the compiler makes them one by the
+    /// parameters that they have there. `who(T)` of `Named<T>` is
+    /// `who(String)` in a class that implements `Named<String>`.
     fn same_in(&self, id: Id, a: (Id, usize), b: (Id, usize)) -> bool {
         let [one, other] = [a, b].map(|(of, at)| &self.all[of].methods[at]);
-        one.java == other.java
-            && (one.signature == other.signature || self.params_in(id, a) == self.params_in(id, b))
+        one.signature == other.signature && self.gives(a) == self.gives(b)
+            || self.overrides(one, b.0, other) && self.params_in(id, a) == self.params_in(id, b)
+    }
+
+    /// The method of a superclass and that of an interface, among these two,
+    /// that have one signature and still are two in the class `id`: `String
+    /// who(Object)` and `Object who(T)` in a class that implements
+    /// `Named<String>`. A call by the interface is one of the second. An
+    /// abstract one never runs.
+    pub fn apart(&self, id: Id, a: (Id, usize), b: (Id, usize)) -> Option<[(Id, usize); 2]> {
+        let is_class = |at: (Id, usize)| self.all[at.0].jvm.kind != JvmKind::Interface;
+        let (own, asked) = match (is_class(a), is_class(b)) {
+            (true, false) => (a, b),
+            (false, true) => (b, a),
+            _ => return None,
+        };
+        let [one, other] = [own, asked].map(|(of, at)| &self.all[of].methods[at]);
+        let alike = one.signature == other.signature && !one.is_abstract;
+        let apart = alike && !self.same_in(id, own, asked);
+        apart.then_some([own, asked])
+    }
+
+    /// The class of what a method gives, as its own type declares it.
+    fn gives(&self, (of, at): (Id, usize)) -> Option<Type> {
+        let f = self.all[of].methods[at].func?;
+        let own = f.jvm.as_ref().map_or(&[][..], |jvm| &jvm.type_bounds);
+        let bound = |name: &str| {
+            let mut all = own.iter().chain(&self.all[of].jvm.type_bounds);
+            let first = all.find(|b| b.name == name).and_then(|b| b.bounds.first());
+            first.cloned().unwrap_or_else(|| Type::Runtime {
+                name: "java.lang.Object".into(),
+                args: Vec::new(),
+            })
+        };
+        Some(class_of(&f.returns, &bound))
     }
 
     /// The parameters of a method above `id` as `id` has them, by their

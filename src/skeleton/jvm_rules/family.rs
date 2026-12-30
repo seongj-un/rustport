@@ -648,13 +648,24 @@ impl<'p> Gen<'p> {
     /// code that the object has for it.
     pub(super) fn inherited(&mut self, id: Id) -> Result<(), String> {
         let ty = self.names.types[id].clone();
-        let mut given: Vec<String> = self.names.methods[id].clone();
+        let own = self.names.methods[id].iter().enumerate();
+        let mut given: BTreeMap<String, (Id, usize)> =
+            own.map(|(at, name)| (name.clone(), (id, at))).collect();
         let form = self.decls[id].form;
         for at in self.decls.inherited(id) {
             let m = &self.decls[at.0].methods[at.1];
             let (group, java) = (m.group, format!("{}.{}", self.decls[at.0].name, m.java));
             let seen = self.seen(id, at)?;
-            if given.contains(&seen.name) {
+            if let Some(first) = given.get(&seen.name) {
+                if first.0 != id
+                    && let Some(two) = self.decls.apart(id, *first, at)
+                {
+                    let [one, other] = two.map(|(of, _)| &self.decls[of].name);
+                    return Err(format!(
+                        "the class {} with the method {} of {one} and that of {other}, which differ in what they give",
+                        self.decls[id].name, m.java
+                    ));
+                }
                 continue;
             }
             let body = match form {
@@ -677,7 +688,7 @@ impl<'p> Gen<'p> {
                 }
                 _ => self.own_code(id, group, &seen)?,
             };
-            given.push(seen.name.clone());
+            given.insert(seen.name.clone(), at);
             let signature = seen.sig.text(true, &seen.name, true);
             self.put(id, Put::rule(&ty, &seen.name, &java, signature, &body));
             self.super_calls(id, at)?;
