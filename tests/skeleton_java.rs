@@ -7068,15 +7068,20 @@ public class Main {{
     };
     let made = Made::good(&source(""));
     assert_eq!(told(&made), ["local", "equals"]);
-    // What it says to write is right for a parameter, which is a reference,
-    // and for a variable.
-    let local = "let o = s.clone().map(|x| jvm::v(&x));
+    // The code that it ends with is right for a parameter, which is a
+    // reference, and for a variable.
+    let hints = &made.slot("Main::local").hints;
+    let hint = hints.iter().find(|h| h.contains("make one of an `Option`"));
+    let make = hint.unwrap().rsplit('`').nth(1).unwrap();
+    let local = format!(
+        "let o = {{ let x = s; {make} }};
 let x = s.clone();
-let same = x.clone().map(|x| jvm::v(&x));
+let same = {make};
 assert_eq!(jvm::Object::is_null(&o), jvm::Object::is_null(&same));
-if jvm::Object::is_null(&o) { \"none\".into() } else { \"some\".into() }";
+if jvm::Object::is_null(&o) {{ \"none\".into() }} else {{ \"some\".into() }}"
+    );
     let printed = made.runs(&[
-        ("Main::local", local),
+        ("Main::local", &local),
         ("Main::text", "s.clone().unwrap_or_else(|| \"none\".into())"),
         ("Main::plain", "s.clone()"),
         ("Main::equals", "!jvm::Object::is_null(o)"),
