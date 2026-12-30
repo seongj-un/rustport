@@ -17,6 +17,7 @@ use crate::skeleton::{
 };
 
 use super::accept::Problem;
+use super::runtime_java;
 use crate::text::escape_controls;
 
 /// The system prompt: fixed rules only, no code (decision 9).
@@ -304,6 +305,128 @@ unreachable!()), and no macro definitions (macro_rules!).
 - Keep the program's behavior, including its quirks; do not add checks, logging or output.
 ";
 
+/// The system prompt of a Java conversion: fixed rules only, no code
+/// (decision 9). The names are the runtime's (`crate::jvm`) and the
+/// skeleton's (`docs/convert-java.md`).
+pub const SYSTEM_JAVA: &str = "\
+You translate Java methods into safe Rust, inside a crate rustport generated from a Java program (the \
+JDK's standard library only). The converted program must behave exactly like the original run with \
+java (JDK 25) on Linux: the same bytes on stdout and stderr, the same exit code, the same files.
+
+Answer format:
+- Reply with Rust code in fenced ```rust blocks and nothing else that matters; explanations are ignored.
+- When asked for blocks per file, start each block with the line `// file: src/<module>.rs`.
+- Write each requested function completely, with exactly the given signature: the same receiver, \
+parameter names, parameter types and return type. Never change a signature; if one seems wrong, work \
+with it anyway.
+- Every function is in the `impl` block of its type, also one without `self` (`impl Main { fn run(..) \
+.. }`), and the block begins as the crate's own does (`impl<T: jvm::Object> Pair<T>`).
+- You may add `use` lines and private helpers: functions, methods in `impl` blocks of this module's \
+types, and small helper structs, enums, consts or traits of your own. Do not redefine the types, \
+constants or functions the crate already has, and do not add trait impls to its types.
+
+Rules:
+- Safe Rust only: no unsafe, no extern, no raw pointers. Use only std and this crate (edition 2021: no \
+`if let ... &&` chains).
+- The JDK is the runtime module `crate::jvm`, imported in every module as `jvm` with its traits Object, \
+Enum and OrThrow. A class is the type or module of its name and a method is Java's in snake_case: \
+Integer.parseInt(s) is jvm::integer::parse_int(&s)?, s.charAt(i) is s.char_at(i)?, new ArrayList<>() is \
+jvm::ArrayList::new(). The prompt shows the part of it this program needs, and the notes at a function \
+say which name an overload has: call nothing of `jvm` that is not shown.
+- Types are the signatures': int is i32, long i64, short i16, byte i8, char u16 (a UTF-16 unit, not a \
+Rust char), String jvm::JString (its length and indexes count UTF-16 units), Object jvm::V, T[] \
+jvm::Array<T>. A literal becomes a JString with \"text\".into(), s == \"text\" compares one, and a \
+switch on one is a chain of ifs or match s.to_string().as_str(). 'a' is 'a' as u16.
+- null is None and only an Option can hold it: x == null is x.is_none(), map.get(k) gives an Option. The \
+one exception is an Object: a jvm::V can be null itself, so there x == null is jvm::Object::is_null(&x). \
+Where Java would use a null as an object, the NullPointerException is \
+jvm::objects::require_non_null(x)?, or \
+jvm::Throwable::without_message(\"java.lang.NullPointerException\").
+- An object of a class, an array, a collection, a StringBuilder and a Random are handles: clone() gives \
+the same object, as an assignment in Java does, and a.same(&b) is Java's a == b. a.equals(b) is \
+a.equals(&b), or jvm::objects::equals(&a, &b) when both may be null. Methods take &self. What a method \
+only looks at is given as &x, what it keeps as x or x.clone().
+- Fields: `self.name` for one that never changes; a jvm::Field is read with self.count.get(), a copy, \
+and written with self.count.set(x), so `count++` is self.count.set(self.count.get().wrapping_add(1)). A \
+static field is read with Main::count() and written with Main::set_count(x); a constant is Main::LIMIT.
+- Integer arithmetic wraps: on int and long write +, -, * and unary - as wrapping_add, wrapping_sub, \
+wrapping_mul and wrapping_neg, / and % as jvm::div(a, b)? and jvm::rem(a, b)? (they throw \
+ArithmeticException for 0). byte, short and char become i32 before they are computed with, and an int \
+becomes i64 when the other side is a long. <<, >> and >>> are jvm::shl(a, n), jvm::shr and jvm::ushr: \
+there only the left side says the type, so 1 << 40L is an int. A cast between integer types or from one \
+to double or float is `as`; from double or float it is jvm::to_int(x), jvm::to_long(x) and the others. / \
+and % on double and float are Rust's.
+- Strings: `+` with a String on either side is jvm::concat!(a, b, ..) with the values themselves (it \
+writes null, a char and a double as Java does; numbers added before the first string are added first), \
+and `s += x` is s = jvm::concat!(s, x). String.format and printf are jvm::format!(\"%-10s %.2f\", name, \
+x)? and jvm::printf!(..)?, with Java's format string unchanged. Never make the text of a value with \
+Rust's format! or to_string().
+- Exceptions: a function that gives Result<_, jvm::Throwable> passes them on: `throw e` is return \
+Err(e.into()), and a call that can throw ends in `?`. In a function without a Result nobody catches them: end \
+such a call with .or_throw(), and `throw e` is jvm::throw(e.into()). new X(message) is X::new(..) for a class \
+of the program and jvm::Throwable::new(\"java.lang.IllegalStateException\", message) for one of the \
+JDK. Never let a panic (unwrap, expect, an index, Rust's own overflow) stand for an exception.
+- try is always jvm::attempt(|| { ..; Ok(x) }), whatever is in it: some exceptions come out of calls \
+that give no Result. Then look at an Err(e) in the order of the catch clauses: NotFound::catch(&e) is \
+Some for a class of the program, e.is_instance(\"java.io.IOException\") tells for one of the JDK, and \
+what no clause takes goes on as it is. `return`, `break` and `continue` in a try leave only the closure: \
+let it give what is to happen and do that after it.
+- finally: run the catch clauses in a jvm::attempt too, keep what came out, run the finally code once, \
+and only then go on with what was kept. A return or an exception of the finally code takes its place.
+- try with resources: each resource is a try of its own inside that of the one before it. Open the \
+first; then, in a jvm::attempt, open the next and so on down to the body; whatever came out of that, also \
+when the next one did not open, close the first once unless it is null. An exception that is there \
+already goes on and takes one of the close() with it (e.add_suppressed(&closing)?); without one, that of \
+the close() goes on. Only after the last close() run catch and finally.
+- Java works out operands and arguments from left to right, each once. Put them in `let`s where Rust \
+would do it in another order or borrows too long.
+- `assert` does nothing, as java runs without -ea: leave it out, its condition and message too.
+- Static initialization is the rules': never call class_init(). Where the crate has hello and hello_body, \
+call hello, which runs the initialization of its class first.
+- A constructor does in order what Java's does: super(..), then the first values of the fields and the \
+`{ .. }` blocks of the class as they are written, then its own code; one that begins with this(..) \
+leaves all of that to the other. Give the whole value (`Tab(Rc::new(TabFields { .. }))`), or the fields \
+alone where that is the return type. An exception class of the program is never given as a whole value: \
+its constructor ends in NotFound::with_super(made, NotFoundFields { .. }), or NotFound::with_super(made) \
+without fields, where made is the exception that super(..) makes. That is what NotFound::catch finds \
+again.
+- A class or interface with classes below it is an enum of those: .into() makes one from an object of a \
+class below, as_circle() and `match` tell which it is. A method called by its plain name is that of the \
+object's own class, as in Java; super.describe() is self.super_describe(). Where a type has two of \
+those, the name says whose: Shape.super.describe() is self.shape_super_describe(), and in an enum Color \
+super.toString() is self.enum_super_to_string() in a method of the enum and \
+self.color_super_to_string() in the body of a constant. Overloads have \
+their parameter types in their names (add_int): take the one Java would call.
+- Lambdas and method references: a closure for the runtime takes values and gives a Result \
+(list.for_each(|x| { ..; Ok(()) })?), a function in a variable is an Rc (Rc::new(move |x| Ok(..))) and is \
+called as f(x)?. One for an interface of the program is Rule::from_fn(|word, most| word.length() > most): \
+it takes and gives just what from_fn has there, a reference where that has one, and a Result only if \
+that has one. Clone what a `move` closure takes in; it is the same object.
+- equals, hashCode, toString and compareTo of the crate's types go through jvm::Object: a.equals(&b), \
+x.hash_code(), x.to_jstring(), a.compare_to(&b). The rules wrote that impl; it calls the functions you \
+write.
+- The runtime's HashMap and HashSet are walked in the JDK's order. Never use std's collections for \
+Java's, and never sort where Java does not.
+- Output goes through the runtime, never println!, print!, eprintln!, eprint!, dbg! or std::io: \
+System.out.println(x) is jvm::system::out_println(&x), println() is jvm::system::out_println(\"\"), \
+System.err.print(x) is jvm::system::err_print(&x). A Writer keeps its text until flush() or close(): \
+call them where Java does and nowhere else.
+- System.exit(n) is jvm::system::exit(n): it runs no finally and closes nothing. Do not use std::process \
+at all. Do not use the network.
+- Files only through the runtime, no std::fs or std::os::*::fs in any form. A reading constructor is \
+`open` (jvm::FileReader::open(name)?). What makes a file or a folder has a name that begins with rt_: \
+new FileWriter(name) is jvm::FileWriter::rt_open(name)?, with (name, true) \
+jvm::FileWriter::rt_open_with(name, true)?, the same for FileOutputStream, new PrintWriter(name) is \
+jvm::PrintWriter::rt_open(name)?, Files.writeString is jvm::files::rt_write_string(&path, text, &[])?, \
+Files.write rt_write (bytes) or rt_write_lines (lines), Files.newBufferedWriter rt_new_buffered_writer, \
+file.mkdirs() file.rt_mkdirs(). Call one only in a function whose Java code makes that call, only as \
+often, and in no closure but that of jvm::attempt unless Java's call is in a lambda too. No include!, \
+include_str! or include_bytes!.
+- Write every function completely: no todo!() or unimplemented!() (an impossible branch is \
+unreachable!()), and no macro definitions (macro_rules!).
+- Keep the program's behavior, including its quirks; do not add checks, logging or output.
+";
+
 /// The fixed system prompt for the skeleton's source language.
 pub fn system(skeleton: &Skeleton) -> &'static str {
     if skeleton.is_python() {
@@ -312,6 +435,8 @@ pub fn system(skeleton: &Skeleton) -> &'static str {
         SYSTEM_C
     } else if skeleton.is_go() {
         SYSTEM_GO
+    } else if skeleton.is_java() {
+        SYSTEM_JAVA
     } else {
         SYSTEM
     }
@@ -348,6 +473,12 @@ const GO: Words = Words {
     run: "the Go program built with go build and run",
 };
 
+const JAVA: Words = Words {
+    lang: "Java",
+    fence: "java",
+    run: "the Java program compiled with javac and run with java",
+};
+
 fn words(skeleton: &Skeleton) -> &'static Words {
     if skeleton.is_python() {
         &PY
@@ -355,6 +486,8 @@ fn words(skeleton: &Skeleton) -> &'static Words {
         &C
     } else if skeleton.is_go() {
         &GO
+    } else if skeleton.is_java() {
+        &JAVA
     } else {
         &TS
     }
@@ -488,11 +621,24 @@ pub fn runtime_outline_py(hints: &[&str]) -> String {
     out
 }
 
-fn is_public(vis: &syn::Visibility) -> bool {
+/// Signatures (with their documentation) of what a Java program's bodies may
+/// use of the JVM runtime `crate::jvm`: the files with what the program and
+/// the crate's own code name, and what those need ([`runtime_java`]). It is
+/// the same in every prompt of a conversion.
+pub fn runtime_outline_java(skeleton: &Skeleton) -> String {
+    let Some(used) = skeleton.java_used() else {
+        return String::new();
+    };
+    let mut said = skeleton.outline(&Filled::default());
+    said.extend(skeleton.slots.iter().flat_map(|slot| slot.hints.clone()));
+    runtime_java::outline(used, &said)
+}
+
+pub(super) fn is_public(vis: &syn::Visibility) -> bool {
     matches!(vis, syn::Visibility::Public(_))
 }
 
-fn test_only(attrs: &[syn::Attribute]) -> bool {
+pub(super) fn test_only(attrs: &[syn::Attribute]) -> bool {
     attrs
         .iter()
         .any(|a| a.path().is_ident("cfg") && a.meta.to_token_stream().to_string().contains("test"))
@@ -500,7 +646,7 @@ fn test_only(attrs: &[syn::Attribute]) -> bool {
 
 /// `#[derive(...)]` lines: which types are Clone, Debug or PartialEq
 /// matters to code that uses them.
-fn derives(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
+pub(super) fn derives(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
     attrs
         .iter()
         .filter(|a| a.path().is_ident("derive"))
@@ -837,7 +983,7 @@ pub fn runtime_outline(crate_outline: &str, ts_shown: &str, node: NodeUse) -> St
     out
 }
 
-fn doc_lines(attrs: &[syn::Attribute]) -> Vec<String> {
+pub(super) fn doc_lines(attrs: &[syn::Attribute]) -> Vec<String> {
     attrs
         .iter()
         .filter(|a| a.path().is_ident("doc"))
@@ -906,6 +1052,9 @@ fn describe(slot: &Slot, words: &Words) -> String {
         None => "free function".to_string(),
     };
     let what = match slot.kind {
+        // Java: one step of a class's initialization. Its first hint says
+        // which (`jvm_rules::statics`).
+        SlotKind::Constant if words.lang == JAVA.lang => String::new(),
         // Go: a package variable's cell (`init_value_of_x`), its value read
         // on every use, or its state's first value (`go_rules`).
         SlotKind::Constant if words.lang == GO.lang => match slot.name.strip_prefix("init_value_of_") {
@@ -1040,6 +1189,15 @@ fn push_context(
             out.push_str(GO_SCAN);
         }
         out.push_str("The crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
+        out.push_str(&skeleton.outline(filled));
+        out.push_str("```\n\n");
+        return;
+    }
+    if skeleton.is_java() {
+        // The runtime first, as for Go.
+        out.push_str("The part of the runtime module `crate::jvm` (src/jvm.rs and src/jvm/) this program needs, imported in every module as `jvm`:\n\n```rust\n");
+        out.push_str(&runtime_outline_java(skeleton));
+        out.push_str("```\n\nThe crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
         out.push_str(&skeleton.outline(filled));
         out.push_str("```\n\n");
         return;

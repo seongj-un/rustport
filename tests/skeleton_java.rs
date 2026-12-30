@@ -705,6 +705,507 @@ public class Main {
     );
 }
 
+/// Code of the fixed text of the prompts, as it is there, in a program: it
+/// compiles and does what Java does. A constructor, an exception of the
+/// program and one below it, a lambda for an interface of the program, a
+/// shift, and resources of which one fails to open, to close or is null.
+#[test]
+fn the_code_in_the_java_prompt_does_what_java_does() {
+    let made = Made::good(PROMPTED);
+    let system = rustport::fill::prompt::system(&made.skeleton);
+    let told = |code: &str| {
+        assert!(system.contains(code), "the prompt has no {code}");
+        code.to_string()
+    };
+    let throw = told("return Err(e.into())");
+    // `made` and what is between the braces are of each class.
+    let own = told("NotFound::with_super(made, NotFoundFields { .. })");
+    let tab = told("Tab(Rc::new(TabFields { .. }))").replace("..", "name, fails");
+    let stop = own.replace("NotFound", "Stop").replace("..", "code");
+    let gone = told("NotFound::with_super(made)").replace("NotFound", "Gone");
+    let own = own.replace("..", "key");
+    let rule = told("Rule::from_fn(|word, most| word.length() > most)");
+    let shift = told("jvm::shl(a, n)");
+    let suppress = told("e.add_suppressed(&closing)?");
+    // The resource `r`, once `out` is what came of all that follows it.
+    let close = |r: &str| {
+        format!(
+            r#"let closed = jvm::attempt(|| {r}.close());
+match (out, closed) {{
+    (Err(e), Err(closing)) => {{
+        {suppress};
+        Err(e)
+    }}
+    (Ok(_), Err(closing)) => Err(closing),
+    (out, Ok(())) => out,
+}}"#
+        )
+    };
+    let (close_a, close_b) = (close("a"), close("b"));
+    let printed = made.runs(&[
+        (
+            "NotFound::new",
+            &format!("let made = jvm::Throwable::new(\"java.lang.Exception\", jvm::concat!(\"no \", key));\n{own}"),
+        ),
+        (
+            "Gone::new",
+            &format!("let made = NotFound::new(jvm::concat!(key, \"!\"));\n{gone}"),
+        ),
+        (
+            "Stop::new",
+            &format!("let made = jvm::Throwable::new(\"java.lang.RuntimeException\", jvm::concat!(\"stop \", code));\n{stop}"),
+        ),
+        (
+            "Tab::new",
+            &format!(
+                r#"if name.is_empty() {{
+    let e = NotFound::new("name".into());
+    {throw};
+}}
+jvm::system::out_println(&jvm::concat!("open ", name));
+Ok({tab})"#
+            ),
+        ),
+        (
+            "Tab::close",
+            &format!(
+                r#"jvm::system::out_println(&jvm::concat!("close ", self.name));
+if self.fails {{
+    let e = NotFound::new(jvm::concat!("close of ", self.name));
+    {throw};
+}}
+Ok(())"#
+            ),
+        ),
+        (
+            "Main::opened",
+            &format!(
+                r#"let out = jvm::attempt(|| {{
+    let a = Tab::new("a".into(), fails)?;
+    let out = jvm::attempt(|| {{
+        let Some(second) = second else {{
+            jvm::system::out_println("body");
+            return Ok(Some("used".into()));
+        }};
+        let b = Tab::new(second.clone(), fails)?;
+        let out = jvm::attempt(|| {{
+            jvm::system::out_println("body");
+            if body {{
+                let e = NotFound::new("body".into());
+                {throw};
+            }}
+            Ok(Some("used".into()))
+        }});
+        {close_b}
+    }});
+    {close_a}
+}});
+let out = jvm::attempt(|| match out {{
+    Err(e) => match NotFound::catch(&e) {{
+        Some(e) => Ok(e.get_message()),
+        None => Err(e),
+    }},
+    out => out,
+}});
+jvm::system::out_println("finally");
+out.or_throw()"#
+            ),
+        ),
+        (
+            "Main::end",
+            &format!(
+                r#"let a = Tab::new("a".into(), true)?;
+let out = jvm::attempt(|| {{
+    let b = Tab::new("b".into(), true)?;
+    let out: Result<(), _> = jvm::attempt(|| {{
+        let e = Stop::new(3);
+        {throw};
+    }});
+    {close_b}
+}});
+{close_a}"#
+            ),
+        ),
+        (
+            "Main::look",
+            &format!(
+                r#"let out: Result<jvm::JString, _> = jvm::attempt(|| {{
+    if key.is_empty() {{
+        let e = Gone::new("key".into());
+        {throw};
+    }}
+    let e = NotFound::new(key.clone());
+    {throw};
+}});
+let e = match out {{
+    Ok(x) => return x,
+    Err(e) => e,
+}};
+if let Some(e) = Gone::catch(&e) {{
+    return jvm::concat!("gone ", NotFound::from(e).fields.key);
+}}
+let e = NotFound::catch(&e).unwrap();
+jvm::concat!("not found ", e.fields.key, " ", e)"#
+            ),
+        ),
+        (
+            "Tab::to_string",
+            &format!(
+                r#"if self.fails {{
+    let e = Stop::new(7);
+    {throw};
+}}
+Ok(jvm::concat!("tab ", self.name))"#
+            ),
+        ),
+        (
+            "Main::show",
+            r#"match jvm::attempt(|| Ok(jvm::concat!("", tab))) {
+    Ok(shown) => shown,
+    Err(e) => match Stop::catch(&e) {
+        Some(e) => jvm::concat!("stop ", e.fields.code),
+        None => jvm::throw(e),
+    },
+}"#,
+        ),
+        ("Main::shifted", &shift),
+        (
+            "Main::main",
+            &format!(
+                r#"let rule = {rule};
+let step = Step::from_fn(|n| {{
+    if n > 1 {{
+        let e = NotFound::new(jvm::concat!("step ", n));
+        {throw};
+    }}
+    Ok(n.wrapping_add(1))
+}});
+let four = "four".into();
+jvm::system::out_println(&jvm::concat!(rule.ok(&four, 3), " ", rule.ok(&four, 4), " ", Main::shifted(1, 40)));
+let out = jvm::attempt(|| {{
+    jvm::system::out_println(&step.next(1)?);
+    jvm::system::out_println(&step.next(2)?);
+    Ok(())
+}});
+if let Err(e) = out {{
+    let e = NotFound::catch(&e).ok_or(e)?;
+    jvm::system::out_println(&e.get_message());
+}}
+jvm::system::out_println(&jvm::concat!(Main::look(&"".into()), ", ", Main::look(&"x".into())));
+for (second, fails, body) in [(Some("b"), false, false), (Some(""), false, false), (Some("b"), true, false), (Some("b"), true, true), (None, true, false)] {{
+    jvm::system::out_println(&Main::opened(&second.map(jvm::JString::from), fails, body));
+}}
+let (c, d) = (Tab::new("c".into(), false)?, Tab::new("d".into(), true)?);
+jvm::system::out_println(&jvm::concat!(Main::show(&c), ", ", Main::show(&d)));
+Main::end()"#
+            ),
+        ),
+    ]);
+    assert_eq!(printed, PROMPTED_PRINTS);
+}
+
+const PROMPTED: &str = r#"
+public class Main {
+    interface Rule { boolean ok(String word, int most); }
+    interface Step { int next(int n) throws NotFound; }
+    static class NotFound extends Exception {
+        final String key;
+        NotFound(String key) { super("no " + key); this.key = key; }
+    }
+    static class Gone extends NotFound {
+        Gone(String key) { super(key + "!"); }
+    }
+    static class Stop extends RuntimeException {
+        private final int code;
+        Stop(int code) { super("stop " + code); this.code = code; }
+    }
+    static class Tab implements AutoCloseable {
+        private final String name;
+        private final boolean fails;
+        Tab(String name, boolean fails) throws NotFound {
+            if (name.isEmpty()) throw new NotFound("name");
+            System.out.println("open " + name);
+            this.name = name;
+            this.fails = fails;
+        }
+        @Override public void close() throws NotFound {
+            System.out.println("close " + name);
+            if (fails) throw new NotFound("close of " + name);
+        }
+        @Override public String toString() {
+            if (fails) throw new Stop(7);
+            return "tab " + name;
+        }
+    }
+    static String opened(String second, boolean fails, boolean body) {
+        try (Tab a = new Tab("a", fails); Tab b = second == null ? null : new Tab(second, fails)) {
+            System.out.println("body");
+            if (body) throw new NotFound("body");
+            return "used";
+        } catch (NotFound e) {
+            return e.getMessage();
+        } finally {
+            System.out.println("finally");
+        }
+    }
+    static String show(Tab tab) {
+        try {
+            return "" + tab;
+        } catch (Stop e) {
+            return "stop " + e.code;
+        }
+    }
+    static void end() throws NotFound {
+        try (Tab a = new Tab("a", true); Tab b = new Tab("b", true)) {
+            throw new Stop(3);
+        }
+    }
+    static String look(String key) {
+        try {
+            if (key.isEmpty()) throw new Gone("key");
+            assert key.equals("never asked") : "assert ran";
+            throw new NotFound(key);
+        } catch (Gone e) {
+            return "gone " + e.key;
+        } catch (NotFound e) {
+            return "not found " + e.key + " " + e;
+        }
+    }
+    static int shifted(int a, long n) { return a << n; }
+    public static void main(String[] args) throws NotFound {
+        Rule rule = (word, most) -> word.length() > most;
+        Step step = n -> { if (n > 1) throw new NotFound("step " + n); return n + 1; };
+        System.out.println(rule.ok("four", 3) + " " + rule.ok("four", 4) + " " + shifted(1, 40L));
+        try {
+            System.out.println(step.next(1));
+            System.out.println(step.next(2));
+        } catch (NotFound e) {
+            System.out.println(e.getMessage());
+        }
+        System.out.println(look("") + ", " + look("x"));
+        System.out.println(opened("b", false, false));
+        System.out.println(opened("", false, false));
+        System.out.println(opened("b", true, false));
+        System.out.println(opened("b", true, true));
+        System.out.println(opened(null, true, false));
+        System.out.println(show(new Tab("c", false)) + ", " + show(new Tab("d", true)));
+        end();
+    }
+}
+"#;
+
+/// What Java 25 prints, without the lines of the stack.
+const PROMPTED_PRINTS: &str = "\
+true false 256
+2
+no step 2
+gone key!, not found x Main$NotFound: no x
+open a
+open b
+body
+close b
+close a
+finally
+used
+open a
+close a
+finally
+no name
+open a
+open b
+body
+close b
+close a
+finally
+no close of b
+open a
+open b
+body
+close b
+close a
+finally
+no body
+open a
+body
+close a
+finally
+no close of a
+open c
+open d
+tab c, stop 7
+open a
+open b
+close b
+close a
+Exception in thread \"main\" Main$Stop: stop 3
+\tSuppressed: Main$NotFound: no close of b
+\tSuppressed: Main$NotFound: no close of a
+";
+
+/// How the constructor of an exception ends, unless it hands all to another.
+#[test]
+fn a_constructor_of_an_exception_says_what_it_ends_in() {
+    let other = "        Refused() { this(-1); }\n";
+    let made = Made::good(&REFUSED.replace(
+        "    }\n    static class Worse",
+        &format!("{other}    }}\n    static class Worse"),
+    ));
+    assert_eq!(
+        made.told("Refused::new_int"),
+        [
+            "It ends in `Refused::with_super(made, RefusedFields { .. })`, where `made` is what `super(..)` makes: a `jvm::Throwable` of the class \"java.lang.RuntimeException\"."
+        ]
+    );
+    assert_eq!(made.told("Refused::new"), [] as [&str; 0]);
+    assert_eq!(
+        made.told("Worse::new"),
+        [
+            "It ends in `Worse::with_super(made)`, where `made` is what `super(..)` makes: the `Refused` that one of its constructors gives."
+        ]
+    );
+}
+
+/// An answer that gives an exception of the program as a whole value, as for
+/// any other class, would compile and be caught by no `catch` of its class.
+/// Only `with_super` and `catch` make what is in it.
+#[test]
+#[should_panic(expected = "expected `Declared`, found `Throwable`")]
+fn an_exception_made_as_a_whole_value_does_not_compile() {
+    Made::good(REFUSED).runs(&[
+        (
+            "Refused::new",
+            r#"Refused {
+    throwable: jvm::Throwable::new("java.lang.RuntimeException", jvm::concat!("refused ", code)),
+    fields: Rc::new(RefusedFields { code }),
+}"#,
+        ),
+        ("Worse::new", "Worse::with_super(Refused::new(9))"),
+        ("Main::main", ""),
+    ]);
+}
+
+/// The same for one that leaves out the class of the program above it.
+#[test]
+#[should_panic(expected = "expected `Refused`, found `Throwable`")]
+fn an_exception_without_the_class_above_it_does_not_compile() {
+    Made::good(REFUSED).runs(&[
+        (
+            "Refused::new",
+            "let made = jvm::Throwable::new(\"java.lang.RuntimeException\", jvm::concat!(\"refused \", code));\nRefused::with_super(made, RefusedFields { code })",
+        ),
+        (
+            "Worse::new",
+            "Worse::with_super(jvm::Throwable::new(\"java.lang.RuntimeException\", \"refused 9\"))",
+        ),
+        ("Main::main", ""),
+    ]);
+}
+
+const REFUSED: &str = r#"
+public class Main {
+    static class Refused extends RuntimeException {
+        final int code;
+        Refused(int code) { super("refused " + code); this.code = code; }
+    }
+    static class Worse extends Refused {
+        Worse() { super(9); }
+    }
+    public static void main(String[] args) {}
+}
+"#;
+
+/// What makes an `EnumSet`: with nothing in it, with an element twice and
+/// from one constant to itself, and what fails.
+#[test]
+fn the_sets_of_an_enum_are_those_of_java() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    enum Color { RED, GREEN, BLUE, BLACK }
+    static String range(Color from, Color to) {
+        try {
+            return EnumSet.range(from, to).toString();
+        } catch (IllegalArgumentException e) {
+            return e.getMessage();
+        }
+    }
+    static String copy(Collection<Color> from) {
+        try {
+            return EnumSet.copyOf(from).toString();
+        } catch (IllegalArgumentException e) {
+            return e.getMessage();
+        }
+    }
+    public static void main(String[] args) {
+        EnumSet<Color> some = EnumSet.of(Color.BLACK, Color.RED);
+        Set<Color> none = EnumSet.noneOf(Color.class);
+        System.out.println(some + " " + none + none.size() + " " + EnumSet.allOf(Color.class) + EnumSet.of(Color.BLUE));
+        System.out.println(range(Color.GREEN, Color.BLACK) + range(Color.RED, Color.RED) + range(Color.BLUE, Color.RED));
+        System.out.println(copy(List.of(Color.BLUE, Color.RED, Color.BLUE)) + copy(new ArrayList<>()) + copy(none));
+        EnumSet<Color> more = EnumSet.copyOf(some);
+        System.out.println(more.add(Color.GREEN) + " " + more + some + EnumSet.copyOf(EnumSet.noneOf(Color.class)));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::range",
+            r#"match jvm::EnumSet::range(from, to) {
+    Ok(set) => Some(set.to_jstring()),
+    Err(e) => e.get_message(),
+}"#,
+        ),
+        (
+            "Main::copy",
+            r#"match jvm::EnumSet::copy_of(from) {
+    Ok(set) => Some(set.to_jstring()),
+    Err(e) => e.get_message(),
+}"#,
+        ),
+        (
+            "Main::main",
+            r#"let some = jvm::EnumSet::of([Color::Black, Color::Red]);
+let none: jvm::Set<Color> = jvm::EnumSet::none_of();
+jvm::system::out_println(&jvm::concat!(some, " ", none, none.size(), " ", jvm::EnumSet::all_of::<Color>(), jvm::EnumSet::of([Color::Blue])));
+jvm::system::out_println(&jvm::concat!(Main::range(Color::Green, Color::Black), Main::range(Color::Red, Color::Red), Main::range(Color::Blue, Color::Red)));
+let twice = jvm::List::of([Color::Blue, Color::Red, Color::Blue]);
+jvm::system::out_println(&jvm::concat!(Main::copy(&twice.into()), Main::copy(&jvm::ArrayList::new().into()), Main::copy(&none.into())));
+let more = jvm::EnumSet::copy_of(&some).or_throw();
+let empty = jvm::EnumSet::copy_of(&jvm::EnumSet::none_of::<Color>()).or_throw();
+jvm::system::out_println(&jvm::concat!(more.add(Color::Green), " ", more, some, empty));"#,
+        ),
+    ]);
+    assert_eq!(
+        printed,
+        "[RED, BLACK] []0 [RED, GREEN, BLUE, BLACK][BLUE]\n[GREEN, BLUE, BLACK][RED]BLUE > RED\n[RED, BLUE]Collection is empty[]\ntrue [RED, GREEN, BLACK][RED, BLACK][]\n"
+    );
+}
+
+/// The one static method of `EnumSet` that the runtime does not have.
+#[test]
+fn the_other_constants_of_an_enum_stop() {
+    let made = Made::early(
+        r#"
+import java.util.EnumSet;
+public class Main {
+    enum Color { RED, GREEN }
+    public static void main(String[] args) {
+        EnumSet<Color> some = EnumSet.of(Color.RED);
+        System.out.println(EnumSet.complementOf(some));
+    }
+}
+"#,
+    );
+    assert_eq!(
+        made.stops(),
+        [
+            "Main.java:7: standard library function outside the v1 runtime (java.util.EnumSet.complementOf(EnumSet))"
+        ]
+    );
+}
+
 #[test]
 fn an_exception_is_a_throwable_with_the_fields_of_its_classes() {
     let made = Made::good(
@@ -768,11 +1269,12 @@ public class Main {
     );
     made.has(&[
         "pub struct AppErrorFields {\n    pub code: i32,\n}\n",
-        "/// Java class `Main$NotFound`: a `Throwable` of that class or one below it.\n#[derive(Clone)]\npub struct NotFound {\n    throwable: jvm::Throwable,\n    pub fields: Rc<NotFoundFields>,\n}\n",
+        "/// Java class `Main$NotFound`: a `Throwable` of that class or one below it.\n#[derive(Clone)]\npub struct NotFound {\n    throwable: jvm::Declared,\n    pub fields: Rc<NotFoundFields>,\n}\n",
         "    pub const CLASS: &'static str = \"Main$NotFound\";\n",
         "impl From<NotFound> for jvm::Throwable {\n",
         "impl From<NotFound> for AppError {\n",
-        "        e.is_instance(NotFound::CLASS).then_some(())?;\n",
+        "            throwable: e.as_class(NotFound::CLASS)?,\n",
+        "    pub fn with_super(made: AppError, fields: NotFoundFields) -> NotFound {\n",
         // Constructors that only hand on are written by the rules.
         "    pub fn new_string(message: jvm::JString) -> Plain {\n        Plain::with_super(jvm::Throwable::new(\"java.lang.Exception\", message))\n    }\n",
         "        Plain::with_super(jvm::Throwable::new(\"java.lang.Exception\", message).with_cause(cause))\n",
@@ -981,6 +1483,31 @@ for worse in [false, true] {
         ),
     ]);
     assert_eq!(printed, "1:a*1;2:b!*5;3:c*1;\n1:b11b\n2:w!52w!\n");
+}
+
+/// The same for what every object has, when an interface asks for it.
+#[test]
+fn an_exception_answers_for_what_an_interface_has_from_object() {
+    let made = Made::good(
+        r#"
+public class Main {
+    interface Shown { String toString(); int hashCode(); }
+    static class Bad extends RuntimeException implements Shown {
+        Bad(String m) { super(m); }
+    }
+    public static void main(String[] args) {
+        Shown shown = new Bad("a");
+        System.out.println(shown.toString());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[(
+        "Main::main",
+        r#"let shown: Shown = Bad::new("a".into()).into();
+jvm::system::out_println(&shown.to_string());"#,
+    )]);
+    assert_eq!(printed, "Main$Bad: a\n");
 }
 
 /// `implements Maker<String>` where the string can be null: the type argument
@@ -9303,9 +9830,10 @@ public class Main {
 "#,
     );
     let told = "An exception of `java.nio.file` made with `(file, other, reason)` is `jvm::Throwable::for_files(class, file, other, reason)`, with the full name of its class.";
-    assert_eq!(made.told("NoBook::new"), [told]);
-    // Its `super(..)` is `NoBook`.
-    assert_eq!(made.told("NoPage::new"), [] as [&str; 0]);
+    let ends = "It ends in `NoBook::with_super(made, NoBookFields { .. })`, where `made` is what `super(..)` makes: a `jvm::Throwable` of the class \"java.nio.file.NoSuchFileException\".";
+    assert_eq!(made.told("NoBook::new"), [ends, told]);
+    let ends = "It ends in `NoPage::with_super(made, NoPageFields { .. })`, where `made` is what `super(..)` makes: the `NoBook` that one of its constructors gives.";
+    assert_eq!(made.told("NoPage::new"), [ends]);
     assert_eq!(made.told("Main::main"), [told]);
     assert_eq!(made.told("Main::of"), [] as [&str; 0]);
     let built = made.built(&[

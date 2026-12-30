@@ -23,6 +23,7 @@ mod source;
 mod statics;
 mod streams;
 mod types;
+mod used;
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +38,9 @@ use super::{
 use decls::{Decls, Form, Id, MOST_ABOVE};
 use naming::Names;
 use types::Types;
+#[cfg(test)]
+pub(crate) use used::of_each_member;
+pub use used::{Function, Used};
 
 /// How a Java crate starts, and what its `impl` blocks begin with.
 #[derive(Debug, Clone, Default)]
@@ -45,6 +49,8 @@ pub(super) struct JavaEntry {
     pub start: Vec<String>,
     /// `impl<T: jvm::Object> Pair<T>`, by module and type.
     pub heads: BTreeMap<(String, String), String>,
+    /// What the prompts show of the runtime.
+    pub used: Used,
 }
 
 pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
@@ -315,6 +321,7 @@ impl<'p> Gen<'p> {
             java: Some(JavaEntry {
                 start,
                 heads: self.heads,
+                used: used::used(self.program, &self.decls),
             }),
             references: BTreeMap::new(),
             includes: BTreeMap::new(),

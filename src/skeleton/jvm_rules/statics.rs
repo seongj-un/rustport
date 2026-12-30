@@ -287,6 +287,14 @@ impl<'p> Gen<'p> {
                     format!("let value = {call};\n{cell}.with(|x| x.set(value));")
                 }
             });
+            let does = match (&returns, constant) {
+                (None, _) => "runs the `static { .. }` block",
+                (Some(_), true) => "gives the fields of the enum constant",
+                (Some(_), false) => "gives the first value of the static field",
+            };
+            let hint = format!(
+                "It {does}: the code the rules wrote calls it once, at its place in Java's order, and nothing else does."
+            );
             let returns = match (returns, gives) {
                 (Some(ty), true) => format!(" -> Result<{ty}, jvm::Throwable>"),
                 (None, true) => " -> Result<(), jvm::Throwable>".into(),
@@ -302,7 +310,7 @@ impl<'p> Gen<'p> {
                 source: step.snippet.source.clone(),
                 body: body.map(|b| super::block(&b)),
                 file_modes: step.file_modes.clone(),
-                hints: Vec::new(),
+                hints: vec![hint],
             };
             self.put(id, put);
         }

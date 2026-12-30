@@ -283,7 +283,8 @@ pub use string_reader::StringReader;
 pub use string_writer::StringWriter;
 #[allow(unused_imports)]
 pub use throw::{OrThrow, attempt, run_main, throw};
-pub use throwable::Throwable;
+#[allow(unused_imports)]
+pub use throwable::{Declared, Throwable};
 #[allow(unused_imports)]
 pub use tree_map::{ToMap, TreeMap};
 #[allow(unused_imports)]

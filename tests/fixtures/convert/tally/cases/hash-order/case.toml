@@ -1,0 +1,3 @@
+# Names in the order of a HashMap, not in that of the lines or the alphabet.
+args = []
+stdin = "stdin.txt"

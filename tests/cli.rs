@@ -1380,7 +1380,7 @@ fn help_and_version_exit_0() {
     let text = stdout_text(&help);
     for line in [
         "  rustport compare <샘플 폴더> --partial <부분 변환 폴더> [--json] [--target-dir <폴더>]",
-        "  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go] [--model <이름>]",
+        "  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go|java] [--model <이름>]",
         "  rustport convert <프로젝트 폴더> --partial <함수> --out <폴더> [--skeleton-only]",
         "                   [--lang ts|python|c] [--model <이름>]",
         "                   [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]",
@@ -1388,10 +1388,9 @@ fn help_and_version_exit_0() {
         "                            compare --partial과 같은 비교로 확인합니다(케이스가 있는",
         "                            샘플이어야 합니다).",
         "  rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]",
-        "           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가",
+        "           (docs/convert.md). TypeScript, Python, C, Go, Java를 받습니다. 프로젝트가",
         "           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.",
-        "           샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다. Java는",
-        "           --skeleton-only로 뼈대까지만 받습니다(docs/convert-java.md).",
+        "           샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다.",
         "           Kotlin은 아직 받지 않습니다. 샘플의 record와 compare만 됩니다.",
     ] {
         assert!(text.lines().any(|l| l == line), "{line}\n{text}");
@@ -1465,19 +1464,11 @@ fn refuses_a_partial_conversion(lang: &str, files: &[(&str, &str)], function: &s
     }
 }
 
-/// Issues #344 and #345: the model's part of a Java conversion is not here
-/// yet, and Kotlin has only `record` and `compare`. `convert` says so before
-/// it writes anything or asks a model, however it learned the language.
+/// Issue #345: Kotlin has only `record` and `compare`. `convert` says so
+/// before it writes anything or asks a model, however it learned the
+/// language.
 #[test]
-fn convert_refuses_what_it_cannot_do_for_java_and_kotlin_yet() {
-    refuses_to_convert(
-        "java",
-        "Java는 아직 뼈대까지만 변환합니다. 함수의 본문을 모델이 채우는 변환은 준비 중이니 --skeleton-only를 주세요(docs/convert-java.md)",
-        &[],
-        "app/Main.java",
-        "package app;\n\npublic class Main {\n    public static void main(String[] args) {}\n}\n",
-        "java/tabbook",
-    );
+fn convert_refuses_kotlin_yet() {
     refuses_to_convert(
         "kotlin",
         "Kotlin 변환은 아직 지원하지 않습니다. Kotlin 샘플은 record와 compare만 됩니다",

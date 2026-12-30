@@ -33,6 +33,7 @@ rustport 把 Python、TypeScript、C 和 Go 程序转换成 Rust，然后与原�
 
 - **整体转换：** CI 重放 Claude 在 2026 年 12 月给出的回答（`tests/replay/`）。转换后的代码没有经过人工修改。此后规则和提示词有过改动，当前版本下模型转换其他程序的效果尚未测试。
 - **部分转换：** 函数体是人工编写的 Rust（`reference-partial/`）。这些数字说明连接两种语言的代码能正常工作，并不代表模型能写出函数体。
+- **Java：** `convert` 也接受 Java 程序，但只能整体转换。函数体只用手写的答案填写过（`tests/convert_java.rs`），从未用真实模型填写过。`samples/java/tabbook` 仍会停在需要正则表达式的 `split` 上。
 - **由模型填写的部分转换：** 在 Python、TypeScript 和 C 上测试过，但用的都是返回预设答案的假模型（`tests/partial_fill.rs`）。还没有用真实模型填写过部分转换。
 
 尚不支持：
@@ -53,6 +54,7 @@ v1 的目标是：把只使用标准库的小型命令行程序整体转换，�
 | Python | `python3` 3.12 或更高版本 |
 | C | `cc`，以及 `clang-18` 或 `clang` |
 | Go | `go` 1.27 |
+| Java | `java`、`javac` 17 或更高版本 |
 
 - 用真实模型转换时，需要已用 Claude 订阅登录的 `claude` CLI。
 
@@ -138,8 +140,8 @@ target/debug/rustport convert wordcount --out wordcount-rs
 | `compare <示例> --rust <crate>` | 运行 crate，并与保存的结果比较 | 否 |
 | `convert <项目> --out <文件夹>` | 转换整个程序 | 是 |
 | `convert <项目> --out <文件夹> --skeleton-only` | 只写类型和签名 | 否 |
-| `suggest <项目>` | 推荐值得转换的函数（不支持 Go） | 否 |
-| `convert <示例> --partial <函数> --out <文件夹>` | 只转换选定的函数（不支持 Go） | 是 |
+| `suggest <项目>` | 推荐值得转换的函数（不支持 Go 和 Java） | 否 |
+| `convert <示例> --partial <函数> --out <文件夹>` | 只转换选定的函数（不支持 Go 和 Java） | 是 |
 
 退出码：全部通过为 0，结果不同、运行失败或转换未完成为 1，用法错误或沙箱不可用为 2。所有选项见 `rustport --help`。
 
@@ -153,7 +155,7 @@ rustport 会构建并运行模型编写的代码。构建和运行都受 Landloc
 
 文档目前只有韩语版。
 
-- 整体转换：[通用流程、选项、报告和 TypeScript](docs/convert.md)、[Python](docs/convert-python.md)、[C](docs/convert-c.md)、[Go](docs/convert-go.md)
+- 整体转换：[通用流程、选项、报告和 TypeScript](docs/convert.md)、[Python](docs/convert-python.md)、[C](docs/convert-c.md)、[Go](docs/convert-go.md)、[Java](docs/convert-java.md)
 - 部分转换：[通用流程和 Python](docs/partial.md)、[TypeScript](docs/partial-ts.md)、[C](docs/partial-c.md)
 - [示例格式和判定规则](docs/samples.md)
 - [沙箱](docs/sandbox.md)

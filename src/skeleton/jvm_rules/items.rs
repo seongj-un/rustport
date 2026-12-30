@@ -751,6 +751,10 @@ impl<'p> Gen<'p> {
         } else {
             name.clone()
         };
+        let mut hints = super::body::facts(f, self.decls[id].type_params());
+        if self.decls[id].form == Form::Exception && !calls(f, "this") {
+            hints.extend(self.exception_hint(id));
+        }
         let put = Put {
             owner: &owner,
             name: &inner,
@@ -760,7 +764,7 @@ impl<'p> Gen<'p> {
             source: self.constructor_source(id, f),
             body: body.map(|b| super::block(&b)),
             file_modes: self.constructor_writes(id, f),
-            hints: super::body::facts(f, self.decls[id].type_params()),
+            hints,
         };
         self.put(id, put);
         let args = sig.arguments();

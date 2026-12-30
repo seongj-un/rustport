@@ -1,0 +1,3 @@
+# The sums wrap as an int does.
+args = []
+stdin = "stdin.txt"

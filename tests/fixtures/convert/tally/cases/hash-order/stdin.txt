@@ -1,0 +1,5 @@
+pear=3
+fig=2
+apple=1
+pear=-1
+banana=4

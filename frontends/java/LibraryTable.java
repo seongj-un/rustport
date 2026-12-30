@@ -252,7 +252,7 @@ final class LibraryTable {
         add(Object) order ClassCastException
         = java.util.EnumSet
         noneOf(Class) refuses; allOf(Class) refuses; of(*) nonnull refuses; range(Enum,Enum) nonnull refuses IllegalArgumentException
-        copyOf(Collection) refuses IllegalArgumentException
+        copyOf(Collection) refuses IllegalArgumentException; copyOf(EnumSet) refuses
         = java.util.Map
         size(); isEmpty(); get(Object) null hash order; getOrDefault(Object,Object) hash order; containsKey(Object) hash order
         containsValue(Object) equals; put(Object,Object) null changes hash order; putAll(Map) changes hash order

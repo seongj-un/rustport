@@ -33,6 +33,9 @@ mod jvm_rules;
 mod mode_caps;
 pub use json_reads::JsonReads;
 use json_reads::on_a_line;
+#[cfg(test)]
+pub(crate) use jvm_rules::of_each_member as of_each_java_member;
+pub use jvm_rules::{Function as JavaFunction, Used as JavaUsed};
 use types::{ClassField, FirstValue, FunctionForm, RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
@@ -3658,6 +3661,11 @@ impl Skeleton {
     /// Whether the crate is converted from Java.
     pub fn is_java(&self) -> bool {
         self.java.is_some()
+    }
+
+    /// Java: what the program uses of the runtime, for its prompts.
+    pub fn java_used(&self) -> Option<&JavaUsed> {
+        self.java.as_ref().map(|java| &java.used)
     }
 
     /// The runtime files of the crate, by path.

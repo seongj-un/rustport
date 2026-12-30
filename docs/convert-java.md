@@ -1,8 +1,11 @@
 # Java 변환
 
-Java 프로젝트(`src/`의 `.java` 파일, JDK 표준 라이브러리만)를 Rust로 옮깁니다(issue #344). 지금은 뼈대까지만 합니다. 규칙이 타입, 시그니처, 정적 필드와 초기화 순서를 쓰고, 함수 본문은 모두 `todo!()`입니다. 본문을 모델이 채우는 변환은 아직 없어서, `--skeleton-only` 없이 부르면 소스를 읽거나 무엇을 쓰지 않고 사용법 오류(종료 코드 2)로 멈춥니다.
+Java 프로젝트(`src/`의 `.java` 파일, JDK 표준 라이브러리만)를 Rust로 옮깁니다(issue #344). 규칙이 타입, 시그니처, 정적 필드와 초기화 순서를 쓰고, 함수 본문은 모델이 채웁니다.
+
+**실제 모델로는 아직 한 번도 확인하지 않았습니다.** 본문을 채워 끝까지 가는 길은 사람이 손으로 쓴 응답으로만 시험했습니다(아래 "시험"). 모델이 Java를 얼마나 잘 옮기는지는 모릅니다. 부분 변환(`suggest`, `--partial`)은 없습니다.
 
 ```
+target/debug/rustport convert <Java 프로젝트> --out /tmp/app --target-dir target/convert
 target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-only --target-dir target/convert
 ```
 
@@ -11,7 +14,37 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 1. Java 프런트엔드(`frontends/java`)가 소스를 읽어 IR(JSON)을 만듭니다([ir.md](ir.md)의 "Java 필드").
 2. 범위 밖이 하나라도 있으면 멈춥니다(종료 코드 1). 프런트엔드가 적은 것(`unsupported`), 규칙이 뼈대로 쓰지 못하는 것, 런타임에 아직 없는 JDK 멤버를 모두 `파일:줄: 이유: 발췌`로 적습니다. 보고서에서는 파일 작업이 `file_operations_outside_v1`, 나머지가 `java_outside_range`입니다. 다른 언어와 달리 `--skeleton-only`에서도 멈춥니다. 런타임에 없는 것을 쓰는 뼈대는 채울 수 없는데 채울 수 있는 것처럼 보이기 때문입니다.
 3. 뼈대 규칙(`src/skeleton/jvm_rules/`)이 파일마다 Rust 모듈을 씁니다.
-4. 런타임(`src/jvm.rs`, `src/jvm/*.rs`)을 함께 넣고 격리 안에서 `cargo check`합니다. 다른 언어처럼 그 언어의 런타임 파일을 모두 넣습니다. 외부 크레이트는 쓰지 않습니다.
+4. 런타임(`src/jvm.rs`, `src/jvm/*.rs`)을 함께 넣습니다. 다른 언어처럼 그 언어의 런타임 파일을 모두 넣습니다. 외부 크레이트는 쓰지 않습니다. `--skeleton-only`는 여기서 격리 안의 `cargo check`로 끝납니다.
+5. 모델이 모듈마다 본문을 채우고(아래 "모델 채우기"), 빌드 오류와 다른 케이스를 돌려주며 고칩니다. [convert.md](convert.md)의 공통 단계와 같습니다.
+
+샘플 `samples/java/tabbook`은 지금 2단계에서 멈춥니다. 런타임에 `split("\\s+")`(`BookReader.java:52`)가 없습니다.
+
+## 모델 채우기
+
+- 시스템 프롬프트(`src/fill/prompt.rs`의 `SYSTEM_JAVA`)는 뼈대와 런타임이 정한 것을 본문에서 어떻게 쓰는지만 적습니다.
+  - 정수는 넘칩니다: `+`는 `wrapping_add`, `/`는 `jvm::div(a, b)?`. `byte`, `short`, `char`는 먼저 `i32`가 됩니다. 글자의 길이와 자리는 UTF-16 단위입니다.
+  - 예외는 `Err`와 `?`이고, `Result`가 없는 함수에서는 `.or_throw()`입니다. `try`는 언제나 `jvm::attempt(|| ..)`입니다. `Result`가 없는 호출에서 나온 예외도 여기서 잡히기 때문입니다. `catch`는 적힌 순서로 보고, 잡지 않은 것은 그대로 넘깁니다.
+  - `finally`는 `catch`까지 끝난 뒤 한 번 돌고, 거기서 나온 것이 앞의 것을 대신합니다. try-with-resources는 자원마다 `try` 하나로, 앞의 것 안에 다음 것이 들어갑니다. 그래서 다음 것을 열다가 실패해도 앞의 것은 닫습니다. 닫다가 난 예외는 먼저 난 예외에 `add_suppressed`로 붙고, 모두 닫은 뒤에 `catch`와 `finally`로 갑니다.
+  - 정적 초기화는 규칙이 합니다. 본문은 `class_init()`을 부르지 않고, `hello`와 `hello_body`가 있으면 `hello`를 부릅니다.
+  - 출력과 종료, 파일은 런타임으로만 합니다. 파일이나 폴더를 만드는 함수는 이름이 `rt_`로 시작하고, 원본의 그 함수가 부르는 곳에서 부르는 만큼만 부릅니다.
+- 사용자 프롬프트는 런타임 개요, 크레이트 개요, 그 모듈의 Java 소스, 채울 자리의 순서입니다. 런타임 개요는 한 변환에서 언제나 같습니다. 자리마다 그 함수가 끝날 수 있는 예외의 이름을 1,000자까지 적고, 나머지는 개수로 적습니다.
+- 런타임 개요(`src/fill/runtime_java.rs`)는 런타임의 소스에서 읽은 공개 시그니처와 문서입니다. JVM 런타임은 다른 언어의 것보다 커서(전부 약 13만 7천 자) 그 프로그램에 필요한 파일만 보여 줍니다.
+  - 언제나 있는 것: `jvm`의 함수와 매크로, `Object`, `objects`, `JString`, `Throwable`, `attempt`와 `or_throw`
+  - 프로그램이 부르는 JDK 멤버의 함수가 있는 파일, 그 함수의 시그니처에 나오는 타입, 크레이트의 타입과 힌트가 부르는 이름, 그 손잡이가 서 있는 타입(`Stack`이면 `List`)
+  - 보여 주지 않는 파일의 타입을 쓰는 함수는 개요에서도 뺍니다(`Stream`이 없는 프로그램의 `list.stream()`). 그래서 개요에 나오는 런타임의 타입은 모두 그 안에 선언되어 있습니다. 프런트엔드가 받고 런타임에 있는 JDK 멤버 하나하나에 대해, 그것만 쓰는 프로그램의 개요에 그 함수가 있는지 시험합니다.
+  - 런타임 안쪽의 모듈(`tables`, `tree`, `disk` 등), 규칙과 `main.rs`만 부르는 함수는 나오지 않습니다.
+  - 매크로로 쓴 메서드(`List`, `Set`, `Queue`의 공통 메서드)는 풀어서 한 번만 보여 주고, 나머지 타입에는 같다고 한 줄로 적습니다.
+
+프롬프트의 크기(글자 수). 견줄 네 샘플은 녹화된 변환의 것입니다. 가장 큰 프롬프트는 시스템 프롬프트를 뺀 사용자 프롬프트 하나의 크기입니다.
+
+| 프로그램 | 시스템 | 런타임 개요 | 크레이트 개요 | 모듈 | 가장 큰 프롬프트 |
+|---|---|---|---|---|---|
+| `samples/c/wordstat` | 4,520 | 6,084 | 3,412 | 3 | 20,228 |
+| `samples/ts/ledger` | 5,008 | 9,534 | 13,919 | 4 | 30,901 |
+| `samples/python/csvsum` | 5,531 | 33,905 | 4,433 | 3 | 43,627 |
+| `samples/go/invstock` | 6,202 | 34,792 | 6,715 | 3 | 46,766 |
+| `samples/java/tabbook` | 10,036 | 75,830 | 18,628 | 9 | 99,953 |
+| 범위 안의 공개 Java 프로그램 28개 | 10,036 | 19,721~47,076 | 309~13,782 | 1~8 | 26,197~68,429 |
 
 ## 필요한 것
 
@@ -92,7 +125,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - 프로그램의 예외도 `jvm::Throwable`입니다. 클래스마다 그 `Throwable`을 보는 타입이 있습니다. `NotFound::catch(&e)`는 그 클래스나 하위 클래스의 예외일 때만 `Some`이고, `catch` 절의 순서대로 부르면 됩니다.
 - 예외가 선언한 필드는 `Throwable`에 함께 실려 다니고 `e.fields.code`로 읽습니다.
-- 생성자는 `NotFound::with_super(<super(..)로 만든 것>, NotFoundFields { .. })`입니다. 인자를 `super(..)`에 넘기기만 하는 생성자는 규칙이 씁니다.
+- 생성자는 `NotFound::with_super(<super(..)로 만든 것>, NotFoundFields { .. })`입니다. `Throwable`을 담는 칸은 `jvm::Declared`라 `with_super`와 `catch`만 만들 수 있습니다. 구조체를 통째로 만들거나 상위 클래스가 아닌 예외를 넘긴 본문은 컴파일되지 않습니다. 인자를 `super(..)`에 넘기기만 하는 생성자는 규칙이 씁니다.
 
 ### 모델이 채울 자리
 
@@ -169,6 +202,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 
 - Java는 `o instanceof Box<?>`에서 클래스만 보고, Rust는 `Box<String>`과 `Box<Integer>`를 다른 타입으로 봅니다. `Object`에 담긴 제네릭 클래스를 다른 타입 인자로 묻거나 비교하면, 또는 제네릭 클래스가 구현한 인터페이스인지 물으면(`o instanceof Shown`) 거짓이라고 하지 않고 이유를 말하며 멈춥니다. 뼈대가 제네릭 클래스에 적는 `GENERIC`(Java 이름)으로 알아봅니다.
 
+- null에서 필드를 읽거나 메서드를 부르면 Java는 `NullPointerException`에 이유를 적습니다(`Cannot invoke "String.length()" because "<local1>" is null`). 옮긴 프로그램의 예외에는 메시지가 없습니다. `getMessage()`는 null이고, 잡지 않았을 때 오류 출력에는 클래스 이름만 나옵니다. 프로그램이나 JDK가 메시지를 준 것(`Objects.requireNonNull(x, "message")`)은 같습니다.
+
 - 순서가 실행마다 달라지는 스트림에서, 스트림에 준 함수가 부르는 프로그램의 메서드나 변수에 담긴 함수가 출력하거나 값을 바꾸는 것(`Set.of(1, 2).stream().map(this::show).count()`)과, 원소마다 다른 예외를 던지는 것은 알아보지 못합니다. 원본도 실행마다 다르게 출력하는 프로그램이고, 옮긴 프로그램은 언제나 한 순서로 돕니다. 원소의 일부만 보는 `equals`로 `distinct()`를 부른 뒤 나머지를 쓰는 것과, 꺼낸 순서를 기억하는 `LinkedHashMap`(`new LinkedHashMap<>(16, 0.75f, true)`)에서 `get`을 부르는 것도 같습니다.
 
 - 스트림의 크기를 미리 알고 배열에 다 담을 수 없으면(2,147,483,639개부터) Java처럼 원소를 하나도 만들지 않고 던집니다: `sorted()`는 `IllegalArgumentException`, `toArray()`와 `toList()`는 `OutOfMemoryError`. 이보다 적어도 Java는 JVM의 메모리에 다 들어가지 않으면 던지지만, 옮긴 프로그램은 컴퓨터의 메모리를 씁니다.
@@ -204,3 +239,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - `src/skeleton/jvm_rules/`의 단위 시험: 이름 규칙, 리터럴, 원문 읽기, 런타임에 있는지의 판단, 파일과 입력의 JDK 멤버가 어느 런타임 함수로 가는지의 표
 - `src/skeleton/runtime_jvm/`의 단위 시험: JDK 25 출력 대조 표
 - `tests/convert.rs`: 범위 밖이 뼈대 앞에서 멈추는 것과 보고서
+- `tests/convert_java.rs`: 본문을 채워 격리 빌드와 케이스까지 가는 것. 응답(`tests/fixtures/java-bodies/`)은 사람이 손으로 쓴 것이고 실제 모델의 녹화가 아닙니다.
+  - `tabbook`의 아홉 모듈을 채우면 모든 케이스가 Java 25의 기록과 같습니다. `convert`는 이 샘플에서 멈추므로 그 아래의 검증 루프에 바로 넣습니다. `split("\\s+")`는 응답이 손으로 나눕니다.
+  - 작은 프로그램 `tests/fixtures/convert/tally`는 같은 응답을 녹화로 남겨 `convert --replay`로 끝까지 갑니다. 컴파일되지 않는 응답, 출력이 다른 응답, 거절된 응답을 다시 묻는 길도 여기서 봅니다.
+- `tests/fill_java.rs`와 `src/fill/runtime_java.rs`의 단위 시험: 프롬프트와 런타임 개요

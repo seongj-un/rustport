@@ -186,7 +186,7 @@ headSet(Object,boolean) head_set_to; tailSet(Object,boolean) tail_set_from
 subSet(Object,boolean,Object,boolean) sub_set_between
 = java.util.TreeSet | TreeSet<$0> | tree_set collection
 new(Comparator) with_comparator; new(Collection) from
-= java.util.EnumSet | Set<$0> | enum_map
+= java.util.EnumSet | Set<$0> | enum_set
 = java.util.Map | Map<$0, $1> | map
 = java.util.HashMap | Map<$0, $1> | hash_map
 new(int) with_capacity; new(int,float) with_load_factor; new(Map) from
