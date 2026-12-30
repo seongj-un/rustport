@@ -71,6 +71,56 @@ fn the_java_system_prompt_holds_the_rules_of_the_bodies() {
     }
 }
 
+/// With two of one name in a type, the functions that `super` calls say whose
+/// they are, and the text says which is which: the wrong one of an enum would
+/// call itself without end.
+#[test]
+fn the_java_system_prompt_tells_the_supers_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = r#"
+public class Main {
+    interface Shape { default String describe() { return "shape"; } }
+    interface Loud { default String describe() { return "loud"; } }
+    static class Tile implements Shape, Loud {
+        public String describe() { return Shape.super.describe() + Loud.super.describe(); }
+    }
+    static class Wide extends Tile {
+        public String describe() { return "wide " + super.describe(); }
+    }
+    enum Color {
+        RED { public String toString() { return "r" + super.toString(); } },
+        BLUE;
+        public String toString() { return "c" + super.toString(); }
+    }
+    public static void main(String[] args) {
+        System.out.println(new Wide().describe() + Color.RED + Color.BLUE);
+    }
+}
+"#;
+    fs::write(dir.path().join("Main.java"), main).unwrap();
+    let (skeleton, sources) = read(dir.path());
+    let (system, main) = (
+        prompt::system(&skeleton),
+        asked(&skeleton, &sources, "main_java"),
+    );
+    for (java, ty, name) in [
+        ("super.describe() is", "Wide", "super_describe"),
+        ("Shape.super.describe() is", "Tile", "shape_super_describe"),
+        ("super.toString() is", "Color", "enum_super_to_string"),
+        (
+            "in a method of the enum and",
+            "Color",
+            "color_super_to_string",
+        ),
+    ] {
+        assert!(
+            main.contains(&format!("impl {ty} {{ pub fn {name}(&self)")),
+            "{name}\n{main}"
+        );
+        assert!(system.contains(&format!("{java} self.{name}()")), "{name}");
+    }
+}
+
 /// What every module's request has first is the same text, and its own part
 /// comes after: the source, then the functions with what the rules know.
 #[test]

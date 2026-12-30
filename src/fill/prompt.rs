@@ -392,7 +392,10 @@ without fields, where made is the exception that super(..) makes. That is what N
 again.
 - A class or interface with classes below it is an enum of those: .into() makes one from an object of a \
 class below, as_circle() and `match` tell which it is. A method called by its plain name is that of the \
-object's own class, as in Java; super.describe() is self.super_describe(). Overloads have \
+object's own class, as in Java; super.describe() is self.super_describe(). Where a type has two of \
+those, the name says whose: Shape.super.describe() is self.shape_super_describe(), and in an enum Color \
+super.toString() is self.enum_super_to_string() in a method of the enum and \
+self.color_super_to_string() in the body of a constant. Overloads have \
 their parameter types in their names (add_int): take the one Java would call.
 - Lambdas and method references: a closure for the runtime takes values and gives a Result \
 (list.for_each(|x| { ..; Ok(()) })?), a function in a variable is an Rc (Rc::new(move |x| Ok(..))) and is \
