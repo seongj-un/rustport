@@ -1083,10 +1083,15 @@ pub(super) fn argument(name: &str, have: &str, want: &str) -> Result<String, Str
             .and_then(|t| t.strip_suffix('>'))
             .map(str::to_string)
     };
+    // One type, or two names of one type parameter.
+    let is_param = |ty: &str| ty.len() <= 2 && ty.chars().all(char::is_alphanumeric);
+    let same = |have: &str, want: &str| have == want || is_param(have) && is_param(want);
     match (have.strip_prefix('&'), want.strip_prefix('&')) {
         (Some(have), Some(want)) => match (optional(have), optional(want)) {
-            (_, Some(inner)) if inner == have => Ok(format!("&Some({name}.clone())")),
-            (Some(inner), None) if inner == want || want == "jvm::V" => Err(format!(
+            (Some(have), Some(want)) if same(&have, &want) => Ok(name.into()),
+            (None, None) if same(have, want) => Ok(name.into()),
+            (None, Some(inner)) if same(have, &inner) => Ok(format!("&Some({name}.clone())")),
+            (Some(inner), None) if same(&inner, want) || want == "jvm::V" => Err(format!(
                 "a method whose parameter {name} may be null for one whose may not"
             )),
             // Anything is an `Object`.
@@ -1095,17 +1100,10 @@ pub(super) fn argument(name: &str, have: &str, want: &str) -> Result<String, Str
                 Ok(format!("&{name}.as_ref().map(jvm::v)"))
             }
             (None, Some(inner)) if inner == "jvm::V" => Ok(format!("&Some(jvm::v({name}))")),
-            // Two names of one type parameter, or a wider type.
-            _ if have.chars().all(char::is_alphanumeric)
-                && want.chars().all(char::is_alphanumeric)
-                && have.len() <= 2
-                && want.len() <= 2 =>
-            {
-                Ok(name.into())
-            }
             _ if super::types::differ_in_null(have, want) => Err(format!(
                 "a method whose parameter {name} is a {have} for one whose is a {want}"
             )),
+            // A wider type.
             _ => Ok(format!("&{name}.clone().into()")),
         },
         (None, None) => match optional(want) {

@@ -5618,6 +5618,59 @@ public class Main {
     assert_eq!(made.stops(), [maybe]);
 }
 
+/// A method can have a name of its own for the type parameter of the one that
+/// it answers for, also where `null` can come in.
+#[test]
+fn a_null_goes_to_another_name_of_a_type_parameter() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Show { <T> String show(T x); }
+    static class P implements Show {
+        @Override public String show(Object x) { return x == null ? "nil" : "v" + x; }
+    }
+    static class Q implements Show {
+        @Override public <U> String show(U x) { return x == null ? "NIL" : "V" + x; }
+    }
+    static class Base { public <A> String show(A x) { return "B" + x; } }
+    static class Won extends Base implements Show { }
+    static String ask(Show s, Map<String, Integer> map) {
+        return s.show(map.get("k")) + s.show(map.get("j")) + s.show("t");
+    }
+    public static void main(String[] args) {
+        Map<String, Integer> map = new HashMap<>(Map.of("j", 5));
+        System.out.println(ask(new P(), map) + " " + ask(new Q(), map) + " " + ask(new Won(), map));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let map: jvm::Map<jvm::JString, i32> = jvm::HashMap::new();
+map.put("j".into(), 5);
+let ask = |s: Show| Main::ask(&s, &map);
+jvm::system::out_println(&jvm::concat!(ask(P::new().into()), " ", ask(Q::new().into()), " ", ask(Won::new().into())));"#,
+        ),
+        (
+            "Main::ask",
+            r#"jvm::concat!(s.show(&map.get(&"k".into())), s.show(&map.get(&"j".into())), s.show(&Some(jvm::JString::from("t"))))"#,
+        ),
+        (
+            "P::show",
+            r#"if x.is_none() { "nil".into() } else { jvm::concat!("v", x) }"#,
+        ),
+        (
+            "Q::show",
+            r#"if x.is_none() { "NIL".into() } else { jvm::concat!("V", x) }"#,
+        ),
+        ("Base::show", r#"jvm::concat!("B", x)"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "nilv5vt NILV5Vt BnullB5Bt\n");
+}
+
 /// `class Card extends Back implements Ranked`: `Back` has the `compareTo` of
 /// the `Comparable` that only `Card` is, for a `Ranked` that `Back` is not.
 #[test]
