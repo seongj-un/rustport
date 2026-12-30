@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -184,6 +184,93 @@ public class Main {
     // The program has a `Random` of its own, and no map.
     for not in ["random", "map"] {
         assert!(!runtime.contains(&format!("(src/jvm/{not}.rs)")), "{not}");
+    }
+}
+
+/// A place says how to write what its Java code does not show, and the text
+/// before it says to call nothing that is not in the outline.
+#[test]
+fn what_the_places_of_java_call_is_in_the_outline() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = r#"
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.stream.*;
+public class Main {
+    static class Held<T> {
+        final T x;
+        Held(T x) { this.x = x; }
+        boolean has() { return x != null; }
+    }
+    static boolean none(Object o) { return o == null; }
+    static long count(List<String> names, String[] others, int[] more) {
+        Map<Integer, List<String>> by = names.stream().collect(Collectors.groupingBy(String::length));
+        return by.size() + Stream.of(others).count() + IntStream.of(more).sum();
+    }
+    static void save(String name) throws IOException {
+        try (PrintWriter out = new PrintWriter(name)) { out.println("x"); }
+        Files.writeString(Path.of(name), "y");
+    }
+    public static void main(String[] args) throws IOException {
+        System.out.println(count(List.of("a"), args, new int[] {1}) + " " + none(null) + new Held<>("a").has());
+        save(args[0]);
+    }
+}
+"#;
+    fs::write(dir.path().join("Main.java"), main).unwrap();
+    let (skeleton, _) = read(dir.path());
+    let runtime = prompt::runtime_outline_java(&skeleton);
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+    let mut called = BTreeSet::new();
+    for hint in skeleton.slots.iter().flat_map(|s| &s.hints) {
+        for (at, _) in hint.match_indices("jvm::") {
+            let rest = &hint[at..];
+            let end = rest.find(|c| !part(c)).unwrap();
+            if rest[end..].starts_with('(') {
+                called.insert(&rest[..end]);
+            }
+        }
+    }
+    for path in [
+        "jvm::Object::is_null",
+        "jvm::PrintWriter::rt_open",
+        "jvm::arrays::int_stream",
+        "jvm::arrays::stream",
+        "jvm::collectors::grouping_by",
+        "jvm::files::rt_write_string",
+        "jvm::v",
+    ] {
+        assert!(called.contains(path), "{path}: {called:?}");
+    }
+    // In the trait or the methods of the type, or in the file of the module.
+    for path in called {
+        let parts: Vec<&str> = path.split("::").collect();
+        let (of, name) = (parts[parts.len() - 2], parts[parts.len() - 1]);
+        let is_type = of.starts_with(char::is_uppercase);
+        let (heads, end) = match is_type {
+            true => (
+                vec![
+                    format!("pub trait {of}"),
+                    format!("> {of}<"),
+                    format!("impl {of} "),
+                ],
+                "\n}\n",
+            ),
+            false => (
+                vec![
+                    format!("// crate::{of} ("),
+                    format!("// crate::jvm::{of} ("),
+                ],
+                "\n\n",
+            ),
+        };
+        let there = heads.iter().flat_map(|head| runtime.match_indices(head));
+        let mut there = there.map(|(at, _)| runtime[at..].split(end).next().unwrap());
+        let is_there = there.any(|block| {
+            block.contains(&format!("fn {name}(")) || block.contains(&format!("fn {name}<"))
+        });
+        assert!(is_there, "{path}");
     }
 }
 

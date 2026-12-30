@@ -100,8 +100,7 @@ pub trait Object: Clone + 'static {
         None
     }
 
-    /// Whether this is `null`: `None`.
-    #[doc(hidden)]
+    /// Whether this is `null`: `None`, or an `Object` that is.
     fn is_null(&self) -> bool {
         false
     }

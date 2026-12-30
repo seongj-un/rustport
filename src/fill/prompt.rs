@@ -337,7 +337,8 @@ say which name an overload has: call nothing of `jvm` that is not shown.
 Rust char), String jvm::JString (its length and indexes count UTF-16 units), Object jvm::V, T[] \
 jvm::Array<T>. A literal becomes a JString with \"text\".into(), s == \"text\" compares one, and a \
 switch on one is a chain of ifs or match s.to_string().as_str(). 'a' is 'a' as u16.
-- null is None and only an Option can hold it: x == null is x.is_none(), map.get(k) gives an Option. \
+- null is None and only an Option can hold it: x == null is x.is_none(), map.get(k) gives an Option. The \
+one exception is an Object: a jvm::V can be null itself, so there x == null is jvm::Object::is_null(&x). \
 Where Java would use a null as an object, the NullPointerException is \
 jvm::objects::require_non_null(x)?, or \
 jvm::Throwable::without_message(\"java.lang.NullPointerException\").
