@@ -5,9 +5,11 @@ use std::fmt;
 use std::ops::Deref;
 use std::rc::Rc;
 
+use super::collection::Action;
 use super::exceptions::{illegal_argument, stream_closed};
+use super::pipeline::{self, Facts, Pipe, Step};
 use super::reader::Source;
-use super::{JString, Object, Reader, Throwable};
+use super::{JString, Object, Reader, Stream, Throwable};
 
 /// A Java `BufferedReader`: a [`Reader`], whose methods it has too, that
 /// gives lines. Copies are the same one, and take turns.
@@ -85,6 +87,47 @@ impl BufferedReader {
         Ok((!line.is_empty()).then(|| JString::from_units(&line)))
     }
 }
+
+impl BufferedReader {
+    /// `r.lines()`: the lines that `readLine` gives, each read when the
+    /// stream asks for it. `UncheckedIOException` when it cannot be read.
+    pub fn lines(&self) -> Stream<'static, JString> {
+        Stream(Pipe::of(LineByLine(self.clone()), Facts::default()))
+    }
+
+    /// The same as a stream that calls `on_close` when it is closed.
+    pub(super) fn lines_closing(&self, on_close: impl Fn() + 'static) -> Stream<'static, JString> {
+        Stream(Pipe::closing(LineByLine(self.clone()), on_close))
+    }
+}
+
+/// The lines of a reader as a stream takes them.
+struct LineByLine(BufferedReader);
+
+impl pipeline::Source<JString> for LineByLine {
+    fn size(&mut self) -> Option<i64> {
+        None
+    }
+
+    fn all(&mut self, to: &mut Action<'_, JString>) -> Step {
+        while self.one(to)? {}
+        Ok(())
+    }
+
+    fn one(&mut self, to: &mut Action<'_, JString>) -> Result<bool, Throwable> {
+        let line = self.0.read_line().map_err(|e| match e.is_instance(IO) {
+            true => Throwable::from_cause("java.io.UncheckedIOException", e),
+            false => e,
+        })?;
+        let Some(line) = line else {
+            return Ok(false);
+        };
+        to(line)?;
+        Ok(true)
+    }
+}
+
+const IO: &str = "java.io.IOException";
 
 impl Lines {
     /// Whether there is a unit to give, which it reads when there is none.

@@ -214,6 +214,8 @@ reverseOrder() reverse_order@comparator; reverseOrder(Comparator) reversed@compa
 = java.util.Arrays | arrays | arrays
 sort(int[],int,int) sort_range; sort(Object[],int,int) sort_range; sort(Object[],Comparator) sort_with
 fill(int[],int,int,int) fill_range; fill(char[],int,int,char) fill_range
+stream(int[]) int_stream; stream(long[]) long_stream; stream(double[]) double_stream
+stream(int[],int,int) int_stream_range; stream(Object[],int,int) stream_range
 = java.util.Objects | objects | objects
 hash(Object[]) of_values@hash; toString(Object,String) to_string_or; requireNonNull(Object,String) require_non_null_message
 = java.util.Optional | Optional<$0> | optional
@@ -302,6 +304,33 @@ nextInt(int) next_int_below; nextInt(int,int) next_int_in
 * -
 = java.util.function.DoubleToLongFunction | Func1<f64, i64> | function
 * -
+= java.util.stream.Stream | Stream<'static, $0> | stream stages collector
+iterate(Object,Predicate,UnaryOperator) iterate_while; sorted(Comparator) sorted_by
+reduce(BinaryOperator) reduce_all; reduce(Object,BiFunction,BinaryOperator) fold
+= java.util.stream.IntStream | IntStream<'static> | int_stream number_stream stages
+iterate(int,IntPredicate,IntUnaryOperator) iterate_while; reduce(IntBinaryOperator) reduce_all
+= java.util.stream.LongStream | LongStream<'static> | long_stream number_stream stages
+iterate(long,LongPredicate,LongUnaryOperator) iterate_while; reduce(LongBinaryOperator) reduce_all
+= java.util.stream.DoubleStream | DoubleStream<'static> | double_stream number_stream stages
+reduce(DoubleBinaryOperator) reduce_all
+= java.util.stream.Collector | Collector<'static, $0, $2> | collector
+= java.util.stream.Collectors | collectors | collectors
+toMap(Function,Function,BinaryOperator) to_map_merging; toMap(Function,Function,BinaryOperator,Supplier) to_map_in
+groupingBy(Function,Collector) grouping_by_with; groupingBy(Function,Supplier,Collector) grouping_by_in
+partitioningBy(Predicate,Collector) partitioning_by_with
+joining(CharSequence,CharSequence,CharSequence) joining_between; reducing(BinaryOperator) reducing_all
+= java.util.OptionalInt | OptionalInt | optional_int
+getAsInt() -; orElseThrow(Supplier) or_else_throw_with; toString() to_jstring
+= java.util.OptionalLong | OptionalLong | optional_long optional_int
+getAsLong() -; orElseThrow(Supplier) or_else_throw_with; toString() to_jstring
+= java.util.OptionalDouble | OptionalDouble | optional_double optional_int
+getAsDouble() -; orElseThrow(Supplier) or_else_throw_with; toString() to_jstring
+= java.util.IntSummaryStatistics | IntSummaryStatistics | int_summary_statistics
+toString() to_jstring
+= java.util.LongSummaryStatistics | LongSummaryStatistics | long_summary_statistics int_summary_statistics
+toString() to_jstring
+= java.util.DoubleSummaryStatistics | DoubleSummaryStatistics | double_summary_statistics int_summary_statistics
+toString() to_jstring
 = java.io.Serializable | - |
 = java.io.Closeable | - |
 * -
@@ -462,6 +491,21 @@ fn has_type(java: &str) -> bool {
         RUNTIME_JVM
             .iter()
             .any(|(_, text)| defines(text, word, name))
+    }) || row.files.iter().any(|f| in_macro(f, name))
+}
+
+/// Whether a macro makes the type in the file: `optional_number!(OptionalInt,`.
+/// What the call names first is what it makes.
+fn in_macro(name: &str, made: &str) -> bool {
+    file(name).is_some_and(|text| {
+        text.lines()
+            .zip(text.lines().skip(1).chain([""]))
+            .filter_map(|(line, next)| {
+                let (name, rest) = line.split_once("!(")?;
+                let is_name = name.chars().all(|c| c.is_alphanumeric() || c == '_');
+                is_name.then_some(if rest.is_empty() { next.trim() } else { rest })
+            })
+            .any(|given| given.split(',').next() == Some(made))
     })
 }
 
@@ -774,6 +818,7 @@ mod tests {
             "java.lang.Integer.MAX_VALUE",
             "java.lang.Integer.max(int,int)",
             "java.lang.Double.NaN",
+            "java.lang.String.chars()",
             "java.lang.String.valueOf(int)",
             "java.lang.Number.intValue()",
             "java.lang.IllegalStateException.new(String)",
@@ -799,9 +844,9 @@ mod tests {
             "java.lang.Math.sin(double)",
             "java.lang.Math.exp(double)",
             "java.lang.Math.log(double)",
-            "java.lang.String.chars()",
             "java.lang.String.replaceAll(String,String)",
-            "java.util.stream.Stream.map(Function)",
+            "java.util.stream.Stream.parallel()",
+            "java.util.stream.Collectors.teeing(Collector,Collector,BiFunction)",
             "java.lang.IndexOutOfBoundsException.new(int)",
             "nothing",
         ] {
@@ -947,7 +992,7 @@ java.io.StringReader.new(String) string_reader::new
 java.io.BufferedReader.new(Reader) buffered_reader::new
 java.io.BufferedReader.new(Reader,int) buffered_reader::with_size
 java.io.BufferedReader.readLine() buffered_reader::read_line
-java.io.BufferedReader.lines() stops
+java.io.BufferedReader.lines() buffered_reader::lines
 java.io.OutputStream.write(int) output_stream::write
 java.io.OutputStream.write(byte[]) output_stream::write_bytes
 java.io.OutputStream.write(byte[],int,int) output_stream::write_part
@@ -1097,8 +1142,8 @@ java.nio.file.Files.readString(Path,Charset) files::read_string
 java.nio.file.Files.readAllLines(Path) files::read_all_lines
 java.nio.file.Files.readAllLines(Path,Charset) files::read_all_lines
 java.nio.file.Files.readAllBytes(Path) files::read_all_bytes
-java.nio.file.Files.lines(Path) stops
-java.nio.file.Files.lines(Path,Charset) stops
+java.nio.file.Files.lines(Path) files::lines
+java.nio.file.Files.lines(Path,Charset) files::lines
 java.nio.file.Files.newBufferedReader(Path) files::new_buffered_reader
 java.nio.file.Files.newBufferedReader(Path,Charset) files::new_buffered_reader
 java.nio.file.Files.writeString(Path,CharSequence,OpenOption[]) files::rt_write_string
@@ -1143,7 +1188,38 @@ java.nio.file.NotDirectoryException.new(String) throwable::new
         );
         assert_eq!(ty("java.lang.Exception", &[]).unwrap(), "jvm::Throwable");
         assert_eq!(ty("java.util.Scanner", &[]).unwrap(), "jvm::Scanner");
-        for java in ["java.lang.Integer", "java.lang.CharSequence"] {
+        assert_eq!(
+            ty("java.util.stream.Stream", &["i32"]).unwrap(),
+            "jvm::Stream<'static, i32>"
+        );
+        assert_eq!(
+            ty("java.util.stream.LongStream", &[]).unwrap(),
+            "jvm::LongStream<'static>"
+        );
+        // What a collector keeps on the way has no part in it.
+        assert_eq!(
+            ty("java.util.stream.Collector", &["i32", "jvm::V", "bool"]).unwrap(),
+            "jvm::Collector<'static, i32, bool>"
+        );
+        // A macro makes these.
+        for name in [
+            "OptionalInt",
+            "OptionalLong",
+            "OptionalDouble",
+            "IntSummaryStatistics",
+            "LongSummaryStatistics",
+            "DoubleSummaryStatistics",
+        ] {
+            assert_eq!(
+                ty(&format!("java.util.{name}"), &[]).unwrap(),
+                format!("jvm::{name}")
+            );
+        }
+        for java in [
+            "java.lang.Integer",
+            "java.lang.CharSequence",
+            "java.util.stream.Collectors",
+        ] {
             assert_eq!(
                 ty(java, &[]).unwrap_err(),
                 format!("the JVM runtime has no {java}")
@@ -1152,6 +1228,88 @@ java.nio.file.NotDirectoryException.new(String) throwable::new
         assert_eq!(function_arity("java.lang.Runnable"), Some(0));
         assert_eq!(function_arity("java.util.function.IntPredicate"), Some(1));
         assert_eq!(function_arity("java.util.List"), None);
+    }
+
+    #[test]
+    fn a_macro_makes_the_type_that_it_names_first() {
+        assert!(in_macro("optional_int", "OptionalInt"));
+        assert!(in_macro(
+            "double_summary_statistics",
+            "DoubleSummaryStatistics"
+        ));
+        for (file, name) in [
+            ("optional_int", "i32"),
+            ("optional_int", "OptionalLong"),
+            // It makes the stream, and names what the stream gives.
+            ("int_stream", "OptionalInt"),
+            ("no_such_file", "OptionalInt"),
+        ] {
+            assert!(!in_macro(file, name), "{file} {name}");
+        }
+    }
+
+    /// The members of a stream with one name and other arguments: each has a
+    /// function of its own.
+    #[test]
+    fn a_member_of_a_stream_goes_to_the_function_for_its_arguments() {
+        for (member, name) in [
+            ("java.util.Arrays.stream(int[])", "int_stream"),
+            ("java.util.Arrays.stream(long[])", "long_stream"),
+            ("java.util.Arrays.stream(double[])", "double_stream"),
+            ("java.util.Arrays.stream(int[],int,int)", "int_stream_range"),
+            ("java.util.Arrays.stream(Object[],int,int)", "stream_range"),
+            (
+                "java.util.stream.Stream.iterate(Object,Predicate,UnaryOperator)",
+                "iterate_while",
+            ),
+            ("java.util.stream.Stream.sorted(Comparator)", "sorted_by"),
+            (
+                "java.util.stream.Stream.reduce(BinaryOperator)",
+                "reduce_all",
+            ),
+            (
+                "java.util.stream.Stream.reduce(Object,BiFunction,BinaryOperator)",
+                "fold",
+            ),
+            (
+                "java.util.stream.IntStream.reduce(IntBinaryOperator)",
+                "reduce_all",
+            ),
+            (
+                "java.util.stream.Collectors.toMap(Function,Function,BinaryOperator)",
+                "to_map_merging",
+            ),
+            (
+                "java.util.stream.Collectors.groupingBy(Function,Supplier,Collector)",
+                "grouping_by_in",
+            ),
+            (
+                "java.util.stream.Collectors.reducing(BinaryOperator)",
+                "reducing_all",
+            ),
+        ] {
+            let (java, called) = split(member).unwrap();
+            assert_eq!(row(java).unwrap().members.get(called), Some(&name));
+            assert!(has(member), "{member}");
+        }
+        // The rest is found by the name alone.
+        for member in [
+            "java.util.Arrays.stream(Object[])",
+            "java.util.List.stream()",
+            "java.util.Optional.stream()",
+            "java.lang.String.lines()",
+            "java.util.stream.Stream.map(Function)",
+            "java.util.stream.Stream.reduce(Object,BinaryOperator)",
+            "java.util.stream.IntStream.average()",
+            "java.util.stream.DoubleStream.sum()",
+            "java.util.stream.LongStream.rangeClosed(long,long)",
+            "java.util.stream.Collectors.groupingBy(Function)",
+            "java.util.OptionalInt.getAsInt()",
+            "java.util.OptionalDouble.orElse(double)",
+            "java.util.LongSummaryStatistics.getAverage()",
+        ] {
+            assert!(has(member), "{member}");
+        }
     }
 
     /// The runtime itself says which patterns it takes.

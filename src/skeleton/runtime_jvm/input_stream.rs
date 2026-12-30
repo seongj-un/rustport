@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek};
+use std::io::{ErrorKind, Read, Seek, Take};
 use std::os::fd::AsFd;
 use std::rc::Rc;
 
@@ -23,8 +23,8 @@ struct State {
     /// The name a `FileInputStream` was opened with. That one does not read
     /// ahead.
     file: Option<JString>,
-    /// `None` once the stream is closed.
-    from: Option<Box<dyn Supply>>,
+    /// Once the stream is closed, what a read gives then.
+    from: Result<Box<dyn Supply>, Closed>,
     /// What was read ahead, and how much of it is given already.
     ahead: Vec<u8>,
     given: usize,
@@ -34,8 +34,15 @@ struct State {
 
 const AHEAD: usize = 8192;
 
+type Closed = fn() -> Result<usize, Throwable>;
+
 /// Where the bytes come from.
 trait Supply: Read {
+    /// What a read gives after the stream is closed.
+    fn closed(&self) -> Closed {
+        || Err(stream_closed())
+    }
+
     /// Whether there may be more without waiting, after a read.
     fn more(&self) -> bool;
 
@@ -125,6 +132,10 @@ impl Read for Opened {
 }
 
 impl Supply for Opened {
+    fn closed(&self) -> Closed {
+        || Err(Throwable::new("java.io.IOException", "Stream Closed"))
+    }
+
     fn more(&self) -> bool {
         self.0.more()
     }
@@ -133,6 +144,38 @@ impl Supply for Opened {
         let what = self.0.from.metadata().ok()?;
         let place = self.0.from.stream_position();
         what.is_file().then_some((what.len(), place.ok()?))
+    }
+}
+
+/// The first bytes of a file, as `Files.lines` reads them: no more than were
+/// there when it was opened, and it never says that there are more. Where
+/// the file ends before that, this ends for good.
+struct Part(Take<File>);
+
+impl Read for Part {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(to)?;
+        if n == 0 && !to.is_empty() {
+            self.0.set_limit(0);
+        }
+        Ok(n)
+    }
+}
+
+impl Supply for Part {
+    fn closed(&self) -> Closed {
+        match self.0.limit() {
+            // The JDK does not ask the file any more.
+            0 => || Ok(0),
+            _ => || {
+                let class = "java.nio.channels.ClosedChannelException";
+                Err(Throwable::without_message(class))
+            },
+        }
+    }
+
+    fn more(&self) -> bool {
+        false
     }
 }
 
@@ -180,11 +223,10 @@ impl State {
 
     /// Reads into `to` what one call gives, 0 at the end.
     fn read(&mut self, to: &mut [u8]) -> Result<usize, Throwable> {
-        let closed = || match self.file {
-            Some(_) => Throwable::new("java.io.IOException", "Stream Closed"),
-            None => stream_closed(),
+        let from = match &mut self.from {
+            Ok(from) => from,
+            Err(closed) => return closed(),
         };
-        let from = self.from.as_mut().ok_or_else(closed)?;
         loop {
             match from.read(to) {
                 Ok(n) => return Ok(n),
@@ -206,7 +248,7 @@ impl State {
 
     fn more(&self) -> bool {
         let from = self.from.as_ref();
-        from.is_some_and(|from| !self.is_empty() || from.more())
+        from.is_ok_and(|from| !self.is_empty() || from.more())
     }
 }
 
@@ -246,10 +288,15 @@ impl InputStream {
         InputStream::made(Opened(from), Some(name))
     }
 
+    /// The first `length` bytes of a file, for `Files.lines`.
+    pub(super) fn of_part(file: File, length: u64, name: JString) -> InputStream {
+        InputStream::made(Part(file.take(length)), Some(name))
+    }
+
     fn made(from: impl Supply + 'static, file: Option<JString>) -> InputStream {
         InputStream(Rc::new(RefCell::new(State {
             file,
-            from: Some(Box::new(from)),
+            from: Ok(Box::new(from)),
             ahead: Vec::new(),
             given: 0,
             all: false,
@@ -297,12 +344,12 @@ impl InputStream {
     pub(super) fn rest(&self, most: Most) -> Result<Array<i8>, Throwable> {
         let is_known = {
             let state = &mut *self.0.borrow_mut();
-            if state.file.is_some() && state.from.is_none() && !state.all {
+            if state.file.is_some() && state.from.is_err() && !state.all {
                 // The JDK first asks the system how long the file is.
                 return Err(Throwable::new("java.io.IOException", "Bad file descriptor"));
             }
             state.all = true;
-            let from = state.from.as_mut();
+            let from = state.from.as_mut().ok();
             let file = from.and_then(|from| from.length_and_place());
             match (&state.file, file) {
                 (Some(name), Some((length, at))) if length > at => {
@@ -331,7 +378,9 @@ impl InputStream {
     /// `s.close()`. A `Scanner` or a reader that is closed closes it too.
     pub fn close(&self) -> Result<(), Throwable> {
         let state = &mut *self.0.borrow_mut();
-        state.from = None;
+        if let Ok(from) = &state.from {
+            state.from = Err(from.closed());
+        }
         state.ahead.clear();
         state.given = 0;
         Ok(())
@@ -354,7 +403,7 @@ impl InputStream {
             }
             return Ok(());
         }
-        if state.from.is_none() {
+        if state.from.is_err() {
             return Err(stream_closed());
         }
         while *n < to.len() {

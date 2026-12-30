@@ -116,19 +116,13 @@ impl<'p> Gen<'p> {
         }) {
             text.push_str("\n    fn compare_to(&self, other: &Self) -> Option<i32> {\n        self.to_v().compare_to(&other.to_v())\n    }\n");
         }
-        if self.asks(id) {
+        if self.decls[id].asks {
             text.push_str("\n    fn asks(&self) -> bool {\n        self.to_v().asks()\n    }\n");
         }
         text.push_str("}\n");
         self.header(id).push_str(&text);
         self.closed_conversions(id, &variants)?;
         self.narrowing(id)
-    }
-
-    /// Whether an object behind the type can have an `equals` of the program.
-    fn asks(&self, id: Id) -> bool {
-        let mut below = self.decls.below(id).into_iter().chain([id]);
-        below.any(|b| self.special(b, "equals(java.lang.Object)").is_some())
     }
 
     fn closed_call(&self, id: Id, at: (Id, usize), args: &str) -> String {
@@ -706,8 +700,13 @@ impl<'p> Gen<'p> {
             let interface = self.decls.super_interface(id, name)?;
             let there = interface.and_then(|i| self.decls.group_in(i, signature));
             let group = there.unwrap_or(own);
-            // The plain `super` is the superclass and never an interface.
-            let above = interface.or_else(|| self.decls.superclass(id));
+            // The plain `super` is the superclass and never an interface. In
+            // the body of an enum constant it is the enum, which has that code.
+            let class = match self.decls[id].jvm.kind {
+                JvmKind::Enum => Some(id),
+                _ => self.decls.superclass(id),
+            };
+            let above = interface.or(class);
             let code = above.and_then(|a| self.decls.implementation(a, group));
             calls.extend(code.map(|code| (interface, code)));
         }
@@ -791,7 +790,7 @@ impl<'p> Gen<'p> {
         let _ = write!(
             text,
             "\nimpl{bounds} jvm::Object for {name}{plain} {{\n    fn class_name(&self) -> &str {{\n        self.1.class_name()\n    }}\n\n    fn equals(&self, other: &Self) -> bool {{\n        self.1.equals(&other.1)\n    }}\n\n    fn hash_code(&self) -> i32 {{\n        self.1.hash_code()\n    }}\n\n    fn to_jstring(&self) -> jvm::JString {{\n        self.1.to_jstring()\n    }}\n\n    fn compare_to(&self, other: &Self) -> Option<i32> {{\n        self.1.compare_to(&other.1)\n    }}\n\n    fn same(&self, other: &Self) -> bool {{\n        self.1.same(&other.1)\n    }}\n\n    fn to_v(&self) -> jvm::V {{\n        self.1.clone()\n    }}\n{}}}\n",
-            match self.asks(id) {
+            match self.decls[id].asks {
                 true => "\n    fn asks(&self) -> bool {\n        self.1.asks()\n    }\n",
                 false => "",
             }
@@ -1052,11 +1051,17 @@ pub(super) fn argument(name: &str, have: &str, want: &str) -> Result<String, Str
             .map(str::to_string)
     };
     match (have.strip_prefix('&'), want.strip_prefix('&')) {
-        (Some(have), Some(want)) => match optional(want) {
-            Some(inner) if inner == have => Ok(format!("&Some({name}.clone())")),
-            _ if optional(have).as_deref() == Some(want) => Err(format!(
+        (Some(have), Some(want)) => match (optional(have), optional(want)) {
+            (_, Some(inner)) if inner == have => Ok(format!("&Some({name}.clone())")),
+            (Some(inner), None) if inner == want || want == "jvm::V" => Err(format!(
                 "a method whose parameter {name} may be null for one whose may not"
             )),
+            // Anything is an `Object`.
+            (_, None) if want == "jvm::V" => Ok(format!("&jvm::v({name})")),
+            (Some(_), Some(inner)) if inner == "jvm::V" => {
+                Ok(format!("&{name}.as_ref().map(jvm::v)"))
+            }
+            (None, Some(inner)) if inner == "jvm::V" => Ok(format!("&Some(jvm::v({name}))")),
             // Two names of one type parameter, or a wider type.
             _ if have.chars().all(char::is_alphanumeric)
                 && want.chars().all(char::is_alphanumeric)

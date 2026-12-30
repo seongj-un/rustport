@@ -1,4 +1,5 @@
 import com.sun.source.tree.BlockTree;
+import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.ImportTree;
 import com.sun.source.tree.MemberSelectTree;
@@ -149,9 +150,15 @@ final class Items {
     private void snippet(Source.Unit unit, Tree tree) {
         long start = unit.start(tree);
         long end = Math.max(start, unit.end(tree));
+        if (end == start && tree instanceof ClassTree type) {
+            // The class of a file that declares none: the text is that of its members.
+            List<? extends Tree> members = type.getMembers().stream().filter(m -> unit.end(m) > unit.start(m)).toList();
+            start = members.stream().mapToLong(unit::start).min().orElse(start);
+            end = members.stream().mapToLong(unit::end).max().orElse(end);
+        }
         int line = unit.line(start);
         json.key("snippet").open('{').key("span").open('{').field("line", line).field("column", unit.column(start))
-                .field("end_line", end > start ? unit.line(end - 1) : line).close('}').field("source", unit.text(tree)).close('}');
+                .field("end_line", end > start ? unit.line(end - 1) : line).close('}').field("source", unit.text(start, end)).close('}');
     }
 
     private void fields(Project.TypeInfo type) {
@@ -174,13 +181,15 @@ final class Items {
         json.close('}');
     }
 
-    /** The value of a compile-time constant; NaN and the infinities have no JSON and are left out. */
+    /** The value of a compile-time constant; NaN and the infinities have no JSON number and are their names. */
     private void literal(Object value) {
-        if (value == null || value instanceof Double number && !Double.isFinite(number) || value instanceof Float real && !Float.isFinite(real)) {
+        if (value == null) {
             return;
         }
         json.key("literal");
-        if (value instanceof String text) {
+        if (value instanceof Double number && !Double.isFinite(number) || value instanceof Float real && !Float.isFinite(real)) {
+            json.value(value.toString());
+        } else if (value instanceof String text) {
             json.value(text);
         } else if (value instanceof Boolean truth) {
             json.value(truth.booleanValue());

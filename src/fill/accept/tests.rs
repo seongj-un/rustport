@@ -1349,6 +1349,81 @@ fn java_answer(s: &Skeleton, name: &str, body: &str) -> Answer {
     )
 }
 
+/// The skeleton gives a class with type parameters `impl<T: ..> Held<T>`, and
+/// an answer that repeats that head gives the bodies of its slots. The rules
+/// write no such head for `App`, so there it stays an own type of the answer.
+#[test]
+fn a_java_class_with_type_parameters_takes_its_impl_block() {
+    let named = |name: &str| serde_json::json!({"kind": "type_param", "name": name});
+    let method = |name: &str, ty: serde_json::Value, is_static: bool| {
+        serde_json::json!({
+            "function": {
+                "name": name, "exported": true, "type_params": [],
+                "params": [{"name": "x", "ty": ty, "optional": false, "rest": false,
+                            "default": null, "pattern": null, "mutated": false}],
+                "returns": {"kind": "jvm_int", "bits": 32},
+                "generator": false, "is_async": false, "arrow": false, "throws": false,
+                "file_modes": [],
+                "jvm": {"signature": format!("{name}(x)"),
+                        "modifiers": if is_static { vec!["static"] } else { vec![] },
+                        "declared_throws": []},
+                "snippet": {"span": {"line": 2, "column": 1, "end_line": 4},
+                            "source": format!("int {name}(..) {{ return 1; }}")},
+            },
+            "is_static": is_static, "private": false, "mutates_this": false,
+        })
+    };
+    let class = |name: &str, params: &[&str], methods: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "item": "class", "name": name, "exported": true, "type_params": params,
+            "extends": null, "error_chain": [], "fields": [], "constructor": null,
+            "methods": methods,
+            "jvm": {"kind": "class", "binary_name": name, "modifiers": []},
+            "snippet": {"span": {"line": 1, "column": 1, "end_line": 9},
+                        "source": format!("class {name} {{ }}")},
+        })
+    };
+    let int = serde_json::json!({"kind": "jvm_int", "bits": 32});
+    let program = serde_json::json!({
+        "schema_version": 2, "lang": "java", "frontend": "javac 25.0.5.1",
+        "modules": [{"file": "App.java", "imports": [], "statements": [], "items": [
+            class("App", &[], vec![method("plain", int, true)]),
+            class("Held", &["T"], vec![method("count", named("T"), false)]),
+        ]}],
+        "unsupported": [],
+        "main_class": {"name": "App", "file": "App.java"},
+    });
+    let s = skeleton::generate(&Program::from_json(&program.to_string()).unwrap(), "app");
+    let slot = |name: &str| {
+        let end = format!("::{name}");
+        s.slots.iter().find(|slot| slot.id.ends_with(&end)).unwrap()
+    };
+    let ask = |name: &str, head: &str| {
+        let slot = slot(name);
+        let wanted: BTreeSet<String> = [slot.id.clone()].into();
+        let signature = slot.signature.as_deref().unwrap();
+        read(
+            &Ask {
+                skeleton: &s,
+                default_module: slot.id.split("::").next(),
+                wanted: &wanted,
+                require_all: true,
+            },
+            &format!("```rust\n{head} {{\n{signature} {{ 1 }}\n}}\n```\n"),
+        )
+    };
+    let written = s.modules.iter().any(|m| m.header.contains("Held<T"));
+    assert!(written, "the class has its type parameter in the skeleton");
+    for head in ["impl<T: jvm::Object> Held<T>", "impl Held"] {
+        let answer = ask("count", head);
+        assert_eq!(messages(&answer), "", "{head}");
+        assert_eq!(answer.functions.len(), 1, "{head}");
+    }
+    let answer = ask("plain", "impl<T> App<T>");
+    assert_eq!(answer.functions.len(), 0);
+    assert!(!answer.problems.is_empty());
+}
+
 /// Every runtime name with the record it stands for (`docs/convert-java.md`).
 const JAVA_WRITES: &[(&str, &str)] = &[
     (

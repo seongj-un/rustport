@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::entry::{Pair, SetValue, Slot, State};
 use super::exceptions::{illegal_argument, illegal_state, no_such_element};
-use super::map::{Groups, MapOps, View};
+use super::map::{By, Groups, MapOps, Unfilled, View};
 use super::{Entry, Enum, Iterate, Iterator, JString, Map, Object, Throwable, V as Any};
 
 /// Makes a `Map<K, V>` in the order of an enum's constants:
@@ -19,6 +19,7 @@ impl EnumMap {
         Map(Rc::new(EnumTable {
             places: RefCell::new(vec![None; K::values().len()]),
             size: Cell::new(0),
+            unfilled: Unfilled::default(),
         }))
     }
 
@@ -86,22 +87,26 @@ pub(super) fn equal_at<V: Object>(ours: Option<&V>, theirs: Option<&V>) -> bool 
 struct EnumTable<K, V> {
     places: RefCell<Vec<Slot<K, V>>>,
     size: Cell<i32>,
+    unfilled: Unfilled,
 }
 
 impl<K: Enum, V: Object> EnumTable<K, V> {
     /// The first entry from the constant `from` on, and its place.
     fn next_from(&self, from: usize) -> Option<(usize, Rc<Pair<K, V>>)> {
+        self.unfilled.check();
         let places = self.places.borrow();
         let mut rest = places.iter().enumerate().skip(from);
         rest.find_map(|(i, pair)| Some((i, pair.clone().filter(is_there)?)))
     }
 
     fn value_at(&self, at: usize) -> Option<V> {
+        self.unfilled.check();
         let place = self.places.borrow()[at].clone().filter(is_there);
         place.map(|pair| pair.value())
     }
 
     fn take(&self, at: usize) -> Option<V> {
+        self.unfilled.check();
         let place = &mut self.places.borrow_mut()[at];
         let pair = place.as_ref().filter(|pair| is_there(pair))?;
         self.size.set(self.size.get() - 1);
@@ -132,10 +137,12 @@ impl<K: Enum, V: Object> MapOps<K, V> for EnumTable<K, V> {
     }
 
     fn size(&self) -> i32 {
+        self.unfilled.check();
         self.size.get()
     }
 
     fn find(&self, key: &K) -> Option<Rc<Pair<K, V>>> {
+        self.unfilled.check();
         let place = &self.places.borrow()[key.ordinal() as usize];
         place.clone().filter(is_there)
     }
@@ -211,18 +218,23 @@ impl<K: Enum, V: Object> MapOps<K, V> for EnumTable<K, V> {
 
     fn groups(self: Rc<Self>) -> Option<Groups<K, V>> {
         let numbers = EnumMap::new();
+        self.unfilled.start();
         Some(Groups {
             numbers: numbers.clone(),
-            fill: Box::new(move |value| {
+            fill: Box::new(move |_, value| {
+                let mut entries = Vec::new();
                 numbers.for_each(|key, number| {
-                    self.put(key, value(number)?);
+                    entries.push((key, value(number)?));
                     Ok(())
-                })
+                })?;
+                self.unfilled.end();
+                self.put_in_any_order(entries, By::Put);
+                Ok(())
             }),
         })
     }
 
-    fn put_in_any_order(&self, entries: Vec<(K, V)>) -> bool {
+    fn put_in_any_order(&self, entries: Vec<(K, V)>, _by: By) -> bool {
         for (key, value) in entries {
             self.put(key, value);
         }

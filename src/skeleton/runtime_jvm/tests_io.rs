@@ -99,10 +99,17 @@ impl Pipe {
 }
 
 /// `System.in` as such a pipe, and how many parts have come.
-fn pipe(all: impl Into<Vec<u8>>, sizes: &[usize]) -> (InputStream, Rc<Cell<usize>>) {
+pub(super) fn pipe(all: impl Into<Vec<u8>>, sizes: &[usize]) -> (InputStream, Rc<Cell<usize>>) {
     let pipe = Pipe::new(all, sizes);
     let came = pipe.came.clone();
     (for_tests::piped_input(pipe), came)
+}
+
+/// One that breaks at its end.
+pub(super) fn broken_pipe(all: &str, sizes: &[usize]) -> InputStream {
+    let mut pipe = Pipe::new(all, sizes);
+    pipe.fails = true;
+    for_tests::piped_input(pipe)
 }
 
 /// What is out.

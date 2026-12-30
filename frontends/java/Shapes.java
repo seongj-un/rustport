@@ -1,12 +1,14 @@
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 import javax.lang.model.element.Element;
+import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.element.TypeParameterElement;
 import javax.lang.model.type.ArrayType;
@@ -50,6 +52,15 @@ final class Shapes {
         Shape element() {
             return args[0];
         }
+
+        /** How many nodes it has. */
+        int size() {
+            int all = 1;
+            for (Shape arg : args) {
+                all += arg.size();
+            }
+            return all;
+        }
     }
 
     /**
@@ -80,6 +91,7 @@ final class Shapes {
     }
 
     final Graph graph;
+    final SamePlace places;
     private final Project project;
     /** Everything a type parameter stands for anywhere in the program. */
     private final Map<Element, Integer> instances = new HashMap<>();
@@ -90,19 +102,35 @@ final class Shapes {
     /** The arguments of {@code this} in its class, where a type parameter means itself. */
     private final Set<Shape[]> selves = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<TypeElement, List<Shape>> supertypes = new HashMap<>();
+    /** Types that are not above a type of the program: they are looked for on every way up only once. */
+    private final Map<TypeElement, Set<TypeElement>> notAbove = new HashMap<>();
+    /** The types whose supertypes are being read: not all of them are known. */
+    private int reading;
     /** What the types above a class hold by its declaration. */
     private final Map<TypeElement, Integer> written = new HashMap<>();
     private final Map<TypeElement, Map<TypeElement, List<? extends TypeMirror>>> libraryArguments = new HashMap<>();
+    /** The captured types that are being written, each as its bound. */
+    private final List<Element> writing = new ArrayList<>();
     /** Whether a type parameter means itself where the scan is. */
     Predicate<Element> inScope = p -> true;
 
     Shapes(Project project, Graph graph) {
         this.project = project;
         this.graph = graph;
+        this.places = new SamePlace(this, graph);
     }
 
     /** What a wildcard or a captured one allows: its bound. */
     TypeMirror core(TypeMirror type) {
+        return core(type, null);
+    }
+
+    /**
+     * Also notes the captured ones on the way in {@code passed}, and stops at
+     * one that is there: the bound of the {@code ?} in a {@code Range<?>} may
+     * be a {@code Comparable} of itself, which has no end.
+     */
+    TypeMirror core(TypeMirror type, List<Element> passed) {
         for (int i = 0; i < MAX_DEPTH; i++) {
             if (type.getKind() == TypeKind.WILDCARD) {
                 WildcardType wildcard = (WildcardType) type;
@@ -110,6 +138,12 @@ final class Shapes {
                         : wildcard.getSuperBound() != null ? wildcard.getSuperBound() : object();
             } else if (isCaptured(type)) {
                 TypeVariable captured = (TypeVariable) type;
+                if (passed != null) {
+                    if (passed.contains(captured.asElement())) {
+                        return type;
+                    }
+                    passed.add(captured.asElement());
+                }
                 boolean lower = captured.getLowerBound().getKind() != TypeKind.NULL;
                 type = lower ? captured.getLowerBound() : captured.getUpperBound();
             } else {
@@ -123,7 +157,7 @@ final class Shapes {
         return project.named("java.lang.Object").asType();
     }
 
-    private static boolean isCaptured(TypeMirror type) {
+    static boolean isCaptured(TypeMirror type) {
         return type.getKind() == TypeKind.TYPEVAR
                 && ((TypeVariable) type).asElement().getSimpleName().toString().startsWith("<captured");
     }
@@ -144,7 +178,7 @@ final class Shapes {
         TypeMirror core = core(type);
         int node = graph.node();
         if (depth > MAX_DEPTH && core.getKind() != TypeKind.ARRAY) {
-            graph.mark(node, Graph.NULL);
+            graph.mayBeNull(node);
             return new Shape(type, node, NO_ARGS, false);
         }
         switch (core.getKind()) {
@@ -174,6 +208,13 @@ final class Shapes {
                 return new Shape(type, node, NO_ARGS, false);
             }
         }
+    }
+
+    /** A null. */
+    Shape none(TypeMirror type) {
+        Shape none = new Shape(type, graph.node(), NO_ARGS, false);
+        graph.mark(none.node(), Graph.NULL);
+        return none;
     }
 
     /** The node of every value a type parameter stands for. */
@@ -236,6 +277,9 @@ final class Shapes {
                 graph.edge(instance(((TypeVariable) core).asElement()), all);
             }
             show(arg, all);
+            if (project.isProject(env.params().get(i).getGenericElement())) {
+                places.standsFor(arg, env.params().get(i));
+            }
             List<Shape> above = boundsOf(env.params().get(i));
             for (int j = 0; j < above.size(); j++) {
                 fits(arg, above.get(j), env);
@@ -254,6 +298,7 @@ final class Shapes {
             if (stood == null || Env.isAround(env, above.asElement())) {
                 graph.edge(arg.node(), nulls(above.asElement()), Graph.NULL);
             }
+            fitsAll(arg, boundsOf(above.asElement()), env);
             return;
         }
         Shape above = bound.args().length == 0 || element(bound) == null ? null : asSuper(arg, element(bound));
@@ -264,11 +309,21 @@ final class Shapes {
         for (int i = 0; i < Math.min(above.args().length, bound.args().length); i++) {
             Shape wanted = inside(bound.args()[i], env);
             if (compares || wanted.type() instanceof WildcardType wildcard && wildcard.getSuperBound() != null) {
-                // Its values only go in.
-                flow(wanted, above.args()[i]);
+                // Its values only go in, and no code puts them there: they are not in what the place is by its other names.
+                moves(wanted, above.args()[i]);
             } else {
                 unify(wanted, above.args()[i]);
             }
+        }
+    }
+
+    /** {@code T extends Object & List<String>}: what stands for T may have the type of one of them, but U is all of them. */
+    private void fitsAll(Shape arg, List<Shape> bounds, Env env) {
+        while (bounds.size() == 1 && core(bounds.get(0).type()) instanceof TypeVariable above) {
+            bounds = boundsOf(above.asElement());
+        }
+        for (int i = 0; bounds.size() > 1 && i < bounds.size(); i++) {
+            fits(arg, bounds.get(i), env);
         }
     }
 
@@ -280,7 +335,7 @@ final class Shapes {
             return shape.as(type);
         }
         Shape other = fresh(type);
-        graph.mark(other.node(), Graph.NULL);
+        graph.mayBeNull(other.node());
         graph.edge(shape.node(), other.node());
         show(shape, other.node());
         recover(other.args(), null, other.node());
@@ -289,7 +344,7 @@ final class Shapes {
 
     /** A value that may be anything as far as the frontend can tell. */
     Shape unsure(Shape shape) {
-        graph.mark(shape.node(), Graph.NULL);
+        graph.mayBeNull(shape.node());
         for (Shape arg : shape.args()) {
             unsure(arg);
         }
@@ -315,11 +370,12 @@ final class Shapes {
     }
 
     /** All but the type parameters, which the value has arguments for. */
-    private void gather(Shape[] args, List<Integer> all) {
+    private void gather(Shape[] args, int held, List<Integer> all) {
         for (Shape arg : args) {
             if (core(arg.type()).getKind() != TypeKind.TYPEVAR) {
                 all.add(arg.node());
-                gather(arg.args(), all);
+                places.isHiddenIn(arg, held);
+                gather(arg.args(), held, all);
                 if (project.type(element(arg)) != null) {
                     all.add(written(element(arg)));
                 }
@@ -333,6 +389,7 @@ final class Shapes {
             if (named == null || !names(named, arg)) {
                 graph.edge(arg.node(), value, Graph.SHOWN);
                 graph.holds(value, arg.node());
+                places.isHiddenIn(arg, value);
                 show(arg, value);
             }
         }
@@ -342,8 +399,9 @@ final class Shapes {
     private void recover(Shape[] args, Shape named, int value) {
         for (Shape arg : args) {
             if (named == null || !names(named, arg)) {
-                graph.mark(arg.node(), Graph.NULL);
+                graph.mayBeNull(arg.node());
                 graph.held(value, arg.node());
+                places.isFoundIn(arg, value);
                 recover(arg.args(), null, value);
             }
         }
@@ -361,16 +419,21 @@ final class Shapes {
     /** A value of {@code from} goes where {@code to} is expected. */
     void flow(Shape from, Shape to) {
         if (from != null && to != null && from != to) {
-            link(from, to);
-            align(from, to, false);
+            places.puts(from, to);
+            moves(from, to);
         }
     }
 
-    private void link(Shape from, Shape to) {
+    private void moves(Shape from, Shape to) {
         graph.edge(from.node(), to.node());
+        named(from, to);
+        align(from, to, false);
+    }
+
+    private void named(Shape from, Shape to) {
         if (graph.has(from.node(), Graph.OPEN) && core(from.type()) instanceof TypeVariable param && core(to.type()).getKind() != TypeKind.TYPEVAR) {
             // No argument says it where the value goes.
-            graph.edge(instance(param.asElement()), to.node(), Graph.NULL);
+            graph.edge(instance(param.asElement()), to.node(), Graph.NULL | Graph.FIXED | Graph.REFUSES);
         }
     }
 
@@ -389,8 +452,9 @@ final class Shapes {
         if (a == b) {
             return;
         }
-        link(a, b);
-        link(b, a);
+        graph.same(a.node(), b.node());
+        named(a, b);
+        named(b, a);
         align(a, b, true);
     }
 
@@ -408,7 +472,7 @@ final class Shapes {
         TypeMirror wanted = core(to.type());
         if (source.getKind() == TypeKind.ARRAY && wanted.getKind() == TypeKind.ARRAY) {
             unify(from.element(), to.element());
-            putByWider(from.element(), to.element());
+            places.isAlso(from.element(), to.element());
             return;
         }
         if (to.args().length > 0 && element(to) != null) {
@@ -447,13 +511,27 @@ final class Shapes {
         }
     }
 
-    /** A {@code Box<?>[]} is an {@code Object[]} too: what goes in there comes out of it as a {@code Box<?>}. */
-    private void putByWider(Shape own, Shape wider) {
-        TypeElement above = element(wider);
-        if (own.args().length == 0 || above == null || element(own) != null && asSuper(wider, element(own)) != null) {
-            return;
+    /** Whether a value of the one type can be one of the other too. */
+    boolean mayBe(Shape value, Shape place) {
+        TypeMirror type = core(value.type());
+        return type.getKind() == TypeKind.NULL || overlap(project.types.erasure(type), project.types.erasure(core(place.type())));
+    }
+
+    private boolean overlap(TypeMirror a, TypeMirror b) {
+        if (a.getKind().isPrimitive() || b.getKind().isPrimitive()) {
+            return a.getKind() == b.getKind();
         }
-        recover(own.args(), wider.args().length == 0 ? null : asSuper(own, above), wider.node());
+        if (a instanceof ArrayType one && b instanceof ArrayType two) {
+            return overlap(one.getComponentType(), two.getComponentType());
+        }
+        if (project.types.isSubtype(a, b) || project.types.isSubtype(b, a)) {
+            return true;
+        }
+        TypeElement one = Project.element(a);
+        TypeElement two = Project.element(b);
+        // An object can be of both types when a class below the one may name the other.
+        return one != null && two != null && (one.getKind().isInterface() && !two.getModifiers().contains(Modifier.FINAL)
+                || two.getKind().isInterface() && !one.getModifiers().contains(Modifier.FINAL));
     }
 
     private void pair(Shape a, Shape b) {
@@ -484,6 +562,9 @@ final class Shapes {
             Shape[] args = written.stream().map(w -> substitute(w, env)).toArray(Shape[]::new);
             return new Shape(target.asType(), shape.node(), args, false);
         }
+        if (notAbove.getOrDefault(element, Set.of()).contains(target)) {
+            return null;
+        }
         for (Shape above : supertypes(element)) {
             Shape found = asSuper(above, target);
             if (found != null) {
@@ -493,6 +574,9 @@ final class Shapes {
                 }
                 return new Shape(found.type(), shape.node(), args, found.generic());
             }
+        }
+        if (reading == 0) {
+            notAbove.computeIfAbsent(element, e -> new HashSet<>()).add(target);
         }
         return null;
     }
@@ -526,26 +610,28 @@ final class Shapes {
         if (known == null) {
             known = new ArrayList<>();
             supertypes.put(type, known);
+            reading++;
             // Reading Comparable<Row> above Row already asks for it: the edges come when all are read.
             int held = graph.node();
             written.put(type, held);
+            places.isOfClass(held);
             for (TypeMirror above : project.types.directSupertypes(type.asType())) {
                 known.add(fresh(above));
             }
             List<Integer> all = new ArrayList<>();
             for (Shape above : known) {
-                if (!TAKES_ONLY.contains(element(above).getQualifiedName().toString())) {
-                    gather(above.args(), all);
-                }
+                boolean takesOnly = TAKES_ONLY.contains(element(above).getQualifiedName().toString());
+                gather(above.args(), held, takesOnly ? new ArrayList<>() : all);
                 if (project.type(element(above)) != null) {
                     all.add(written(element(above)));
                 }
             }
             all.removeIf(node -> node == Graph.NONE);
             all.forEach(node -> graph.edge(node, held, Graph.SHOWN));
-            if (all.isEmpty()) {
+            if (all.isEmpty() && known.stream().allMatch(above -> above.args().length == 0)) {
                 written.put(type, Graph.NONE);
             }
+            reading--;
         }
         return known;
     }
@@ -639,7 +725,7 @@ final class Shapes {
         // Where no argument in the IR can say that there is a null, the declaration does. The text and the order are of this use.
         int node = graph.node();
         graph.edge(node, declared.node());
-        graph.edge(node, stood.node(), Graph.SHOWN);
+        graph.alsoNamed(node, stood.node());
         return stood.at(node);
     }
 
@@ -690,7 +776,9 @@ final class Shapes {
 
     /** Writes the type as the IR has it, {@code jvm_nullable} where null can be. */
     void write(Json json, Shape shape) {
-        if (shape.type().getKind() == TypeKind.WILDCARD) {
+        if (isInItself(shape.type())) {
+            any(json);
+        } else if (shape.type().getKind() == TypeKind.WILDCARD) {
             wildcard(json, (WildcardType) shape.type(), shape);
         } else if (graph.has(shape.node(), Graph.NULL)) {
             json.open('{').field("kind", "jvm_nullable").key("target");
@@ -706,11 +794,16 @@ final class Shapes {
     }
 
     private void plain(Json json, TypeMirror type, Shape[] args) {
+        if (isInItself(type)) {
+            any(json);
+            return;
+        }
         if (type.getKind() == TypeKind.WILDCARD) {
             wildcard(json, (WildcardType) type, null);
             return;
         }
-        TypeMirror core = core(type);
+        int outside = writing.size();
+        TypeMirror core = core(type, writing);
         json.open('{');
         switch (core.getKind()) {
             case BOOLEAN -> json.field("kind", "boolean");
@@ -736,6 +829,19 @@ final class Shapes {
             case DECLARED -> declared(json, (DeclaredType) core, args);
             default -> json.field("kind", "other").field("text", core.toString());
         }
+        json.close('}');
+        writing.subList(outside, writing.size()).clear();
+    }
+
+    /** The {@code Comparable} that is the bound of a captured type is one of that type again, without an end. */
+    private boolean isInItself(TypeMirror type) {
+        return !writing.isEmpty() && isCaptured(core(type, new ArrayList<>(writing)));
+    }
+
+    /** {@code ?} */
+    private static void any(Json json) {
+        json.open('{').field("kind", "jvm_wildcard").field("bound", "none").key("target");
+        json.nothing();
         json.close('}');
     }
 

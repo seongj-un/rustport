@@ -489,35 +489,7 @@ fn is_constant(field: &ClassField) -> bool {
 pub(super) fn constant(ty: &Type, field: &ClassField) -> Result<(String, String), String> {
     let known = |ty: &str, value: String| Ok((ty.to_string(), value));
     let missing = || format!("the value of the constant {}", field.name);
-    let Some(value) = &field.literal else {
-        let text = field
-            .initializer
-            .as_deref()
-            .unwrap_or_default()
-            .replace(char::is_whitespace, "");
-        let bits = match ty {
-            Type::JvmFloat { bits } => *bits,
-            _ => return Err(missing()),
-        };
-        let name = match text.as_str() {
-            "Double.NaN" | "Float.NaN" | "0.0/0.0" | "0.0/0" | "0/0.0" | "0.0f/0.0f" => "NAN",
-            "Double.POSITIVE_INFINITY"
-            | "Float.POSITIVE_INFINITY"
-            | "1.0/0.0"
-            | "1/0.0"
-            | "1.0/0"
-            | "1.0f/0.0f" => "INFINITY",
-            "Double.NEGATIVE_INFINITY"
-            | "Float.NEGATIVE_INFINITY"
-            | "-1.0/0.0"
-            | "-1/0.0"
-            | "-1.0/0"
-            | "-1.0f/0.0f" => "NEG_INFINITY",
-            _ => return Err(missing()),
-        };
-        return known(&format!("f{bits}"), format!("f{bits}::{name}"));
-    };
-    match (ty, value) {
+    match (ty, field.literal.as_ref().ok_or_else(missing)?) {
         (Type::JvmInt { bits }, Value::Number(n)) if n.is_i64() => {
             known(&format!("i{bits}"), n.to_string())
         }
@@ -529,6 +501,15 @@ pub(super) fn constant(ty: &Type, field: &ClassField) -> Result<(String, String)
             "f32",
             format!("{:?}", n.as_f64().ok_or_else(missing)? as f32),
         ),
+        (Type::JvmFloat { bits }, Value::String(name)) => {
+            let name = match name.as_str() {
+                "NaN" => "NAN",
+                "Infinity" => "INFINITY",
+                "-Infinity" => "NEG_INFINITY",
+                _ => return Err(missing()),
+            };
+            known(&format!("f{bits}"), format!("f{bits}::{name}"))
+        }
         (Type::Boolean, Value::Bool(b)) => known("bool", b.to_string()),
         (Type::String, Value::String(text)) => known("&'static str", format!("{text:?}")),
         _ => Err(missing()),

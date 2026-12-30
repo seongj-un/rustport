@@ -258,6 +258,47 @@ public class JvmCollectors extends JvmStreams {
                 + s.get().sorted().collect(Collectors.toList()) + e.get().collect(Collectors.toMap(x -> x.getKey(), x -> x.getValue(), (a, b) -> a, TreeMap::new)) + e.get().sorted(Map.Entry.comparingByKey()).collect(Collectors.toMap(x -> x.getKey(), x -> x.getValue(), (a, b) -> a, LinkedHashMap::new))
                 + e.get().map(x -> x.getKey()).sorted().collect(Collectors.joining(",")) + e.get().collect(Collectors.toUnmodifiableMap(x -> x.getValue(), x -> x.getKey())).get(2);
         });
+        all.put("maps that were emptied", () -> {
+            StringBuilder b = new StringBuilder();
+            for (Supplier<Map<Integer, Long>> make : List.<Supplier<Map<Integer, Long>>>of(HashMap::new, LinkedHashMap::new, TreeMap::new)) {
+                Map<Integer, Long> m = make.get();
+                for (int i = 0; i < 5; i++) m.put(100 + i, 0L);
+                for (int i = 0; i < 5; i++) m.remove(100 + i);
+                List.of(0, 1, 2).stream().collect(Collectors.groupingBy(x -> x, () -> m, Collectors.counting()));
+                for (int i = 0; i < 6; i++) {
+                    m.put(1000 + i, 7L);
+                    b.append(m.size()).append(m.get(i)).append(m.get(1000 + i)).append(' ');
+                }
+                m.remove(1);
+                b.append(m);
+            }
+            return b.toString();
+        });
+        all.put("as many keys as a table takes, and more", () -> {
+            StringBuilder b = new StringBuilder();
+            for (int n : new int[] {12, 13, 14, 24, 25, 26}) {
+                // The last one is in the first bin of the table that the JDK has then.
+                Set<Integer> s = Set.of(IntStream.range(1, n + 1).mapToObj(x -> x < n ? x : n < 14 ? 16 : n < 26 ? 32 : 64).toArray(Integer[]::new));
+                Map<Integer, Long> m = s.stream().collect(Collectors.groupingBy(x -> x, Collectors.counting()));
+                b.append(m).append(s.stream().collect(Collectors.toMap(x -> x, x -> 1, Integer::sum))).append(s.stream().collect(Collectors.toMap(x -> x, x -> 1))).append(s.stream().collect(Collectors.toSet()));
+                m.put(64, 0L);
+                b.append(m).append(s.stream().collect(Collectors.groupingBy(x -> x, () -> new HashMap<>(1), Collectors.counting())));
+            }
+            for (int n : new int[] {12, 14, 24, 26}) b.append(Set.of(IntStream.range(0, n * 2).boxed().toArray(Integer[]::new)).stream().collect(Collectors.groupingBy(x -> x % n, Collectors.counting())));
+            return b.toString();
+        });
+        all.put("streams inside without an order", () -> {
+            Function<Integer, Stream<Integer>> two = x -> Set.of(x, x + 6).stream();
+            List<Integer> l = List.of(0, 1, 2, 3, 4, 5), more = List.of(16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+            return "" + l.stream().collect(Collectors.groupingBy(x -> 5 - x % 3, LinkedHashMap::new, Collectors.flatMapping(two, Collectors.counting()))) + l.stream().collect(Collectors.groupingBy(x -> x % 2, LinkedHashMap::new, Collectors.flatMapping(two, Collectors.toSet())))
+                + more.stream().collect(Collectors.groupingBy(x -> x, Collectors.flatMapping(two, Collectors.counting()))) + l.stream().collect(Collectors.partitioningBy(x -> x > 3, Collectors.groupingBy(x -> x * 16, Collectors.flatMapping(two, Collectors.summingInt(x -> x)))));
+        });
+        all.put("keys that show no order", () -> {
+            Supplier<Stream<Integer>> s = () -> Set.of(1, 2, 3).stream();
+            return "" + s.get().filter(x -> x > 2).collect(Collectors.toMap(x -> x, x -> 1, (x, y) -> x, LinkedHashMap::new)) + s.get().collect(Collectors.groupingBy(x -> 7, LinkedHashMap::new, Collectors.counting())) + s.get().map(x -> 5).collect(Collectors.toCollection(LinkedHashSet::new))
+                + s.get().collect(Collectors.toMap(x -> x, x -> 1, (x, y) -> x, () -> new TreeMap<>(Comparator.<Integer>reverseOrder()))) + s.get().collect(Collectors.groupingBy(x -> x, () -> new TreeMap<>(Comparator.<Integer>reverseOrder()), Collectors.counting())) + s.get().collect(Collectors.toCollection(() -> new TreeSet<>(Comparator.<Integer>reverseOrder())))
+                + s.get().collect(Collectors.groupingBy(x -> x > 1 ? Small.ONE : Small.TWO, TreeMap::new, Collectors.counting())) + s.get().collect(Collectors.groupingBy(x -> x > 1 ? Small.ONE : Small.TWO, () -> new EnumMap<>(Small.class), Collectors.counting()));
+        });
         for (Map.Entry<String, Call> e : all.entrySet()) kase(e.getKey(), () -> logged(e.getValue()));
     }
 

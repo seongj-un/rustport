@@ -21,6 +21,7 @@ mod library;
 mod naming;
 mod source;
 mod statics;
+mod streams;
 mod types;
 mod used;
 
@@ -100,6 +101,8 @@ struct Gen<'p> {
     slots: BTreeSet<String>,
     /// By type: [`Gen::needs_init`], once it has been asked.
     inits: Vec<OnceCell<bool>>,
+    /// [`calls::has_objects`].
+    has_objects: bool,
     stops: Vec<ir::Unsupported>,
 }
 
@@ -176,6 +179,7 @@ impl<'p> Gen<'p> {
             cell_names: BTreeMap::new(),
             functions: BTreeMap::new(),
             slots: BTreeSet::new(),
+            has_objects: calls::has_objects(program),
             stops: Vec::new(),
         }
     }
@@ -226,8 +230,9 @@ impl<'p> Gen<'p> {
             Some(ir::Type::Runtime { name, .. }) => Some(name.as_str()),
             _ => None,
         };
-        let facts = calls::facts(self.program, &put.source, above);
+        let facts = calls::facts(self.program, self.has_objects, &put.source, above);
         put.hints.extend(facts);
+        put.hints.extend(streams::facts(self.program, &put.source));
         let module = self.names.module(&self.decls, id).to_string();
         let slot = Slot {
             id: format!("{module}::{}::{}", put.owner, put.name),
