@@ -6,24 +6,23 @@
 //! reads U+FFFD. `newBufferedReader` and the functions like it take no
 //! `Charset`: it could only be UTF-8.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 
-use super::StandardOpenOption::{self, *};
-use super::exceptions::{illegal_argument, io_error, system_text};
+use super::exceptions::{io_error, system_text};
 use super::input_stream::Most;
 use super::output_stream_writer::both;
 use super::{
     Array, ArrayList, BufferedReader, BufferedWriter, FileOutputStream, InputStream,
-    InputStreamReader, JString, List, Object, OutputStreamWriter, Path, Throwable, Value, attempt,
-    disk, utf8,
+    InputStreamReader, JString, List, Object, OutputStreamWriter, Path, StandardOpenOption,
+    Throwable, Value, attempt, disk, utf8,
 };
 
 const ACCESS_DENIED: i32 = 13;
 /// A link that leads to itself.
 const LOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
 
-fn failed(path: &Path, e: &io::Error) -> Throwable {
+pub(super) fn failed(path: &Path, e: &io::Error) -> Throwable {
     let more = " or unable to access attributes of symbolic link";
     let (kind, reason) = match e.kind() {
         ErrorKind::NotFound => ("NoSuchFile", None),
@@ -37,7 +36,7 @@ fn failed(path: &Path, e: &io::Error) -> Throwable {
 }
 
 /// The path for the system: the empty one is the current folder.
-fn place(path: &Path) -> String {
+pub(super) fn place(path: &Path) -> String {
     match path.to_jstring() {
         path if path.is_empty() => ".".to_string(),
         path => path.to_string(),
@@ -133,69 +132,40 @@ pub fn new_buffered_reader(path: &Path) -> Result<BufferedReader, Throwable> {
     Ok(BufferedReader::new(from))
 }
 
-/// Opens a file as the options say: `IllegalArgumentException` for two that
-/// do not go together.
-fn open_to_write(path: &Path, options: &[StandardOpenOption]) -> Result<fs::File, Throwable> {
-    let options = match options {
-        [] => &[Create, TruncateExisting],
-        some => some,
-    };
-    let has = |option| options.contains(&option);
-    if has(Read) {
-        return Err(illegal_argument("READ not allowed"));
-    }
-    if has(Append) && has(TruncateExisting) {
-        let message = "APPEND + TRUNCATE_EXISTING not allowed";
-        return Err(illegal_argument(message));
-    }
-    let mut open = OpenOptions::new();
-    open.write(true)
-        .append(has(Append))
-        .truncate(has(TruncateExisting))
-        .create(has(Create))
-        .create_new(has(CreateNew));
-    let file = disk::open(place(path).as_ref(), &open, has(Create) || has(CreateNew))?;
-    file.map_err(|e| failed(path, &e))
-}
-
-/// `Files.write(path, bytes, options...)`: `files::write(&path, &bytes,
+/// `Files.write(path, bytes, options...)`: `files::rt_write(&path, &bytes,
 /// &[])?`, or `&[StandardOpenOption::Append]` for an option.
-pub fn write(
+pub fn rt_write(
     path: &Path,
     bytes: &Array<i8>,
     options: &[StandardOpenOption],
 ) -> Result<Path, Throwable> {
     let bytes: Vec<u8> = bytes.to_vec().iter().map(|b| *b as u8).collect();
-    write_whole(path, &bytes, options)
+    fill(path, disk::rt_open_path(path, options)?, &bytes)
 }
 
-fn write_whole(
-    path: &Path,
-    bytes: &[u8],
-    options: &[StandardOpenOption],
-) -> Result<Path, Throwable> {
-    let written = open_to_write(path, options)?.write_all(bytes);
-    written.map_err(|e| io_error(&e))?;
+fn fill(path: &Path, mut opened: fs::File, bytes: &[u8]) -> Result<Path, Throwable> {
+    opened.write_all(bytes).map_err(|e| io_error(&e))?;
     Ok(path.clone())
 }
 
-/// `Files.writeString(path, text, options...)`, as [`write`].
-pub fn write_string(
+/// `Files.writeString(path, text, options...)`, as [`rt_write`].
+pub fn rt_write_string(
     path: &Path,
     text: impl Into<JString>,
     options: &[StandardOpenOption],
 ) -> Result<Path, Throwable> {
-    write_whole(path, &utf8::bytes(&text.into().units())?, options)
+    let bytes = utf8::bytes(&text.into().units())?;
+    fill(path, disk::rt_open_path(path, options)?, &bytes)
 }
 
 /// `Files.write(path, lines, options...)` for a collection or another
 /// `Iterable` of texts, each of which gets a newline.
-pub fn write_lines<T: Value>(
+pub fn rt_write_lines<T: Value>(
     path: &Path,
     lines: impl IntoIterator<Item = T>,
     options: &[StandardOpenOption],
 ) -> Result<Path, Throwable> {
-    let to = new_buffered_writer(path, options)?;
+    let to = rt_new_buffered_writer(path, options)?;
     let written = attempt(|| {
         for line in lines {
             to.append(&line)?;
@@ -207,26 +177,26 @@ pub fn write_lines<T: Value>(
     Ok(path.clone())
 }
 
-/// `Files.newBufferedWriter(path, options...)`, as [`write`].
-pub fn new_buffered_writer(
+/// `Files.newBufferedWriter(path, options...)`, as [`rt_write`].
+pub fn rt_new_buffered_writer(
     path: &Path,
     options: &[StandardOpenOption],
 ) -> Result<BufferedWriter, Throwable> {
-    let to = FileOutputStream::over(open_to_write(path, options)?);
+    let to = FileOutputStream::over(disk::rt_open_path(path, options)?);
     let to = OutputStreamWriter::made(to, "java.io.OutputStreamWriter", true);
     Ok(BufferedWriter::new(to))
 }
 
 /// `Files.createFile(path)`: `FileAlreadyExistsException` when there is one.
-pub fn create_file(path: &Path) -> Result<Path, Throwable> {
-    open_to_write(path, &[CreateNew])?;
+pub fn rt_create_file(path: &Path) -> Result<Path, Throwable> {
+    disk::rt_open_path(path, &[StandardOpenOption::CreateNew])?;
     Ok(path.clone())
 }
 
 /// `Files.createDirectory(path)`: `FileAlreadyExistsException` when there is
 /// one.
-pub fn create_directory(path: &Path) -> Result<Path, Throwable> {
-    match disk::make_folder(place(path).as_ref())? {
+pub fn rt_create_directory(path: &Path) -> Result<Path, Throwable> {
+    match disk::rt_mkdir(place(path).as_ref())? {
         Ok(()) => Ok(path.clone()),
         Err(e) => Err(failed(path, &e)),
     }
@@ -234,9 +204,9 @@ pub fn create_directory(path: &Path) -> Result<Path, Throwable> {
 
 /// `Files.createDirectories(path)`: the folder and those above it that are
 /// not there; one that is there is fine.
-pub fn create_directories(path: &Path) -> Result<Path, Throwable> {
+pub fn rt_create_directories(path: &Path) -> Result<Path, Throwable> {
     let make = |folder: &Path| {
-        Ok::<_, Throwable>(match disk::make_folder(place(folder).as_ref())? {
+        Ok::<_, Throwable>(match disk::rt_mkdir(place(folder).as_ref())? {
             Err(e) if e.kind() != ErrorKind::AlreadyExists || !is_directory(folder) => Err(e),
             _ => Ok(()),
         })

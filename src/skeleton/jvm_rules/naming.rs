@@ -318,9 +318,9 @@ fn stands_for(decls: &Decls, id: Id) -> String {
 fn method(java: &str, overloaded: Option<&&str>) -> String {
     let types = overloaded.map(|s| suffix(s)).unwrap_or_default();
     let name = if types.is_empty() {
-        names::value(names::snake(java))
+        value(java)
     } else {
-        format!("{}{types}", names::snake_plain(java))
+        apart(format!("{}{types}", names::snake_plain(java)))
     };
     if OWN_METHODS.contains(&name.as_str()) {
         format!("{name}_")
@@ -348,7 +348,17 @@ fn suffix(signature: &str) -> String {
 
 /// The field, parameter or static member `java` in Rust.
 pub(super) fn value(java: &str) -> String {
-    names::value(names::snake(java))
+    apart(names::value(names::snake(java)))
+}
+
+/// Not a name of the runtime's functions that change files, which start with
+/// `rt_` and which a function that changes none may not have: `rtWrite` for a
+/// `String` is `n_rt_write_string`.
+pub(super) fn apart(name: String) -> String {
+    match name.starts_with("rt_") {
+        true => format!("n_{}", name.trim_end_matches('_')),
+        false => name,
+    }
 }
 
 /// One module for each file, named by its path without the folders that all
@@ -375,7 +385,7 @@ fn modules(program: &Program) -> BTreeMap<String, String> {
     for module in &program.modules {
         let path = module.file[skipped..].trim_end_matches(".java");
         let mut name = names::module(path);
-        let reserved = RESERVED_MODULES.contains(&name.as_str());
+        let reserved = RESERVED_MODULES.contains(&name.as_str()) || name.starts_with("rt_");
         if reserved || !names::is_plain_ident(&name) {
             name.push_str("_java");
         }
@@ -439,6 +449,32 @@ mod tests {
         }
         // The types make another name of it.
         assert_eq!(method("match", Some(&"match(int)")), "match_int");
+    }
+
+    /// `rtWrite(String)` would be `rt_write_string`, which changes files.
+    #[test]
+    fn no_name_starts_as_the_functions_that_change_files_do() {
+        for (java, signature, rust) in [
+            ("rtOpen", None, "n_rt_open"),
+            ("rt_mkdir", None, "n_rt_mkdir"),
+            (
+                "rtWrite",
+                Some("rtWrite(java.lang.String)"),
+                "n_rt_write_string",
+            ),
+            (
+                "rtOpen",
+                Some("rtOpen(java.nio.file.Path)"),
+                "n_rt_open_path",
+            ),
+            ("rt", None, "rt"),
+            ("rt", Some("rt(int)"), "n_rt_int"),
+            ("start", Some("start(int)"), "start_int"),
+        ] {
+            assert_eq!(method(java, signature.as_ref()), rust, "{java}");
+        }
+        assert_eq!(value("rtLevel"), "n_rt_level");
+        assert_eq!(value("art_"), "art");
     }
 
     /// An `Option` has the methods of the trait `Object` too: with a name of

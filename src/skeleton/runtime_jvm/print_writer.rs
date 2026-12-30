@@ -131,8 +131,8 @@ impl PrintWriter {
 
     /// `new PrintWriter(name)` for a string or a `File`. It makes the file,
     /// or empties it; `FileNotFoundException` when it cannot.
-    pub fn open(name: impl FileName) -> Result<PrintWriter, Throwable> {
-        let to = OutputStreamWriter::new(FileOutputStream::open(name)?);
+    pub fn rt_open(name: impl FileName) -> Result<PrintWriter, Throwable> {
+        let to = OutputStreamWriter::new(FileOutputStream::rt_open(name)?);
         Ok(PrintWriter::new(BufferedWriter::new(to)))
     }
 
