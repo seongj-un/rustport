@@ -520,10 +520,12 @@ impl Reader<'_> {
         let mut of = Vec::new();
         idents(imp.self_ty.to_token_stream(), &mut of);
         of.retain(|n| n != "super");
-        let own = |n: &String| (self.visible)(n) && !UNLISTED.contains(&n.as_str());
+        let listed = |n: &&String| !UNLISTED.contains(&n.as_str());
+        let own = |n: &String| (self.visible)(n) && listed(&n);
         let own = of.first().is_none_or(own);
         // `collect` of a `Stream` is written beside the `Collector`.
-        let others = of.first().filter(|n| !own && self.homes.contains_key(*n));
+        let others = of.first().filter(listed);
+        let others = others.filter(|n| !own && self.homes.contains_key(*n));
         let ty = bare(&squash(&imp.self_ty.to_token_stream().to_string()));
         if let Some((_, path, _)) = &imp.trait_ {
             let Some(last) = path.segments.last() else {
@@ -1149,11 +1151,21 @@ mod tests {
             all.functions.extend(used.functions);
             all.types.extend(used.types);
         }
-        let outline = outline(&all, "");
+        let outline = outline(
+            &all,
+            "static ALL: jvm::Constants<i32> = jvm::Constants::new();",
+        );
         for name in crate::skeleton::RUNTIME_JVM_WRITES {
             let is_there = outline.contains(&format!("pub fn {name}("))
                 || outline.contains(&format!("pub fn {name}<"));
             assert_eq!(is_there, *name != "rt_open_path", "{name}");
+        }
+        for name in UNLISTED {
+            let word = |c: char| !c.is_alphanumeric() && c != '_';
+            let mut names = outline
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"));
+            assert!(!names.any(|l| l.split(word).any(|w| w == *name)), "{name}");
         }
         assert!(!outline.contains("rt_open_path"));
     }
