@@ -184,7 +184,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - 타입 매개변수가 있는 interface나 클래스, 생략할 수 있거나 제네릭이거나 시그니처가 여러 개인 메서드, 인덱스 시그니처나 호출 시그니처.
     - 클래스의 메서드가 아니라 필드에 담은 함수, 매개변수나 반환 타입이 interface와 다른 메서드, 객체 자신이나 그 일부를 돌려주는 메서드(`move(): this`), 다른 클래스를 상속한 클래스.
     - 여러 이름이 가리킬 수 있는 객체를, 다른 코드도 돌리는 함수에 빌려줄 수밖에 없는 자리(같은 함수에 다른 곳에서는 계속 쓸 클래스의 객체를 줌).
-  - 남은 한계: 두 객체가 서로를 담고 메서드 안에서 상대를 거쳐 자신을 다시 부르면, 변환한 프로그램이 `RefCell`의 오류(`already borrowed`)로 멈출 수 있습니다. 규칙이 미리 찾지 못합니다. 객체를 넣는 type alias, 메서드가 없는 interface, `extends`와 `abstract`는 trait으로 옮기지 않습니다.
+  - 남은 한계: 두 객체가 서로를 담고 메서드 안에서 상대를 거쳐 자신을 다시 부르면, 변환한 프로그램이 `RefCell`의 오류(`already borrowed`)로 멈출 수 있습니다. interface로 받은 객체에 담아 둔 콜백이 그 객체를 다시 쓸 때도 같습니다(`bus.on(() => { if (bus.count() < 3) bus.fire(); })`에서 `fire`가 자신을 바꾸면서 콜백을 부름). 규칙이 미리 찾지 못합니다. 객체를 넣는 type alias, 메서드가 없는 interface, `extends`와 `abstract`는 trait으로 옮기지 않습니다.
 - 생성자가 없는 오류 클래스의 `name`은 필드로 적은 값입니다(`name = "NotFound"`). 상속한 프로젝트 클래스가 필드로 적거나 생성자에서 정했으면(`this.name = "AppError"`, `Object.defineProperty(this, "name", { value: "AppError" })`) 그 값이고, 생성자가 `this.constructor.name`이나 `new.target.name`으로 정했으면 만들어지는 클래스의 이름입니다. 생성자가 다른 값으로 정하면(매개변수, 조건) 위 클래스의 `new`가 정한 값입니다. 아무도 정하지 않았으면 `"Error"`입니다.
 - **오류 클래스의 상속**(issue #388): 프로젝트의 오류 클래스를 상속한 클래스의 `struct`에는 위 클래스들의 필드가 먼저 오고 자기 필드가 뒤에 옵니다. 자식이 다시 적은 필드는 하나이며, 위의 자리에 자식의 값입니다. 전에는 위의 필드가 알림 없이 빠졌습니다.
   - 생성자가 없으면 가장 가까운 위 클래스의 생성자가 `new`의 시그니처입니다(`class NotFound extends HttpError {}`는 `new(message, status)`, 던지는 생성자면 `Result<Self, Exception>`). 규칙이 본문을 쓸 때는 바로 위 클래스의 `new`를 부르고 필드를 옮긴 뒤 자기 초기값을 씁니다.
