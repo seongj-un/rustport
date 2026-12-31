@@ -8328,6 +8328,60 @@ fn a_kept_function_over_one_of_a_list_is_refused_where_that_changes() {
     assert_eq!(found, expected);
 }
 
+/// A method is called and a member set in more ways than `store.add()` and
+/// `store.rows = ..`: `S.prototype.add.call(store)`, `store["add"]()`,
+/// `Reflect.set(store, "rows", ..)`, a function `bind` made (issue #275).
+const BY_CALL_AND_REFLECT: &str = r#"class Store {
+  rows: number[] = [];
+  n = 0;
+  add(): void { this.rows.push(1); }
+  size(): number { return this.rows.length; }
+  up(): void { this.n += 1; }
+}
+const jobs: (() => number)[] = [];
+function keep(store: Store): void { jobs.push(() => store.rows.length); }
+function mark(k: number, store: Store): void { store.rows.push(k); }
+function called(): void { const store = new Store(); keep(store); store.add.call(store); } // refused
+function ofClass(): void { const store = new Store(); keep(store); Store.prototype.add.call(store); } // refused
+function byKey(): void { const store = new Store(); keep(store); store["add"](); } // refused
+function set(): void { const store = new Store(); keep(store); Reflect.set(store, "rows", [1, 2]); } // refused
+function defined(): void { const store = new Store(); keep(store); Object.defineProperty(store, "rows", { value: [1, 2, 3] }); } // refused
+function argument(): void { const store = new Store(); keep(store); mark.call(null, 1, store); } // refused
+function applied(): void { const store = new Store(); keep(store); mark.apply(null, [1, store]); } // refused
+function bound(): void { const store = new Store(); const add = store.add.bind(store); keep(store); add(); } // refused
+
+// Through a function that is seen to change another part of it.
+function behind(store: Store): void { Store.prototype.add.call(store); store.n = 1; }
+function through(): void { const store = new Store(); keep(store); behind(store); } // refused
+
+// Another part of it, another object, before it is kept, or nothing.
+function part(): void { const store = new Store(); keep(store); store.up.call(store); Reflect.set(store, "n", 4); }
+function other(): void { const store = new Store(); keep(store); store.add.call(new Store()); }
+function before(): void { const store = new Store(); store.add.call(store); [1].forEach(store.add.bind(store)); store.add.bind(store)(); keep(store); }
+function nothing(): void { const store = new Store(); keep(store); store.size.call(store); store["size"](); Reflect.get(store, "rows"); }
+
+class Own {
+  rows: number[] = [];
+  n = 0;
+  jobs: (() => number)[] = [];
+  wire(): void { this.jobs.push(() => this.rows.length); } // refused
+  count(): void { this.jobs.push(() => this.n); }
+  up(): void { Reflect.set(this, "rows", [1, 2]); }
+}
+
+called(); ofClass(); byKey(); set(); defined(); argument(); applied(); bound(); through(); part(); other(); before(); nothing();
+const own = new Own();
+own.wire(); own.count(); own.up();
+console.log(jobs.map((job) => job()).join(), own.jobs.map((job) => job()).join());
+"#;
+
+#[test]
+fn a_change_by_call_and_reflect_stops_a_kept_function() {
+    let (found, expected) = refused_lines(BY_CALL_AND_REFLECT);
+    assert_eq!(expected.len(), 10);
+    assert_eq!(found, expected);
+}
+
 /// What a function does counts for its callers also where only the type of a
 /// constant or of a member names it: `const bump: Run = (store) => ..`, and a
 /// method that takes less than its type gives (issue #232).

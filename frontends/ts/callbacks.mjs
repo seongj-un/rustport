@@ -761,11 +761,12 @@ export function functionValues({
    * `types`, the types of the objects, arrays and maps changed in place,
    * `places`, the changes by the variable they start at, and `read`, every
    * expression changed, `making` in the constructor. `calls` is every call of
-   * a unit, by the unit. */
+   * a unit, by the unit, and `anyTime` the changes at a place that only makes
+   * the function that does them (`cfg.add.bind(cfg)`). */
   let changed;
   function changes() {
     if (changed !== undefined) return changed;
-    changed = { members: new Set(), assigned: new Set(), inside: new Map(), whole: new Set(), types: new Set(), places: new Map(), read: [], calls: new Map() };
+    changed = { members: new Set(), assigned: new Set(), inside: new Map(), whole: new Set(), types: new Set(), places: new Map(), read: [], calls: new Map(), anyTime: new Set() };
     let seen = false;
     const changedAt = (e, node, making, parts = [ALL_OF_IT]) => {
       const { origin, path } = rootOf(e);
@@ -810,12 +811,32 @@ export function functionValues({
         }
       }
       const callees = unitsOf(node);
-      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const asked = ts.isCallExpression(node) ? memberAt(node.expression)?.text : undefined;
+      if (asked !== undefined) {
         const on = node.expression.expression;
         const changing = callees.filter(({ method }) => method?.mutates_this);
         for (const unit of changing) given.push({ unit, who: "this", e: on, node: on, making: constructing });
-        if (changing.length === 0 && mutating.has(node.expression.name.text)) changedAt(on, on, constructing, inLibrary(node) ? [ITS_MEMBERS] : undefined);
-        if (changing.length > 0 || mutating.has(node.expression.name.text)) typesOf(on);
+        if (changing.length === 0 && mutating.has(asked)) changedAt(on, on, constructing, inLibrary(node) ? [ITS_MEMBERS] : undefined);
+        if (changing.length > 0 || mutating.has(asked)) typesOf(on);
+        const lent = lentBy(node);
+        if (lent?.isKept) changed.anyTime.add(node);
+        const lends = lent === undefined ? [] : [...(lent.unit.method?.mutates_this ? [["this", lent.on]] : []), ...lent.args.map((e, i) => [i, e]).filter(([i]) => lent.unit.fn.params[i]?.mutated)];
+        for (const [who, e] of lends) {
+          given.push({ unit: lent.unit, who, e, node, making: constructing });
+          typesOf(e);
+        }
+        const { name, args } = libraryCall(node);
+        if (SETS_A_MEMBER.has(name) && args.length > 1) {
+          const type = checker.getTypeAtLocation(args[0]);
+          const key = ts.isStringLiteralLike(args[1]) ? args[1].text : undefined;
+          const member = key && checker.getPropertyOfType(type, key);
+          changedAt(args[0], node, constructing, [changeAt([key === undefined || mayRun(type, key, accessors()) ? "*" : key], { anew: true })]);
+          typesOf(args[0]);
+          if (member && !(constructing && bare(args[0]).kind === ts.SyntaxKind.ThisKeyword)) {
+            changed.members.add(member);
+            changed.assigned.add(member);
+          }
+        }
       }
       if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         for (const unit of callees) push(changed.calls, unit, { node, owner });
@@ -844,6 +865,21 @@ export function functionValues({
     for (const { unit, who, e, node, making } of given) changedAt(e, node, making, parts(unit, who));
     return changed;
   }
+
+  /** The function of the program that `S.prototype.add.call(s, 1)`, `.apply`
+   * and `.bind` run, `on` what and with which `args`; `isKept`: later, or
+   * never. */
+  function lentBy(call) {
+    const by = memberAt(call.expression).text;
+    if (!["call", "apply", "bind"].includes(by) || !inLibrary(call) || call.arguments.length === 0) return undefined;
+    const unit = units.get(signatureOf(checker.getTypeAtLocation(call.expression.expression))?.declaration);
+    if (unit === undefined) return undefined;
+    const [on, ...args] = call.arguments;
+    const list = by === "apply" && args.length > 0 ? bare(args[0]) : undefined;
+    const runs = ts.isCallExpression(call.parent) && (call.parent.expression === call || (CALLS_ONLY.has(methodOf(call.parent)) && inLibrary(call.parent)));
+    return { unit, on, args: by !== "apply" ? args : list && ts.isArrayLiteralExpression(list) ? [...list.elements] : [], isKept: by === "bind" && !runs };
+  }
+  const SETS_A_MEMBER = new Set(["Reflect.set", "Reflect.deleteProperty", "Reflect.defineProperty", "Object.defineProperty"]);
 
   /** Which parts of what they are given the functions of the program change:
    * gives the changes by a unit and the place of its parameter, or `this`,
@@ -928,9 +964,10 @@ export function functionValues({
     if (!ts.isCallExpression(call) && !ts.isNewExpression(call)) return [];
     const decl = resolvedDeclaration(call);
     const found = new Set([decl === undefined ? literals.get(literalCalled(call)) ?? called(call) : units.get(decl)]);
-    const on = ts.isPropertyAccessExpression(call.expression) ? checker.getTypeAtLocation(call.expression.expression) : undefined;
+    const name = memberAt(call.expression)?.text;
+    const on = name !== undefined ? checker.getTypeAtLocation(call.expression.expression) : undefined;
     for (const type of on?.isUnion() ? on.types : []) {
-      for (const each of checker.getPropertyOfType(type, call.expression.name.text)?.declarations ?? []) found.add(units.get(each));
+      for (const each of checker.getPropertyOfType(type, name)?.declarations ?? []) found.add(units.get(each));
     }
     found.delete(undefined);
     return [...found];
@@ -1370,7 +1407,7 @@ export function functionValues({
    * hold another part of it in the next round of a loop. */
   function changesAfter(origin, node, somewhere, held, uses, way = new Set()) {
     const known = changes().places.get(origin) ?? [];
-    const late = (change) => change.node !== node && order.mayFollow(node, change.node, (way.has(change.by) ? change.by : origin)?.valueDeclaration);
+    const late = (change) => change.node !== node && (changes().anyTime.has(change.node) || order.mayFollow(node, change.node, (way.has(change.by) ? change.by : origin)?.valueDeclaration));
     const seen = (places) => places.some((change) => touches(change, held, uses) && late(change));
     const surely = through(origin, true);
     if (seen(known) || seen(surely)) return true;
