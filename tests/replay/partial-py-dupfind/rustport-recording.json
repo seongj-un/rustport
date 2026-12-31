@@ -1,0 +1,9 @@
+{
+  "kind": "partial",
+  "lang": "python",
+  "selected": [
+    "textcore.py:near_pairs",
+    "textcore.py:edit_distance",
+    "textcore.py:group_pairs"
+  ]
+}
