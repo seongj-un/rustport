@@ -440,6 +440,12 @@ def objects_class(node):
     return isinstance(node, ast.Attribute) and node.attr == "__class__"
 
 
+def is_private(name):
+    """Whether Python keeps the attribute `name` of each class apart, as
+    `_Class__name`."""
+    return name.startswith("__") and not name.endswith("__")
+
+
 def first_parameter(function):
     """The name of the first parameter, the `self` of a method, also of `def
     put(self, /, n)`; None when it has none."""
@@ -1625,6 +1631,9 @@ class Program:
         self.rebound_outside = {}
         # The fields no hint gives a type: (file, class, field).
         self.unstated_fields = set()
+        # Those that start as the value of the class (`own_values`) and get
+        # something of a type nobody states -> the type of all the rest.
+        self.class_values = {}
         # (file, name) -> class item.
         self.classes = {}
         for rel in self.files:
@@ -5281,6 +5290,169 @@ class Extractor:
                 if parent and parent["error_chain"]:
                     item["error_chain"] = [name] + parent["error_chain"]
                     changed = True
+
+    def own_values(self, scopes):
+        """Issue #398: `status_code = 500` in a class body and
+        `self.status_code = status_code` in a method are two values, the
+        class's and one of the object's own, which hides it. Such a field is
+        one of the object that starts as the value of the class
+        (`class_value`), for a number, text, bool or `None`: the rules write
+        no other as a constant, and refuse the class as before. An exception
+        class may set what a class above it says."""
+        program = self.program
+        for key, item in sorted(program.classes.items(), key=lambda entry: len(entry[1]["error_chain"])):
+            node = program.declared.get(key)
+            if not isinstance(node, ast.ClassDef) or item.get("named_tuple"):
+                continue
+            types = TypeReader(program, scopes[key[0]])
+            for name, stores in self.stores_on_self(key[0], node).items():
+                of, field = next(((key, f) for f in item["fields"] if f["name"] == name), None) or self.said_above(item, name) or (None, None)
+                if field is None or not field["is_static"] or field.get("mutated"):
+                    continue
+                value = ast.parse(field["initializer"], mode="eval").body
+                empty = isinstance(value, ast.Constant) and value.value is None
+                if not empty and literal_of(value) is None:
+                    continue
+                # A bare `ClassVar` says nothing of the type.
+                stated = (*of, name) not in program.unstated_fields and not is_unknown(field["ty"]) and field["ty"].get("text") != "ClassVar"
+                if of != key:
+                    field = dict(field)
+                    item["fields"].append(field)
+                field["is_static"], field["class_value"] = False, True
+                if stated:
+                    continue  # `ClassVar[int]`: a hint is taken as written.
+                program.unstated_fields.add((*key, name))
+                own = {"kind": "null"} if empty else self.infer(value, scopes[key[0]], types)
+                given = [self.stored_type(key[0], node, fn, store, own["kind"], scopes[key[0]], types, item["type_params"]) for fn, store in stores]
+                field["ty"] = merge_types([ty for ty in given if not is_unknown(ty)] + [own])
+                if any(is_unknown(ty) for ty in given):
+                    program.class_values[(*key, name)] = field["ty"]
+                    field["ty"] = dict(UNKNOWN)
+
+    def said_above(self, item, name, of_object=False):
+        """What the nearest class above the exception class `item` says of
+        attribute `name`, as (the key of the class, its field), or None.
+        With `of_object`, the nearest that gives it to its objects."""
+        for _ in item["error_chain"] if not is_private(name) else ():
+            extends = item["extends"] or {}
+            key = (extends.get("file"), extends.get("name"))
+            item = self.program.classes.get(key)
+            if item is None:
+                return None
+            for field in item["fields"]:
+                if field["name"] == name and not (of_object and field["is_static"]):
+                    return key, field
+        return None
+
+    def stores_on_self(self, rel, node):
+        """What the methods of class `node` store in attributes of the
+        object they are called on: name -> [(method, the target `self.x` or
+        the call `setattr(self, "x", v)`)], as the source has them."""
+        parents = self.program.parents(rel)
+        found = []
+        for fn in node.body:
+            me = first_parameter(fn) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) else None
+            if me is None or fn.name in IMPLICIT_CLASS_METHODS or any(decorator_name(d) in ("classmethod", "staticmethod") for d in fn.decorator_list):
+                continue
+            todo = list(fn.body)
+            while todo:
+                n = todo.pop()
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and me in parameter_names(n.args):
+                    continue  # Its `self` is another object.
+                todo.extend(ast.iter_child_nodes(n))
+                name, of = None, attribute_set_of(n)
+                if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store):
+                    # `self.x: int` alone stores nothing.
+                    if getattr(parents.get(id(n)), "value", n) is not None:
+                        name, of = n.attr, n.value
+                elif of is not None and n.func.id == "setattr" and len(n.args) == 3 and isinstance(n.args[1], ast.Constant):
+                    name = n.args[1].value
+                if name is not None and isinstance(of, ast.Name) and of.id == me:
+                    found.append((n.lineno, n.col_offset, name, fn, n))
+        stores = {}
+        for _, _, name, fn, n in sorted(found, key=lambda each: each[:2]):
+            stores.setdefault(name, []).append((fn, n))
+        return stores
+
+    def stored_type(self, rel, cls, fn, store, own, scope, types, type_params):
+        """The type of what `store` (`stores_on_self`) in method `fn` of
+        class `cls` puts in an attribute whose value in the class has the
+        kind `own`; unknown when the source does not say."""
+        program = self.program
+        parents = program.parents(rel)
+        me = first_parameter(fn)
+        at = parents.get(id(store))
+        while isinstance(at, (ast.Tuple, ast.List)):
+            at = parents.get(id(at))
+        name, value = getattr(store, "attr", None), None
+        if isinstance(store, ast.Call):
+            name, value = store.args[1].value, store.args[2]
+        elif isinstance(at, ast.AnnAssign):
+            return types.read(at.annotation, type_params)
+        elif isinstance(at, ast.AugAssign):
+            value = at.value
+        elif isinstance(at, ast.Assign):
+            value = next((v for target in at.targets for t, v in paired(target, at.value) if t is store), None)
+        if value is None:
+            return dict(UNKNOWN)
+
+        def is_own(e):
+            return isinstance(e, ast.Attribute) and e.attr == name and isinstance(e.value, ast.Name) and e.value.id == me
+
+        if isinstance(at, ast.AugAssign):
+            kind = binary_kind(at.op, own, self.simple_kind(rel, value, is_own, own))
+            return {"kind": kind} if kind is not None else dict(UNKNOWN)
+        unit = program.units.get((rel, f"{cls.name}.{fn.name}"))
+        around = [each for each, _, _ in program.around(rel, value)][-1:]
+        if isinstance(value, ast.Name) and unit is not None and unit.node is fn and around == [fn] and not program.names_in(rel, fn)[0].get(value.id):
+            for p in unit.fn["params"]:
+                if p["name"] == value.id and not is_unknown(p["ty"]):
+                    if self.runs_for_a_value(rel, fn, store, value.id):
+                        return without_none(p["ty"], {})
+                    # `code: int = None` may be None as well.
+                    return merge_types([p["ty"], {"kind": "null"}]) if p["default"] == "None" else p["ty"]
+        ty = self.infer(value, scope, types)
+        kind = self.simple_kind(rel, value, is_own, own) if is_unknown(ty) else None
+        return {"kind": kind} if kind is not None else ty
+
+    def runs_for_a_value(self, rel, fn, node, name):
+        """Whether `node` in function `fn` runs only where `name` is not
+        `None`: inside an `if name is not None:` or an `if name:`."""
+        parents = self.program.parents(rel)
+        while node is not fn:
+            below, node = node, parents[id(node)]
+            if not isinstance(node, ast.If) or not any(below is stmt for stmt in node.body):
+                continue
+            both = isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And)
+            for e in node.test.values if both else [node.test]:
+                if isinstance(e, ast.Compare) and len(e.ops) == 1 and isinstance(e.ops[0], ast.IsNot) and ast.unparse(e.comparators[0]) == "None":
+                    e = e.left
+                if isinstance(e, ast.Name) and e.id == name:
+                    return True
+        return False
+
+    def settle_own_values(self):
+        """The fields of `own_values` once the run has said what it can. One
+        that gets something of a type nobody knows has the type of the rest,
+        as any field without a hint has that of its first value, and the
+        report says so. A class below an exception that says a value again
+        (`status_code = None`) has a field of its own only where the one
+        above it cannot hold that."""
+        program = self.program
+        for (rel, name), item in sorted(program.classes.items(), key=lambda entry: len(entry[1]["error_chain"])):
+            for field in item["fields"]:
+                known = program.class_values.get((rel, name, field["name"]))
+                if known is not None and is_unknown(field["ty"]) and known["kind"] != "null":
+                    field["ty"] = known
+                    program.notes.append(f"{rel}: {name}.{field['name']}: 넣는 값의 타입을 힌트로도 실행 중 관찰로도 다 알 수 없어 클래스 본문의 값({field['initializer']})과 아는 값의 타입으로 둡니다")
+                if not field["is_static"] or field.get("mutated"):
+                    continue
+                above = self.said_above(item, field["name"], of_object=True)
+                own = {"kind": "null"} if field["initializer"] == "None" else field["ty"]
+                if above is None or not above[1].get("class_value") or is_unknown(above[1]["ty"]) or own["kind"] not in ("null", "int", "float", "string", "boolean"):
+                    continue
+                if own["kind"] == "null" or not assignable(own, above[1]["ty"]):
+                    field.update(is_static=False, class_value=True, ty=merge_types([above[1]["ty"], own]))
 
     def analyze(self, scopes, modules):
         """Raise sites, mutation facts and calls of every unit."""
@@ -9444,7 +9616,8 @@ def seen_below(program, observed):
         above = (extends.get("file"), extends.get("name"))
         if not item["error_chain"] or above not in program.classes:
             continue
-        own = {field["name"] for field in item["fields"]}
+        # What the class body alone says again is not what the object got.
+        own = {field["name"] for field in item["fields"] if not field["is_static"]}
         up = below.setdefault(above, {})
         for seen in (observed.classes.get(f"{rel}:{name}", {}), below.get((rel, name), {})):
             for attr in seen.keys() - own:
@@ -9542,6 +9715,9 @@ def apply_observations(program, observed, scopes, modules):
             if item.get("named_tuple") and field["initializer"] == "None" and is_unknown(field["ty"]) and "None" not in names:
                 names = [*names, "None"]  # The default that no run took.
             ty = observed.ty(names, scopes[rel])
+            if (rel, name, field["name"]) in program.class_values:
+                # The value of the class is in no object's `__dict__`.
+                ty = merge_types([ty, program.class_values[(rel, name, field["name"])]])
             if needs_detail(field["ty"], aliases):
                 filled = fill_detail(field["ty"], ty, aliases)
                 if words := alias_words(field["ty"], filled, aliases):
@@ -11212,6 +11388,7 @@ def main(argv):
             if item is not None:
                 item["fields"] = [f for f in item["fields"] if f["name"] != pattern["name"]]
     extractor.link_errors()
+    extractor.own_values(scopes)
     extractor.analyze(scopes, modules)
     extractor.settle_in_place(type_aliases(modules))
     extractor.fixpoints()
@@ -11225,6 +11402,7 @@ def main(argv):
         apply_observations(program, Observed(program, data), scopes, modules)
         if extractor.settle_in_place(type_aliases(modules)):
             extractor.fixpoints()
+    extractor.settle_own_values()
     extractor.mark_in_order(scopes)
     extractor.keep_together(modules)
     extractor.mark_names_inside(modules, scopes)

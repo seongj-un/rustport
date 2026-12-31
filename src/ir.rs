@@ -698,6 +698,11 @@ pub struct ClassField {
     /// before it was set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mutated: bool,
+    /// Python: a class attribute that a method sets on the object too (issue
+    /// #398): a field that starts as the `initializer`, a number, a text,
+    /// `True`, `False` or `None`, which the class itself keeps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub class_value: bool,
     /// Java: the value of a compile-time constant (`static final int MAX =
     /// 4 * 1024`); a `char` is its number. JSON has no number for NaN and
     /// the infinities: they are `"NaN"`, `"Infinity"` and `"-Infinity"`, and

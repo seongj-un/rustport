@@ -1,0 +1,2 @@
+# Every class and object once: nine lines on stdout, exit 0.
+args = []

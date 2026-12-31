@@ -2929,8 +2929,9 @@ class Invalid(AppError):
 }
 
 /// Issue #280: `rate = 0` in a class body stays the constant `0` that the
-/// rules write, also when an object got a float of that name. The report
-/// says so, where it said that the attribute took the number type.
+/// rules write, also when code outside the class gave an object a float of
+/// that name (one of its own methods makes it a field, issue #398). The
+/// report says so, where it said that the attribute took the number type.
 #[test]
 fn a_class_attribute_that_took_floats_is_noted_as_a_constant() {
     let dir = tempfile::tempdir().unwrap();
@@ -2940,8 +2941,9 @@ fn a_class_attribute_that_took_floats_is_noted_as_a_constant() {
     rate = 0
     seen = 0
 
-    def put(self, rate: float) -> None:
-        self.rate = rate
+
+def put(one: Rate, rate: float) -> None:
+    one.rate = rate
 ",
     )
     .unwrap();
@@ -2968,6 +2970,320 @@ fn a_class_attribute_that_took_floats_is_noted_as_a_constant() {
         ["main.py: Rate.rate: 실행 중 int와 float이 모두 왔지만 클래스 속성은 상수로 남습니다"]
     );
     assert!(about("Rate.seen").is_empty());
+}
+
+/// The program of issue #398, with more of its kind: what the class says is
+/// the first value of an attribute that a method gives the object.
+const OWN_VALUES: &str = "from dataclasses import dataclass
+from typing import ClassVar
+
+
+class ApiError(Exception):
+    status_code = 500
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        if status_code is not None:
+            self.status_code = status_code
+
+
+class Bad(ApiError):
+    status_code = 400
+
+
+class Worse(Bad):
+    pass
+
+
+class Teapot(ApiError):
+    status_code = None
+
+
+class Named(ApiError):
+    status_code = \"none\"
+
+
+class Plain(Exception):
+    status_code = 1
+
+
+class Counter:
+    count = 0
+    label = None
+    rate = 1
+    kind = \"c\"
+    size: ClassVar[int] = 3
+    __step = 2
+
+    def add(self) -> None:
+        self.count += 1
+
+    def name(self, label: str, rate: float) -> None:
+        self.label = label
+        self.rate, self.size = rate, 4
+
+    def widen(self) -> None:
+        self.__step = self.__step + 1
+
+
+@dataclass
+class Point:
+    x: int = 0
+    y = 5
+    z = 6
+
+    def move(self) -> None:
+        self.x = 1
+        self.y = 7
+";
+
+/// Issue #398: `status_code = 500` in the class and `self.status_code =
+/// status_code` in its `__init__` was the constant alone, and what the
+/// object got was lost without a word. It is a field that starts as the
+/// value of the class, which stays a constant for `ApiError.status_code`.
+#[test]
+fn a_class_attribute_that_a_method_gives_the_object_is_a_field() {
+    let program = program_of(&[("main.py", OWN_VALUES)]);
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let code = &skeleton.modules[0].header;
+    let own = |field: &str| {
+        format!(
+            "    /// The value of the class itself, which the field `{field}` of an object starts with.\n"
+        )
+    };
+    for expect in [
+        "pub struct ApiError {\n    pub message: String,\n    pub status_code: i64,\n}".to_string(),
+        format!("impl ApiError {{\n{}    pub const STATUS_CODE: i64 = 500;\n}}", own("status_code")),
+        // Set again in the class alone: the field is the one above.
+        "pub struct Bad {\n    pub message: String,\n    pub status_code: i64,\n}".to_string(),
+        "impl Bad {\n    pub const STATUS_CODE: i64 = 400;\n}".to_string(),
+        "pub struct Worse {\n    pub message: String,\n    pub status_code: i64,\n}".to_string(),
+        // To a value that the field above cannot hold.
+        "pub struct Teapot {\n    pub message: String,\n    pub status_code: Option<i64>,\n}".to_string(),
+        format!("impl Teapot {{\n{}    pub const STATUS_CODE: Option<i64> = None;\n}}", own("status_code")),
+        "pub struct Named {\n    pub message: String,\n    pub status_code: py::Value,\n}".to_string(),
+        // No object has its own: as before.
+        "pub struct Plain {\n    pub message: String,\n}".to_string(),
+        "impl Plain {\n    pub const STATUS_CODE: i64 = 1;\n}".to_string(),
+        "pub struct Counter {\n    pub count: i64,\n    pub label: Option<String>,\n    pub rate: py::Num,\n    pub size: i64,\n    #[serde(rename = \"__step\")]\n    pub step: i64,\n}".to_string(),
+        "    pub const KIND: &'static str = \"c\";\n".to_string(),
+        format!("{}    pub const LABEL: Option<String> = None;\n", own("label")),
+        // A field of the dataclass, one of an object and one of the class.
+        "pub struct Point {\n    pub x: i64,\n    pub y: i64,\n}".to_string(),
+        "    pub const Z: i64 = 6;\n".to_string(),
+    ] {
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+    // The rules make an object without an `__init__`, and tell the model
+    // what one starts with where a class below says another value.
+    let slot = |id: &str| skeleton.slot(&format!("main_py::{id}::new")).unwrap();
+    assert_eq!(slot("Counter").rule_body, None, "an int cannot be a Num");
+    for (name, value) in [
+        ("Bad", "400"),
+        ("Worse", "400"),
+        ("Teapot", "None"),
+        ("Named", "'none'"),
+    ] {
+        let slot = slot(name);
+        assert_eq!(slot.rule_body, None, "{name}");
+        let hint = format!(
+            " Its `status_code` starts as `{value}`, as a class below the one that sets it says."
+        );
+        assert!(slot.hints.concat().ends_with(&hint), "{:?}", slot.hints);
+    }
+    let point = class(&program, "main.py", "Point");
+    let params = &point.constructor.as_ref().unwrap().params;
+    assert_eq!(
+        params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["x"]
+    );
+}
+
+/// The fields of class `name` of `main.py`: (name, type, whether it is the
+/// class's alone, first value).
+fn fields_of(program: &Program, name: &str) -> Vec<(String, Type, bool, Option<String>)> {
+    (class(program, "main.py", name).fields.iter())
+        .map(|f| {
+            (
+                f.name.clone(),
+                f.ty.clone(),
+                f.is_static,
+                f.initializer.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Issue #398: which stores give the object a value of its own, and what
+/// type it has with that of the class.
+#[test]
+fn what_a_method_stores_over_a_class_attribute_types_the_field() {
+    let program = program_of(&[(
+        "main.py",
+        "from typing import ClassVar
+
+
+class Kept:
+    made = 0
+    inner = 0
+    told = 0
+    gone = 0
+
+    @classmethod
+    def make(cls) -> None:
+        cls.made = 1
+
+    def wrap(self, other: \"Kept\") -> None:
+        def put(self) -> None:
+            self.inner = 1
+
+        put(other)
+
+    def tell(self) -> None:
+        self.told: int
+
+    def drop(self) -> None:
+        del self.gone
+
+
+class Set:
+    plain = 1
+    maybe = 1
+    asked = 1
+    both = 1
+    text = \"a\"
+    flag = False
+    pair = 1
+    same = None
+    dynamic = 1
+    bare: ClassVar = 1
+
+    def put(self, n: int, m: int | None, d: int = None, on: bool = False) -> None:
+        self.plain = n
+        self.maybe = m
+        if m is not None and on:
+            self.asked = m
+        if m:
+            self.both = 1.5
+        else:
+            self.both = m
+        self.text += f\"{n}\"
+        self.flag = not on
+        self.pair, self.same = d, None
+        setattr(self, \"dynamic\", \"b\")
+        self.bare = n
+
+
+class Retry(Exception):
+    tries = 0
+
+
+class Again(Retry):
+    def more(self) -> None:
+        self.tries += 1
+
+
+class Apart(Retry):
+    def more(self) -> None:
+        pass
+",
+    )]);
+    let or = |types: &[Type]| Type::Union {
+        types: types.to_vec(),
+    };
+    let own =
+        |name: &str, ty: Type, first: &str| (name.to_string(), ty, false, Some(first.to_string()));
+    for (name, _, of_class, first) in fields_of(&program, "Kept") {
+        assert!(of_class && first.as_deref() == Some("0"), "{name}");
+    }
+    assert_eq!(
+        fields_of(&program, "Set"),
+        [
+            own("plain", Type::Int, "1"),
+            own("maybe", or(&[Type::Int, Type::Null]), "1"),
+            own("asked", Type::Int, "1"),
+            own("both", or(&[Type::Null, Type::Num]), "1"),
+            own("text", Type::String, "'a'"),
+            own("flag", Type::Boolean, "False"),
+            own("pair", or(&[Type::Int, Type::Null]), "1"),
+            own("same", Type::Null, "None"),
+            own("dynamic", or(&[Type::String, Type::Int]), "1"),
+            own("bare", Type::Int, "1"),
+        ]
+    );
+    // An object of a class below an exception that sets it.
+    let retry = ("tries".to_string(), Type::Int, true, Some("0".to_string()));
+    assert_eq!(fields_of(&program, "Retry"), [retry]);
+    assert_eq!(fields_of(&program, "Again"), [own("tries", Type::Int, "0")]);
+    assert_eq!(fields_of(&program, "Apart"), []);
+}
+
+/// Issue #398: without a hint the run says what a method stores, and the
+/// value of the class, which no object's `__dict__` has, counts with it. One
+/// no run stored has the type of that value, with a note; `None` has none.
+#[test]
+fn the_run_types_what_is_stored_over_a_class_attribute() {
+    let source = "class ApiError(Exception):
+    code = 500
+    hint = None
+    size = 1
+
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+    def more(self, hint, size):
+        self.hint = hint
+        self.size = size
+
+
+class Bad(ApiError):
+    code = 400
+
+
+class Odd:
+    never = None
+
+    def put(self, never):
+        self.never = never
+
+
+def main():
+    for error in (Bad(\"b\", 422), Bad(\"c\")):
+        print(error, error.code, Bad.code, error.hint)
+    error.hint_of = Odd().never
+
+
+main()
+";
+    let input = read_sample(&[("main.py", source)], "[]");
+    let or_none = |ty: Type| Type::Union {
+        types: vec![Type::Null, ty],
+    };
+    let own =
+        |name: &str, ty: Type, first: &str| (name.to_string(), ty, false, Some(first.to_string()));
+    assert_eq!(
+        fields_of(&input.program, "ApiError"),
+        [
+            own("code", or_none(Type::Int), "500"),
+            own("hint", Type::Unknown, "None"),
+            own("size", Type::Int, "1"),
+        ]
+    );
+    let about: Vec<&String> = (input.program.notes.iter())
+        .filter(|n| n.contains("클래스 본문의 값"))
+        .collect();
+    assert_eq!(
+        about,
+        [
+            "main.py: ApiError.size: 넣는 값의 타입을 힌트로도 실행 중 관찰로도 다 알 수 없어 클래스 본문의 값(1)과 아는 값의 타입으로 둡니다"
+        ]
+    );
+    let skeleton = rustport::skeleton::generate(&input.program, "app");
+    for refused in ["ApiError: 필드 hint", "Odd: 필드 never"] {
+        let note = format!("main.py: {refused}: 타입 힌트도 실행 중 관찰한 타입도 없음");
+        assert!(skeleton.notes.contains(&note), "{:?}", skeleton.notes);
+    }
 }
 
 /// Issues #201 and #280: which names of an enum are members, and under which

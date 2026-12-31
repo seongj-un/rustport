@@ -2897,8 +2897,21 @@ impl Gen<'_> {
             true => String::new(),
             false => format!(" The struct has no place for {}.", names.join(", ")),
         };
+        let line: Vec<&ir::Class> = (std::iter::once(class))
+            .chain(above.iter().map(|(_, c)| *c))
+            .collect();
+        let starts: String = types::values_said_again(&line)
+            .iter()
+            .map(|(field, value)| {
+                let value = escape_controls(&cut(value, types::CAUSE));
+                format!(
+                    " Its `{}` starts as `{value}`, as a class below the one that sets it says.",
+                    escape_controls(field)
+                )
+            })
+            .collect();
         Some(format!(
-            "`{owner}` has the fields of the classes it extends, shown above, with the values they get there, and their constructor when it has none of its own.{left_out}"
+            "`{owner}` has the fields of the classes it extends, shown above, with the values they get there, and their constructor when it has none of its own.{left_out}{starts}"
         ))
     }
 
