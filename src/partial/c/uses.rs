@@ -1222,15 +1222,24 @@ fn roots(e: &Value, how: As, own_bool: bool) -> Option<Vec<&str>> {
     Some(out)
 }
 
-/// An integer added to a pointer that cannot be negative: a literal, or a
-/// value of an unsigned type (`size_t`) or a truth value, and no negative
-/// number made large on the way ([`upward`]). `p + off` for an `int off`
-/// may point before `p`.
+/// An integer added to a pointer that cannot be negative: a literal
+/// ([`forward_literal`]), or a value of an unsigned type (`size_t`) or a
+/// truth value, and no negative number made large on the way ([`upward`]).
+/// `p + off` for an `int off` may point before `p`.
 fn nonnegative(e: &Value, own_bool: bool) -> bool {
     let e = bare(e);
-    clang::kind(e) == "IntegerLiteral"
+    forward_literal(e)
         || ((type_of(e).starts_with("unsigned ") || value_type(e, own_bool) == "_Bool")
             && upward(e, own_bool))
+}
+
+/// An integer literal no larger than a `long`: `p + 0xfffffffffffffff0ul` is
+/// 16 before `p`.
+fn forward_literal(e: &Value) -> bool {
+    clang::kind(e) == "IntegerLiteral"
+        && e.get("value")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.parse::<i64>().is_ok())
 }
 
 /// Nothing in the arithmetic of `e` makes a negative number, taking each
@@ -1268,7 +1277,8 @@ fn upward(e: &Value, own_bool: bool) -> bool {
                         by_type() || !(wide(from) && unsigned(from))
                     }
                 },
-                "IntegerLiteral" | "UnaryExprOrTypeTraitExpr" | "OffsetOfExpr" => true,
+                "IntegerLiteral" => forward_literal(n),
+                "UnaryExprOrTypeTraitExpr" | "OffsetOfExpr" => true,
                 "CharacterLiteral" => n
                     .get("value")
                     .and_then(Value::as_u64)
@@ -1279,10 +1289,11 @@ fn upward(e: &Value, own_bool: bool) -> bool {
                             || matches!(children, [size, one] if takes_a_byte(size) && is_one(one))
                     }
                     // `c & 7` holds no more than the 7.
-                    "&" if children
-                        .iter()
-                        .any(|c| clang::kind(bare(c)) == "IntegerLiteral") =>
+                    "&" if children.iter().any(|c| forward_literal(bare(c))) => true,
+                    // `at & 0xfffffffffffffff0ul` is no more than `at`.
+                    "&" if matches!(children, [_, mask] if clang::kind(bare(mask)) == "IntegerLiteral") =>
                     {
+                        stack.extend(children.first());
                         true
                     }
                     "+" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
@@ -1311,11 +1322,12 @@ fn upward(e: &Value, own_bool: bool) -> bool {
                     }
                     _ => by_type(),
                 },
-                "DeclRefExpr"
-                | "MemberExpr"
-                | "ArraySubscriptExpr"
-                | "CallExpr"
-                | "CompoundAssignOperator" => by_type(),
+                "DeclRefExpr" | "MemberExpr" | "ArraySubscriptExpr" | "CallExpr" => by_type(),
+                // What the variable holds after `at += from`.
+                "CompoundAssignOperator" => {
+                    stack.extend(children.get(1));
+                    opcode(n) != "-=" && by_type()
+                }
                 _ => false,
             };
         if !good {
@@ -1652,17 +1664,19 @@ pub(super) fn stored(lhs: &Value) -> Option<&str> {
 
 /// A cast that keeps no number past what a type narrower than `int` holds:
 /// `(unsigned char)n` for a `size_t n` counts to 255 at most, whatever n
-/// is. One to `int` is taken for the number itself (`(int)n`). A type not
-/// known here (an enum, which may be packed, one the program names `bool`,
-/// a `_BitInt(4)`) may hold less than an `int`, so another number cast to
-/// it is cut short.
+/// is. One to `int` is taken for the number itself (`(int)n`); a `float`
+/// holds every number up to 2^24 only (`i < (float)n`). A type not known
+/// here (an enum, which may be packed, one the program names `bool`, a
+/// `_BitInt(4)`) may hold less than an `int`, so another number cast to it
+/// is cut short.
 fn narrows(cast: &Value, own_bool: bool) -> bool {
     let of = |e: &Value| unqualified(value_type(e, own_bool));
     let width = |ty: &str| match ty {
         "_Bool" => Some(0),
         "char" | "signed char" | "unsigned char" => Some(1),
         "short" | "unsigned short" => Some(2),
-        "float" | "double" | "long double" | "__int128" | "unsigned __int128" => Some(4),
+        "float" => Some(3),
+        "double" | "long double" | "__int128" | "unsigned __int128" => Some(4),
         _ if wide(ty) || ty.contains('*') => Some(4),
         _ => None,
     };

@@ -12824,6 +12824,212 @@ fn a_c_header_function_is_what_every_file_makes_of_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+const LARGES_H: &str = r#"#ifndef LARGES_H
+#define LARGES_H
+#include <stddef.h>
+size_t len_masked(const char *s, int from);
+size_t len_added(const char *s, size_t at, int from);
+size_t len_taken(const char *s, size_t at);
+size_t len_literal(const char *s);
+size_t len_literal_added(const char *s, size_t at);
+size_t len_moved(const char *s);
+long sum_float(const int *p, int n);
+size_t len_low_bits(const char *s, size_t at);
+size_t len_aligned(const char *s, size_t at);
+size_t len_unsigned_added(const char *s, size_t at, size_t by);
+size_t len_three_on(const char *s);
+long sum_double(const int *p, int n);
+#endif
+"#;
+
+/// A negative made large in what is added to a pointer, and a bound cut to
+/// what a `float` holds.
+const LARGES_C: &str = r#"#include "larges.h"
+
+size_t len_masked(const char *s, int from)
+{
+    const char *q = s + ((size_t)from & 0xfffffffffffffff0ul);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t len_added(const char *s, size_t at, int from)
+{
+    const char *q = s + (at += from);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k + at;
+}
+
+size_t len_taken(const char *s, size_t at)
+{
+    const char *q = s + (at -= 1);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k + at;
+}
+
+size_t len_literal(const char *s)
+{
+    const char *q = s + 0xfffffffffffffffful;
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t len_literal_added(const char *s, size_t at)
+{
+    const char *q = s + (at + 0xfffffffffffffffful);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t len_moved(const char *s)
+{
+    size_t k = 0;
+    s += 0xfffffffffffffffful;
+    while (*s) {
+        s++;
+        k++;
+    }
+    return k;
+}
+
+long sum_float(const int *p, int n)
+{
+    long s = 0;
+    for (int i = 0; i < (float)n; i++)
+        s += p[i];
+    return s;
+}
+
+size_t len_low_bits(const char *s, size_t at)
+{
+    const char *q = s + (at & 0x7ffffffffffffff0ul);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t len_aligned(const char *s, size_t at)
+{
+    const char *q = s + (at & 0xfffffffffffffff0ul);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t len_unsigned_added(const char *s, size_t at, size_t by)
+{
+    const char *q = s + (at += by);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k + at;
+}
+
+size_t len_three_on(const char *s)
+{
+    const char *q = s + 3;
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+long sum_double(const int *p, int n)
+{
+    long s = 0;
+    for (int i = 0; i < (double)n; i++)
+        s += p[i];
+    return s;
+}
+
+"#;
+
+const LARGES_MAIN: &str = r#"#include <stdio.h>
+#include "larges.h"
+
+int main(void)
+{
+    const char text[] = "a text of more than sixteen";
+    const int v[3] = {4, -1, 7};
+    const char *mid = text + 20;
+    printf("%zu %zu %zu\n", len_masked(mid, -16), len_added(mid, 2, -4), len_taken(mid, 0));
+    printf("%zu %zu %zu\n", len_literal(mid), len_literal_added(mid, 0), len_moved(mid));
+    printf("%zu %zu %zu\n", len_low_bits(text, 17), len_unsigned_added(text, 2, 3), len_three_on(text));
+    printf("%zu\n", len_aligned(text, 17));
+    printf("%ld %ld\n", sum_float(v, 3), sum_double(v, 3));
+    return 0;
+}
+"#;
+
+/// Issue #316: what is added to a pointer goes back when a negative is made
+/// large in it by a mask, by an assignment on the way or by a literal past
+/// `LONG_MAX` (`main` counts from before the pointer it hands), and a `float`
+/// does not hold every `int`. Before the fix the first seven were candidates.
+#[test]
+fn a_c_large_number_added_to_a_pointer_goes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "larges",
+        &[
+            ("larges.h", LARGES_H),
+            ("larges.c", LARGES_C),
+            ("main.c", LARGES_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "larges.c",
+        &[
+            ("len_masked", "char 포인터"),
+            ("len_added", "char 포인터"),
+            ("len_taken", "char 포인터"),
+            ("len_literal", "char 포인터"),
+            ("len_literal_added", "char 포인터"),
+            ("len_moved", "char 포인터"),
+            ("sum_float", "매개변수 n을"),
+        ],
+        &[
+            "len_low_bits",
+            "len_aligned",
+            "len_unsigned_added",
+            "len_three_on",
+            "sum_double",
+        ],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every
