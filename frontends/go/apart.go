@@ -198,6 +198,10 @@ func (a *apart) put(e, to ast.Expr, local bool, info *types.Info) {
 		}
 	case *ast.CallExpr:
 		if builtinName(v, info) == "append" {
+			if len(v.Args) == 0 { // code that does not compile
+				a.moves = true
+				return
+			}
 			a.put(v.Args[0], to, local, info)
 		}
 		return // what it was given or gives back was put somewhere itself

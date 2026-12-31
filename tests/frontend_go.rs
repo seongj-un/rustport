@@ -864,6 +864,16 @@ func main() {}
         "func open() *add {\n\tc := &add{}\n\tfunc() {}(c)\n\treturn c\n}",
         "func open() *add {\n\tc := &add{}\n\tc.Run(c)\n\tcommands[\"a\"].Run(c)\n\treturn c\n}",
         "type registry struct{ all map[string]Command }\n\nfunc (r *registry) Go() { delete(); r.all[\"a\"].Run() }\n\nvar app = struct{ r registry }{}\n\nfunc f() { app.r.Go() }",
+        // A call that gives more values than there are names or results.
+        "func two(c *add) (int, int, *add) { return 0, 0, c }\n\nfunc open() *add {\n\tc := &add{}\n\tvar x, y int\n\tx, y = two(c)\n\t_, _ = x, y\n\treturn c\n}",
+        "func two(c *add) (int, int, *add) { return 0, 0, c }\n\nfunc open() *add {\n\tc := &add{}\n\tvar x, y = two(c)\n\t_, _ = x, y\n\treturn c\n}",
+        "func two(c *add) (int, int, *add) { return 0, 0, c }\n\nfunc one(c *add) (int, int) { return two(c) }\n\nfunc open() *add {\n\tc := &add{}\n\tone(c)\n\treturn c\n}",
+        "func none(c *add) { return c }\n\nfunc open() *add {\n\tc := &add{}\n\tnone(c)\n\treturn c\n}",
+        // `append` and a conversion of nothing.
+        "func open() *add {\n\tc := &add{}\n\tappend()[0] = c\n\treturn c\n}",
+        "type list []*add\n\nfunc open() *add {\n\tc := &add{}\n\tlist()[0] = c\n\treturn c\n}",
+        "func f() {\n\tall := map[string]map[string]int{}\n\tall = append()\n\tfor k := range all {\n\t\tm := all[k]\n\t\tcommands[k] = &add{m}\n\t}\n}",
+        "func f() {\n\tall := map[string]map[string]int{}\n\tall[\"y\"] = append()\n\tfor k := range all {\n\t\tm := all[k]\n\t\tcommands[k] = &add{m}\n\t}\n}",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -879,6 +889,63 @@ func main() {}
             .filter(|c| !c.starts_with(UNCOMPUTED_PACKAGE_VARIABLE))
             .collect();
         assert_eq!(found, ["cgo (import \"C\")"], "{body}");
+    }
+}
+
+/// Issue #231: `append()` where the commands of two registries of one type
+/// are told apart ended the frontend with a panic. What it gives is not
+/// known, so the registries are not told apart.
+#[test]
+fn an_append_of_nothing_beside_two_registries_leaves_its_reason() {
+    let text = "import \"C\"
+
+type Command interface{ Run() }
+
+type Group struct {
+	cmds  map[string]Command
+	list  []Command
+	calls int
+}
+
+func (g *Group) Add(name string, c Command) { g.cmds[name] = c }
+func (g *Group) Dispatch(name string)       { g.calls++; g.cmds[name].Run() }
+
+var root = Group{cmds: map[string]Command{}}
+var remote = Group{cmds: map[string]Command{}}
+
+type remoteCmd struct{}
+
+func (remoteCmd) Run() { remote.Dispatch(\"add\") }
+
+type addCmd struct{}
+
+func (addCmd) Run() {}
+
+func main() {
+	root.Add(\"remote\", remoteCmd{})
+	remote.Add(\"add\", addCmd{})
+	BODY
+	root.Dispatch(\"remote\")
+}
+";
+    for (body, stops) in [
+        ("root.calls = 0", 0),
+        ("root.list = append()", 1),
+        ("println(append())", 1),
+    ] {
+        let program = program_of(&text.replace("BODY", body));
+        let found: Vec<&str> = program
+            .unsupported
+            .iter()
+            .filter(|u| {
+                u.construct
+                    .starts_with("registry that is not behind a pointer")
+            })
+            .map(|u| u.excerpt.as_str())
+            .collect();
+        assert_eq!(found.len(), stops, "{body}: {found:?}");
+        let first = &program.unsupported[0];
+        assert_eq!(first.construct, "cgo (import \"C\")", "{body}");
     }
 }
 

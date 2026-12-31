@@ -385,7 +385,7 @@ func (u *localUses) madeInPlace(g *types.Var) bool {
 				}
 				continue
 			}
-			if localOf(call.Args[0], info) != g || call.Ellipsis.IsValid() {
+			if len(call.Args) == 0 || localOf(call.Args[0], info) != g || call.Ellipsis.IsValid() {
 				return false
 			}
 			for _, arg := range call.Args[1:] {
@@ -431,6 +431,9 @@ func madeFor(at *ast.IndexExpr, e ast.Expr, info *types.Info) bool {
 	call, ok := e.(*ast.CallExpr)
 	if !ok || builtinName(call, info) != "append" {
 		return madeHere(e, info)
+	}
+	if len(call.Args) == 0 {
+		return false
 	}
 	old, ok := call.Args[0].(*ast.IndexExpr)
 	if !ok || !sameName(old.X, at.X, info) || !sameName(old.Index, at.Index, info) {
