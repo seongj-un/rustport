@@ -508,7 +508,7 @@ object_of_collection!(
         _ => None,
     },
     Collection: |held| match held.family() {
-        Family::Map | Family::Entry => None,
+        Family::Map | Family::Entry | Family::Optional => None,
         _ => Some(held.give("Collection")),
     },
     Queue: |held| held.is_class(QUEUES).then(|| held.cannot_give("Queue")),

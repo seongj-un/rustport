@@ -344,6 +344,12 @@ fn equal_elements_that_hold_the_same_objects_have_no_order() {
     assert_eq!(tied(entry), "[1=a1, 1=a1]");
     let optional = with(|a, _| v(&Optional::of(List::of([a.clone()]))));
     assert_eq!(tied(optional), "[Optional[[a1]], Optional[[a1]]]");
+    let optional = with(|a, i| match i {
+        0 => v(&Optional::of(a.clone())),
+        _ => v(&Optional::of(v(a))),
+    });
+    assert!(optional(0).equals(&optional(1)) && !optional(0).equals(&v(&Optional::of(1))));
+    assert_eq!(tied(optional), "[Optional[a1], Optional[a1]]");
     let set = with(|a, _| v(&HashSet::from(&List::of([a.clone()]))));
     assert_eq!(tied(set), "[[a1], [a1]]");
     let map = with(|a, _| {

@@ -1,4 +1,4 @@
-//! A collection, a map or an entry that a value of the static type `Object`
+//! A collection, a map, an entry or an `Optional` that a value of the static type `Object`
 //! holds: there the types of its elements are not known. `equals` compares
 //! it with one of other types by the elements, as the JDK does, and a cast
 //! this runtime cannot answer stops the program.
@@ -7,7 +7,9 @@ use std::any::Any;
 use std::rc::Rc;
 
 use super::collection::{Sort, Walked, equal, equal_walks, walk_objects};
-use super::{Collection, Entry, HashMap, HashSet, Map, Object, V, enum_map, unsupported};
+use super::{
+    Collection, Entry, HashMap, HashSet, Map, Object, Optional, V, enum_map, objects, unsupported,
+};
 
 /// What decides which others it can equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +18,8 @@ pub(super) enum Family {
     Set,
     Map,
     Entry,
+    /// An `Optional`, by its value: the program does not see which one it is.
+    Optional,
     /// A collection that equals only itself.
     Other,
 }
@@ -24,12 +28,12 @@ trait Held {
     fn family(&self) -> Family;
     fn class(&self) -> String;
     fn is_sorted(&self) -> bool;
-    /// What the `equals` of an entry asks of its key and its value.
+    /// What the `equals` of an entry or an `Optional` asks of what it has.
     fn asks_for(&self) -> fn(&V, &V) -> bool {
         V::equals
     }
     fn size(&self) -> i32;
-    /// The elements, or the keys and the values.
+    /// The elements, the keys and the values, or the value.
     fn items(&self) -> Vec<(V, V)>;
     /// A list on the way through `equals`: the one that is `asked`, or the
     /// other.
@@ -40,11 +44,11 @@ trait Held {
     fn equals(&self, other: &dyn Any) -> Option<bool>;
     fn same(&self, other: &dyn Any) -> Option<bool>;
     fn as_any(&self) -> &dyn Any;
-    /// Where the object is.
+    /// Where the object is; nowhere for an `Optional`.
     fn address(&self) -> *const ();
 }
 
-/// A collection, a map or an entry with elements of any type.
+/// A collection, a map, an entry or an `Optional` with elements of any type.
 pub struct Erased(Rc<dyn Held>);
 
 impl Erased {
@@ -58,6 +62,10 @@ impl Erased {
 
     pub(super) fn entry<K: Object, V: Object>(entry: Entry<K, V>) -> Option<Erased> {
         Some(Erased(Rc::new(entry)))
+    }
+
+    pub(super) fn optional<T: Object>(o: Optional<T>) -> Option<Erased> {
+        Some(Erased(Rc::new(o)))
     }
 
     pub(super) fn family(&self) -> Family {
@@ -121,7 +129,7 @@ impl Erased {
         if b.size() != a.size() {
             return false;
         }
-        if a.family() == Family::Entry {
+        if matches!(a.family(), Family::Entry | Family::Optional) {
             let (a, b) = (a.items(), b.items());
             let (mut pairs, equal) = (a.iter().zip(&b), self.0.asks_for());
             return pairs.all(|(x, y)| equal(&x.0, &y.0) && equal(&x.1, &y.1));
@@ -288,5 +296,47 @@ impl<K: Object, W: Object> Held for Entry<K, W> {
 
     fn address(&self) -> *const () {
         self.data_address()
+    }
+}
+
+impl<T: Object> Held for Optional<T> {
+    fn family(&self) -> Family {
+        Family::Optional
+    }
+
+    fn class(&self) -> String {
+        self.class_name().to_string()
+    }
+
+    fn is_sorted(&self) -> bool {
+        false
+    }
+
+    fn asks_for(&self) -> fn(&V, &V) -> bool {
+        objects::equals
+    }
+
+    fn size(&self) -> i32 {
+        1
+    }
+
+    fn items(&self) -> Vec<(V, V)> {
+        vec![(self.clone().into_option().to_v(), V::Null)]
+    }
+
+    fn equals(&self, other: &dyn Any) -> Option<bool> {
+        Some(Object::equals(self, other.downcast_ref()?))
+    }
+
+    fn same(&self, other: &dyn Any) -> Option<bool> {
+        Some(Object::same(self, other.downcast_ref()?))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn address(&self) -> *const () {
+        std::ptr::null()
     }
 }

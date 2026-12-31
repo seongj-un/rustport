@@ -88,7 +88,7 @@ pub trait Object: Clone + 'static {
         V::Object(Rc::new(self.clone()))
     }
 
-    /// Itself, for a collection, a map or an entry of the JDK.
+    /// Itself, for a collection, a map, an entry or an `Optional` of the JDK.
     #[doc(hidden)]
     fn erased(&self) -> Option<Erased> {
         None
@@ -117,12 +117,6 @@ pub trait Object: Clone + 'static {
     #[doc(hidden)]
     fn compared_to_null(&self) -> &'static str {
         ""
-    }
-
-    /// What an `Optional` holds.
-    #[doc(hidden)]
-    fn in_optional(&self) -> Option<V> {
-        None
     }
 
     /// The text in `Arrays.deepToString`.
@@ -307,10 +301,6 @@ impl<T: Object> Object for Option<T> {
         self.as_ref()?.erased()
     }
 
-    fn in_optional(&self) -> Option<V> {
-        self.as_ref()?.in_optional()
-    }
-
     fn null() -> Option<Self> {
         Some(None)
     }
@@ -367,7 +357,6 @@ pub trait AnyObject {
     fn compared_to_none(&self) -> &'static str;
     fn as_any(&self) -> &dyn Any;
     fn erased_any(&self) -> Option<Erased>;
-    fn in_optional_any(&self) -> Option<V>;
 }
 
 impl<T: Object> AnyObject for T {
@@ -425,10 +414,6 @@ impl<T: Object> AnyObject for T {
     fn erased_any(&self) -> Option<Erased> {
         self.erased()
     }
-
-    fn in_optional_any(&self) -> Option<V> {
-        self.in_optional()
-    }
 }
 
 /// Whether the `equals` of `x` is code of the program, or comes to such code
@@ -440,16 +425,16 @@ pub(super) fn asks_within(x: &V) -> bool {
     let mut at = 0;
     while let Some(x) = found.get(at).cloned() {
         at += 1;
-        if let Some(x) = x.in_optional() {
-            found.push(x);
-        } else if x.asks() {
+        let held = x.erased();
+        // An `Optional` has no address, and its `asks` is this function.
+        let is_optional = |held: &Erased| held.family() == Family::Optional;
+        if !held.as_ref().is_some_and(is_optional) && x.asks() {
             return true;
-        } else if let Some(held) = x.erased() {
-            if seen.insert(held.address()) {
-                let items = held.items().into_iter();
-                let objects = items.flat_map(|(x, value)| [x, value]);
-                found.extend(objects.filter(|x| matches!(x, V::Object(_))));
-            }
+        }
+        if let Some(held) = held.filter(|x| is_optional(x) || seen.insert(x.address())) {
+            let items = held.items().into_iter();
+            let objects = items.flat_map(|(x, value)| [x, value]);
+            found.extend(objects.filter(|x| matches!(x, V::Object(_))));
         }
     }
     false
@@ -467,27 +452,28 @@ pub(super) fn told_apart(a: &V, b: &V) -> bool {
         if is_one(&x, &y) {
             continue;
         }
-        if let (Some(x), Some(y)) = (x.in_optional(), y.in_optional()) {
-            pairs.push((x, y));
-            continue;
-        }
-        let (held, other) = match (x.erased(), y.erased()) {
-            _ if x.asks() => return true,
-            (Some(held), Some(other)) => (held, other),
-            _ if x.equals(&y) => continue,
-            _ => return true,
-        };
-        if !seen.insert((held.address(), other.address())) {
-            continue;
-        }
-        let family = held.family();
-        if family != other.family() || held.size() != other.size() {
+        let (held, other) = (x.erased(), y.erased());
+        let family_of = |held: &Option<Erased>| held.as_ref().map(Erased::family);
+        let family = family_of(&held).filter(|of_x| family_of(&other) == Some(*of_x));
+        if family != Some(Family::Optional) && x.asks() {
             return true;
+        }
+        let (Some(held), Some(other)) = (held, other) else {
+            match x.equals(&y) {
+                true => continue,
+                false => return true,
+            }
+        };
+        let Some(family) = family.filter(|_| held.size() == other.size()) else {
+            return true;
+        };
+        if family != Family::Optional && !seen.insert((held.address(), other.address())) {
+            continue;
         }
         let both = || held.items().into_iter().zip(other.items());
         match family {
             Family::Other => return true,
-            Family::List | Family::Entry => {}
+            Family::List | Family::Entry | Family::Optional => {}
             // The same keys in another order are the same set or map.
             Family::Set | Family::Map if both().all(|(x, y)| x.0.same(&y.0)) => {}
             _ if asks_within(&x) || !x.equals(&y) => return true,
@@ -622,10 +608,6 @@ impl Object for V {
 
     fn erased(&self) -> Option<Erased> {
         self.object()?.erased_any()
-    }
-
-    fn in_optional(&self) -> Option<V> {
-        self.object()?.in_optional_any()
     }
 
     fn null() -> Option<V> {
