@@ -126,6 +126,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 프로그램의 예외도 `jvm::Throwable`입니다. 클래스마다 그 `Throwable`을 보는 타입이 있습니다. `NotFound::catch(&e)`는 그 클래스나 하위 클래스의 예외일 때만 `Some`이고, `catch` 절의 순서대로 부르면 됩니다.
 - 예외가 선언한 필드는 `Throwable`에 함께 실려 다니고 `e.fields.code`로 읽습니다.
 - 생성자는 `NotFound::with_super(<super(..)로 만든 것>, NotFoundFields { .. })`입니다. `Throwable`을 담는 칸은 `jvm::Declared`라 `with_super`와 `catch`만 만들 수 있습니다. 구조체를 통째로 만들거나 상위 클래스가 아닌 예외를 넘긴 본문은 컴파일되지 않습니다. 인자를 `super(..)`에 넘기기만 하는 생성자는 규칙이 씁니다.
+- 하위 클래스의 `with_super`는 상위 클래스의 생성자가 만든 것으로 새 `Throwable`을 만듭니다. 그래서 하위 클래스가 있는 예외의 생성자는 만들고 있는 객체를 쓸 수 없고, 쓰면 변환이 멈춥니다. 하위 클래스가 없는 예외는 `with_super`로 객체를 만든 뒤에 씁니다.
 
 ### 모델이 채울 자리
 
@@ -189,8 +190,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
   - 람다가 될 수 있거나 타입 인자가 정해진 인터페이스의 제네릭 메서드(`<R> R accept(Visitor<R> v)`)
   - 인터페이스가 선언하고 JDK의 상위 클래스가 답하는 메서드 중 규칙이 모르는 것(`the method .. of an interface, which .. has from the JDK`)
   - 예외나 열거형이 구현한 인터페이스의 기본 메서드 가운데 JDK의 상위 클래스에도 있는 것(`Throwable`의 `getMessage`, `FileSystemException`의 `getFile`, `Enum`의 `name`). Java에서는 클래스의 메서드가 이깁니다: `the default getMessage() of Main.Reason, which Main.Ex has from java.lang.Throwable`
-  - 이름과 지운 매개변수 타입은 같고 돌려주는 타입이 달라, Java에서 서로 다른 두 메서드를 상위 클래스와 인터페이스에서 받는 클래스. `class Base { public String who(Object x) }`와 `interface Named<T> { default Object who(T x) }`가 있을 때의 `class Won extends Base implements Named<String>`입니다. `Named`로 부르면 `Named`의 것이, `Base`로 부르면 `Base`의 것이 불립니다: `the class Main.Won with the method who of Main.Base and that of Main.Named, which differ in what they give`
-  - 만들고 있는 객체를 쓰는(`register(this)`, 자기 메서드 호출) 열거형의 생성자. 하위 클래스가 있는 클래스는, 그 클래스가 바깥 객체나 메서드의 지역 변수를 쓸 때만 멈춥니다.
+  - 이름과 지운 매개변수 타입은 같고 돌려주는 타입이 달라, Java에서 서로 다른 두 메서드를 상위 클래스와 인터페이스에서 받는 클래스. `class Base { public String who(Object x) }`와 `interface Named<T> { default Object who(T x) }`가 있을 때의 `class Won extends Base implements Named<String>`입니다. `Named`로 부르면 `Named`의 것이, `Base`로 부르면 `Base`의 것이 불립니다: `the class Main.Won with the method who of Main.Base and that of Main.Named, which differ in what they give`. 둘을 함께 재정의한 다른 클래스(`class Own extends Base implements Named<Object>`)나, `Named`의 것을 재정의한 인터페이스를 거쳐도 같습니다. 그런 클래스나 인터페이스가 있으면 매개변수 타입이 다른 두 메서드도 Rust에서 함수 하나가 되어 멈춥니다. `class Bag { public String take(ArrayList<String> x) }`와 `interface Taker<T> { default String take(T x) }`를 함께 재정의한 클래스가 있을 때의 `class Crate extends Bag implements Taker<List<String>>`이고, `Crate`가 `take(List<String> x)`를 스스로 써도 멈춥니다: `the class Main.Crate with the method take of Main.Bag and that of Main.Taker, which differ in what they take`
+  - 만들고 있는 객체를 쓰는(`register(this)`, 자기 메서드 호출) 열거형의 생성자와, 하위 클래스가 있는 예외의 생성자. 필드 초기식과 초기화 블록, 상위 클래스의 생성자가 쓰는 것과 `getMessage()`처럼 JDK에서 물려받은 메서드를 부르는 것도 셉니다: `a constructor that uses the object it makes, in an exception with others below it (Main.App)`. 하위 클래스가 있는 다른 클래스는, 그 클래스가 바깥 객체나 메서드의 지역 변수를 쓸 때만 멈춥니다.
   - 하위 클래스가 제네릭 상위 클래스의 타입 인자를 정하는 것(`class Names extends Bag<String>`)
   - 필드가 있는 몸을 가진 열거형 상수, 열거형에는 없고 상수의 몸에만 있는 `toString`
   - 필드를 채우는 것 말고 다른 일을 할 수 있는 열거형의 정적 초기화, 디폴트 메서드가 있는 인터페이스의 정적 초기화

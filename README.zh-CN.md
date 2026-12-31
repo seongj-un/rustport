@@ -29,12 +29,12 @@ rustport 把 Python、TypeScript、C 和 Go 程序转换成 Rust，然后与原�
 | C | `samples/c/wordstat` 17/17 | `samples/c/blockpack` 14/14 |
 | Go | `samples/go/invstock` 31/31 | 不支持 |
 
-**当前版本还没有用真实模型做过转换。** 这些数字的含义如下。
+**在当前版本上，真实模型只完成过本仓库三个样例的部分转换。** 还没有在当前版本上用真实模型转换过整个程序。这些数字的含义如下。
 
 - **整体转换：** CI 重放 Claude 在 2026 年 12 月给出的回答（`tests/replay/`）。转换后的代码没有经过人工修改。此后规则和提示词有过改动，当前版本下模型转换其他程序的效果尚未测试。
 - **部分转换：** 函数体是人工编写的 Rust（`reference-partial/`）。这些数字说明连接两种语言的代码能正常工作，并不代表模型能写出函数体。
 - **Java：** `convert` 也接受 Java 程序，但只能整体转换。函数体只用手写的答案填写过（`tests/convert_java.rs`），从未用真实模型填写过。`samples/java/tabbook` 仍会停在需要正则表达式的 `split` 上。
-- **由模型填写的部分转换：** 在 Python、TypeScript 和 C 上测试过，但用的都是返回预设答案的假模型（`tests/partial_fill.rs`）。还没有用真实模型填写过部分转换。
+- **由模型填写的部分转换：** 2026 年 12 月 31 日，真实模型（`sonnet`）在 `samples/python/dupfind`、`samples/ts/namematch` 和 `samples/c/blockpack` 上各运行一次，填写了 `suggest` 排在最前的三个函数。三次都被接受（用例 15/15、14/14、14/14，模型调用共 4 次），CI 会重放录制的回答（`tests/replay/partial-*`）。在其他程序上的效果尚未测试。
 
 尚不支持：
 

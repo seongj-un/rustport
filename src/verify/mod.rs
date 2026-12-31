@@ -354,13 +354,27 @@ fn stop(state: &mut State, stop: Stop) {
 /// the model: also in a header with no functions (`types.h`), whose
 /// module comes before the modules that include it.
 fn fill_all(ctx: &Ctx<'_>, llm: &mut Llm<'_>, state: &mut State) {
+    let to_fill = |module: &str| -> Vec<&Slot> {
+        let slots = ctx.skeleton.module_slots(module).into_iter();
+        slots.filter(|s| s.rule_body.is_none()).collect()
+    };
+    // The modules the loop below asks about at least once.
+    let asked = ctx.skeleton.modules.iter().filter(|m| {
+        !to_fill(&m.name).is_empty()
+            || !prompt::missing_model_types(ctx.skeleton, &state.filled, &m.name).is_empty()
+    });
+    // `convert --partial` takes no Go or Java (`partial::check_lang`).
+    let instead = if ctx.skeleton.is_go() || ctx.skeleton.is_java() {
+        "뼈대만 쓰려면 --skeleton-only를 붙이세요(이 언어는 부분 변환을 하지 않습니다)"
+    } else {
+        "케이스가 있는 샘플이면 함수를 골라 convert --partial로 옮길 수 있고(고를 함수는 suggest가 보여 줍니다), 뼈대만 쓰려면 --skeleton-only를 붙이세요"
+    };
+    if let Err(e) = llm.expect_modules(asked.count(), instead) {
+        stop(state, e);
+        return;
+    }
     for module in &ctx.skeleton.modules {
-        let mut pending: Vec<&Slot> = ctx
-            .skeleton
-            .module_slots(&module.name)
-            .into_iter()
-            .filter(|s| s.rule_body.is_none())
-            .collect();
+        let mut pending = to_fill(&module.name);
         let missing_types =
             |filled: &Filled| prompt::missing_model_types(ctx.skeleton, filled, &module.name);
         let mut problems: Vec<Problem> = Vec::new();

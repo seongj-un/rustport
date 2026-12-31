@@ -549,6 +549,7 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
 ## 상한
 
 - 변환 한 번의 LLM 호출: 40회. 닿으면 멈추고 보고서에 남깁니다.
+  - 채울 것이 있는 모듈마다 요청이 하나 이상이므로, 그런 모듈이 상한보다 많으면 첫 호출 전에 그 수와 상한을 적고 멈춥니다(issue #416, 모든 언어). 종료 코드는 1이고, 폴더에는 뼈대와 보고서가 남습니다. 규칙이 모두 쓴 모듈은 묻지 않으므로 세지 않고, 함수가 없어도 모델이 정할 타입이 있는 C 헤더는 셉니다. 모듈 수가 상한과 같거나 적으면 진행하고, 다시 묻다가 상한에 닿으면 위처럼 멈춥니다. `--skeleton-only`는 묻지 않으므로 멈추지 않습니다.
 - 함수 하나의 컴파일 오류 재시도: 3회. 케이스 수정이 그 함수를 다시 쓰면 라운드마다 다시 3회입니다(함수 하나에 최대 12회). 비교 실패 수정 라운드: 3회.
 - 사용 한도 오류(429)나 다른 모델 호출 실패가 나면 다시 시도하지 않고 바로 멈춥니다. 봇들이 같은 구독 한도를 쓰기 때문입니다.
   - 사용 한도 오류인지는 `claude`가 한 말에서만 읽습니다(issue #185). `claude`가 낸 오류 결과와, 결과 없이 오류로 끝났을 때의 표준 오류가 그것입니다. 거기에 `rate limit`, `rate_limit`, `usage limit`, `too many requests`가 있거나(대소문자 무시), `429`가 영문자나 숫자에 붙지 않고 따로 있으면 사용 한도 오류로 적습니다. `1,429`나 `0.429`처럼 `.`이나 `,`로 다른 숫자에 이어진 것은 따로 있는 것이 아닙니다.
@@ -615,7 +616,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `generic-tuples-py`: 제네릭 `NamedTuple`. `json.dumps`는 매개변수가 없을 때와 같이 목록을 씁니다.
   - `tuple-bases`: Python의 `namedtuple(..)`과 `NamedTuple(..)` 호출을 상속한 클래스, 규칙이 알 수 없는 상위 클래스.
   - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
-- 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
+- 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`). 채울 모듈 40개는 진행하고 41개는 호출 0회로 멈추는 것(`tests/convert.rs`).
 - 유니언의 판별 값: `tests/fixtures/convert/tags`를 가짜 백엔드로 변환해, 변형 이름이 겹치는 값(`+`, `-`, `*`와 `a`, `A`)을 원본과 똑같이 출력하는지 케이스로 확인합니다(`tests/convert.rs`).
 - 비동기 코드: `tests/fixtures/convert/async-tasks`(파일을 읽고 고쳐 쓰며 마지막 `main()`의 오류를 잡음)와 `async-fails`(잡지 않은 오류로 종료 코드 1)를 손으로 채운 답과 가짜 백엔드로 변환해, Node로 기록한 케이스와 비교합니다(`tests/convert.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
@@ -634,4 +635,4 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
 
 - 언제: 녹화 키는 모델, 시스템 프롬프트, 프롬프트 전체입니다. 그래서 프롬프트 문구, 런타임 `js.rs`의 주석(개요가 프롬프트에 들어감), 뼈대 규칙, 중간 표현 중 하나만 바뀌어도 녹화가 모두 맞지 않습니다. 재생에서 녹화가 없으면 요청을 녹화 폴더에 `<키>.missed.json`으로 남기고, 가장 비슷한 녹화(보통 같은 목적과 모듈)와 처음 달라지는 줄을 보여 줍니다. 그 줄이 의도한 변경인지 먼저 확인합니다(`*.missed.json`은 git이 무시합니다).
 - 누가: 변환기를 바꾼 작성자가 같은 PR에서 다시 녹화합니다. 실제 모델 호출은 그 라운드 지시서의 상한(전체 변환 횟수, 회당 40회)을 지키고, 429가 나면 다시 시도하지 않고 멈춥니다.
-- 어떻게: `rustport convert samples/ts/ledger --out <새 폴더> --record-llm <빈 폴더> --target-dir <폴더>`로 19/19를 확인합니다. 녹화에 홈 경로, 임시 경로, `reference-rust`, 자격 정보 문자열이 없는지 grep한 뒤 `tests/replay/ts-ledger/`를 통째로 바꾸고, `cargo test --test convert`로 재생을 확인합니다.
+- 어떻게: `rustport convert samples/ts/ledger --out <새 폴더> --record-llm <빈 폴더> --target-dir <폴더>`로 19/19를 확인합니다. 녹화에 홈 경로, 임시 경로, `reference-rust`와 `reference-partial`, 이름과 메일, 자격 정보 문자열이 없는지 grep하고, 수정 요청(되먹임)이 있으면 거기에 실린 케이스의 인자와 입력도 공개해도 되는 것인지 읽어 본 뒤 `tests/replay/ts-ledger/`를 통째로 바꾸고, `cargo test --test convert`로 재생을 확인합니다. `committed_recordings_hold_no_reference_path_or_login`이 `tests/replay/`의 모든 폴더에서 경로와 자격 정보의 흔한 모양을 찾지만, 이름과 메일, 케이스의 내용은 찾지 못합니다. 부분 변환의 녹화(`tests/replay/partial-*`)는 그 폴더의 `rustport-recording.json`에 적힌 `selected`를 그 순서대로 `--partial`에 주어 같은 방법으로 다시 만들고, `cargo test --test partial_fill`로 재생을 확인합니다.
