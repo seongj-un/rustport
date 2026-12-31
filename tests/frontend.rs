@@ -10176,6 +10176,19 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             "const all: Sink[] = [new Memory(\"a\")];\nconst count = <T>(x: T | Sink): number => 1;\nconst groups = <T>(x: T | Sink[]): number => 1;\nconst same = <T>(x: T | string): T | string => x;\nconsole.log(all.map(count), [all].map(groups), [1].map(count), [[1]].map(groups), [new Memory(\"b\")].map(same));",
             None,
         ),
+        // A function that gives a promise on gives what was waited for.
+        (
+            "async function open() { return new Memory(\"m\"); }\nasync function strict() { return new Strict(); }\nfunction pass(b: boolean): Promise<Sink> { return b ? open() : strict(); }\nasync function main() { lend(await pass(true)); }\nmain();",
+            None,
+        ),
+        (
+            "const m = new Memory(\"m\");\nasync function open() { return m; }\nfunction pass(): Promise<Sink> { return open(); }\nasync function main() { lend(await pass()); m.write(\"a\"); }\nmain();",
+            Some((3, AGAIN)),
+        ),
+        (
+            "async function open(): Promise<Sink> { return new Memory(\"m\"); }\nfunction pass(): Promise<any> { return open(); }\nasync function main() { await pass(); }\nmain();",
+            Some((2, USE)),
+        ),
         // Classes and interfaces no trait is written for.
         (
             "class Arrow { name = \"\"; lines: string[] = []; write = (l: string): void => { this.lines.push(l); }; size() { return 0; } }\nnew Logger(new Arrow());",

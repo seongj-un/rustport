@@ -310,6 +310,10 @@ export function classObjects({
     return held.size > 0;
   }
 
+  const isPromise = (type) => type?.symbol?.name === "Promise" && !isProjectFile(type.symbol.declarations?.[0]?.getSourceFile());
+  /** What is waited for in a promise, which Rust has at once (issue #269). */
+  const settled = (type) => (isPromise(type) ? checker.getTypeArguments(type)[0] ?? type : type);
+
   const isNothing = (type) => (type.flags & ts.TypeFlags.Void) !== 0;
 
   function look(e) {
@@ -323,6 +327,8 @@ export function classObjects({
     // Of `await open()` the value that is waited for goes on (issue #269).
     if (givesOn(e) || ts.isAwaitExpression(placeOf(e).parent)) return;
     let wanted = checker.getContextualType(e);
+    const waits = isPromise(wanted);
+    wanted = settled(wanted);
     // The names of `const { lines } = sink` ask for no type.
     const at = placeOf(e).parent;
     const unpacked = ts.isVariableDeclaration(at) && !ts.isIdentifier(at.name) && at.type === undefined;
@@ -336,10 +342,9 @@ export function classObjects({
       return;
     }
     let type = checker.getTypeAtLocation(e);
-    // `return open()` in an `async` function gives what `open` promises.
-    if (target && type.symbol?.name === "Promise" && !isProjectFile(type.symbol.declarations?.[0]?.getSourceFile())) {
-      type = checker.getTypeArguments(type)[0] ?? type;
-    }
+    // `return open()` gives what `open` promises, in an `async` function and
+    // in one that gives the promise on.
+    if (target || waits) type = settled(type);
     const narrowed = narrowedFrom(e, type);
     if (narrowed) refuse(narrowed, e, OTHER_USE);
     if (target) {
