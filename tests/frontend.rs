@@ -5377,7 +5377,14 @@ const second = head.next!;
         let text = format!(
             "{rows}{above}\nconst best = rows[0]!;\nconsole.log(best.done, rows.length);\n"
         );
-        cases.push((text, vec![4], vec![]));
+        // A kept function that has one of `rows` holds a copy of it and
+        // changes that: line 3 is refused for itself (issue #275).
+        let refused = if above.contains("undo") {
+            vec![3, 4]
+        } else {
+            vec![4]
+        };
+        cases.push((text, refused, vec![]));
     }
     // What a method gives may be `best`, and it changes.
     for given in [
@@ -8097,6 +8104,308 @@ fn a_kept_function_is_refused_by_whatever_name_its_object_changes() {
     assert_eq!(found, expected);
 }
 
+/// `process` keeps what listens to it until the program ends, by whatever name
+/// it is known (issue #275).
+const HEARD_BY_PROCESS: &str = r#"import proc from "node:process";
+interface Store { rows: string[] }
+class App {
+  n = 0;
+  constructor(readonly name: string) {}
+  exit(): void { process.on("exit", () => console.log(this.n)); } // refused
+  signal(): void { process.once("SIGINT", () => { console.log(this.n); }); } // refused
+  named(): void { const bye = (): void => { console.log(this.n); }; proc.prependListener("exit", bye); } // refused
+  bound(): void { process.on("exit", this.show.bind(this)); } // refused
+  other(): void { const p = process; p.addListener("SIGTERM", () => this.show()); } // refused
+  fixed(): void { process.on("exit", () => console.log(this.name)); }
+  nothing(): void { process.on("SIGINT", function () { console.log("Exiting..."); process.exit(); }); }
+  show(): void { console.log(this.n); }
+  add(): void { this.n += 1; }
+}
+function hook(store: Store): void { process.on("exit", () => console.log(store.rows.length)); }
+function count(rows: string[]): void { process.on("exit", () => console.log(rows.length)); rows.push("b"); } // refused
+let total = 0;
+process.on("exit", () => console.log(total));
+class Process { on(name: string, f: () => void): void { f(); } }
+const mine = new Process();
+class Own { n = 0; start(): void { mine.on("exit", () => { this.n += 1; }); } }
+const app = new App("app");
+app.exit(); app.signal(); app.named(); app.bound(); app.other(); app.fixed(); app.nothing(); app.add();
+const store: Store = { rows: [] };
+hook(store); // refused
+store.rows.push("a");
+count([]);
+new Own().start();
+total += 1;
+"#;
+
+#[test]
+fn a_function_that_process_calls_later_is_a_kept_one() {
+    let (found, expected) = refused_lines(HEARD_BY_PROCESS);
+    assert_eq!(expected.len(), 7);
+    assert_eq!(found, expected);
+}
+
+/// The parameter of a function that is given to another one, or is in a table,
+/// is like that of a function with a name (issue #275).
+const OVER_A_PARAMETER_OF_AN_ARROW: &str = r#"interface Row { n: number }
+interface Payload { value: string; issues: string[]; addIssue?: (text: string) => void }
+type Job = () => unknown;
+const jobs: Job[] = [];
+class Check { constructor(readonly run: (payload: Payload) => void) {} }
+function check(run: (payload: Payload) => void): Check { return new Check(run); }
+function superRefine(refine: (value: string, payload: Payload) => void): Check {
+  return check((payload) => {
+    payload.addIssue = (text) => { payload.issues.push(text + payload.value); }; // refused
+    refine(payload.value, payload);
+  });
+}
+function use(visit: (row: Row) => void, row: Row): void { visit(row); }
+function keep(row: Row): void { jobs.push(() => row.n); }
+
+const given: Row = { n: 1 };
+use((row) => { jobs.push(() => row.n); }, given); // refused
+given.n = 5;
+const passed: Row = { n: 1 };
+use((row) => { keep(row); }, passed); // refused
+passed.n = 5;
+const still: Row = { n: 1 };
+still.n = 2;
+use((row) => { row.n += 1; jobs.push(() => row.n); }, still);
+use((row) => { row.n += 1; jobs.push(() => row.n); row.n += 1; }, { n: 1 }); // refused
+
+const table: Record<string, (row: Row) => void> = { keep: (row) => { jobs.push(() => row.n); } };
+const inTable: Row = { n: 1 };
+table["keep"](inTable); // refused
+inTable.n = 5;
+interface Command { run: (row: Row, args: string[]) => void }
+const command: Command = { run(row) { jobs.push(() => row.n); } }; // takes less than is asked for
+const inMethod: Row = { n: 1 };
+command.run(inMethod, []); // refused
+inMethod.n = 5;
+
+interface Named { rows: number[]; name: string }
+function named(visit: (named: Named) => void): void { visit({ rows: [], name: "a" }); }
+named(({ rows, name }) => { jobs.push(() => rows.length); rows.push(1); }); // refused
+named(({ rows, name }) => { jobs.push(() => name); rows.push(1); });
+
+// What a function in a function is called with is a local variable there.
+function local(): void {
+  const add = (row: Row): void => { jobs.push(() => row.n); };
+  const own: Row = { n: 1 };
+  add(own);
+  own.n = 5;
+}
+local();
+const checked: Payload = { value: "x", issues: [] };
+superRefine((value, payload) => { if (value === "x") payload.addIssue!("bad "); }).run(checked);
+console.log(checked.issues.join(), jobs.map((job) => job()).join());
+"#;
+
+#[test]
+fn a_kept_function_over_the_parameter_of_an_arrow_is_refused_where_that_changes() {
+    let (found, expected) = refused_lines(OVER_A_PARAMETER_OF_AN_ARROW);
+    assert_eq!(expected.len(), 7);
+    assert_eq!(found, expected);
+}
+
+/// A new list or object of what is in a field is not the field: only what
+/// changes in its members is a change of what the field holds (issue #275).
+const NEW_LISTS_OF_A_FIELD: &str = r#"interface Row { n: number; tags: string[] }
+type Job = () => string;
+const jobs: Job[] = [];
+function sorted(names: string[]): string[] { names.sort(); return names; }
+
+class Own {
+  names: string[] = ["b", "a"];
+  counts = new Map<string, number>([["a", 1]]);
+  table: Record<string, number> = { a: 1 };
+  rows: Row[] = [{ n: 1, tags: [] }];
+  keep(): void {
+    jobs.push(() => this.names.join() + this.counts.size + JSON.stringify(this.table) + this.rows.map((row) => row.n).join());
+  }
+  spread(): number { const all = { ...this.table }; all.b = 2; delete all.a; return Object.keys(all).length; }
+  map(): number { const all = new Map(this.counts); all.set("b", 2); return all.size; }
+  filter(): string { const some = this.names.filter((name) => name !== ""); some.sort(); some.push("z"); return some.join(); }
+  chain(): string { return [...this.names].sort().join() + this.names.slice().reverse().join() + sorted([...this.names]).join(); }
+  assign(): number { const all = Object.assign({}, this.table); all.b = 2; return all.b; }
+  rest(): number { const [first, ...rest] = this.names; rest.push(first); return rest.length; }
+  list(): number { const rows = [...this.rows]; rows[0] = { n: 2, tags: [] }; rows.push(rows[0]); return rows.length; }
+}
+class Member { rows: Row[] = [{ n: 1, tags: [] }]; keep(): void { jobs.push(() => String(this.rows[0].n)); } up(): void { const rows = [...this.rows]; rows[0].n = 5; } } // refused
+class Inner { rows: Row[] = [{ n: 1, tags: [] }]; keep(): void { jobs.push(() => this.rows[0].tags.join()); } up(): void { const rows = this.rows.filter((row) => row.n > 0); rows[0].tags.push("x"); } } // refused
+class Itself { rows: number[] = [2, 1]; keep(): void { jobs.push(() => this.rows.join()); } up(): void { const rows = this.rows.sort(); rows.push(3); } } // refused
+class Either { rows: number[] = [2, 1]; keep(): void { jobs.push(() => this.rows.join()); } up(copy: boolean): void { const rows = copy ? [...this.rows] : this.rows; rows.push(3); } } // refused
+class Through { rows: number[] = [2, 1]; keep(): void { jobs.push(() => this.rows.join()); } up(): void { const rows = new Proxy(this.rows, {}); rows.push(3); } } // refused
+
+// A list that is put back is the one of the field from then on.
+interface Store { rows: number[]; name: string }
+function keep(store: Store): void { jobs.push(() => String(store.rows.length)); }
+function back(store: Store): void { const rows = [...store.rows]; store.rows = rows; keep(store); rows.push(2); store.name = "b"; } // refused
+function first(store: Store): void { const rows = [...store.rows]; rows.sort(); store.name = "b"; }
+function own(): void { const store: Store = { rows: [1], name: "a" }; keep(store); first(store); }
+
+// Who has an element of a list does not see the list get longer.
+class Longer { rows: Row[] = [{ n: 1, tags: [] }]; keep(): void { const row = this.rows[0]; jobs.push(() => String(row.n)); } up(): void { this.rows.push({ n: 2, tags: [] }); } }
+
+const all = new Own();
+all.keep();
+console.log(all.spread(), all.map(), all.filter(), all.chain(), all.assign(), all.rest(), all.list());
+const others = [new Member(), new Inner(), new Itself(), new Through(), new Longer()];
+for (const other of others) { other.keep(); other.up(); }
+const either = new Either();
+either.keep(); either.up(false);
+back({ rows: [1], name: "a" });
+own();
+console.log(jobs.map((job) => job()).join(" "));
+"#;
+
+#[test]
+fn a_change_of_a_new_list_is_none_of_the_field_it_was_made_of() {
+    let (found, expected) = refused_lines(NEW_LISTS_OF_A_FIELD);
+    assert_eq!(expected.len(), 6);
+    assert_eq!(found, expected);
+}
+
+/// A variable that holds one of what is in a list or a map is a part of it:
+/// the one of a loop, what `find` and `get` give, the parameter of a callback
+/// of `forEach`, `[row] = rows` (issue #275).
+const OVER_ONE_OF_A_LIST: &str = r#"interface Row { n: number }
+type Job = () => unknown;
+const jobs: Job[] = [];
+class Shop {
+  rows: Row[] = [{ n: 1 }];
+  by = new Map<string, Row>([["a", { n: 1 }]]);
+  table: Record<string, Row> = { a: { n: 1 } };
+  queue: Row[] = [{ n: 1 }];
+  still: Row[] = [{ n: 1 }];
+  loop(): void { for (const row of this.rows) jobs.push(() => row.n); } // refused
+  found(): void { const row = this.rows.find((each) => each.n === 1)!; jobs.push(() => row.n); } // refused
+  each(): void { this.rows.forEach((row) => { jobs.push(() => row.n); }); } // refused
+  mapped(): Job[] { return this.rows.map((row) => () => row.n); } // refused
+  assigned(): void { let row: Row; [row] = this.rows; jobs.push(() => row.n); } // refused
+  got(): void { const row = this.by.get("a") ?? { n: 0 }; jobs.push(() => row.n); } // refused
+  pairs(): void { for (const [key, row] of this.by) jobs.push(() => key + row.n); } // refused
+  values(): void { for (const row of Object.values(this.table).filter((each) => each.n > 0)) jobs.push(() => row.n); } // refused
+  entries(): void { for (const [key, row] of Object.entries(this.table)) jobs.push(() => key + row.n); } // refused
+  itself(): void { for (const row of this.queue) jobs.push(() => { row.n += 1; }); } // refused
+  given(): void { for (const row of this.rows) jobs.push(keep(row)); } // refused
+  fixed(): void { for (const row of this.still) jobs.push(() => row.n); }
+  keys(): void { for (const [key] of Object.entries(this.table)) jobs.push(() => key); }
+  taken(): void { const row = this.rows.pop()!; jobs.push(() => row.n); }
+  up(): void { this.rows[0].n = 5; this.by.get("a")!.n = 5; this.table.a.n = 5; this.still.push({ n: 2 }); this.still.reverse(); }
+}
+function keep(row: Row): Job { return () => row.n; }
+
+// Of a parameter: what comes later counts, in a loop what the same round does.
+function before(rows: Row[]): void { for (const row of rows) { row.n += 1; jobs.push(() => row.n); } }
+function beforeEach(rows: Row[]): void { rows.forEach((row) => { row.n += 1; jobs.push(() => row.n); }); }
+function loopBefore(rows: Row[]): void { for (const row of rows) row.n = 5; for (const row of rows) jobs.push(() => row.n); }
+function after(rows: Row[]): void { for (const row of rows) { jobs.push(() => row.n); row.n += 1; } } // refused
+function loopAfter(rows: Row[]): void { for (const row of rows) jobs.push(() => row.n); for (const row of rows) row.n = 5; } // refused
+
+// Of a variable of the module, which a kept function reads itself by its name.
+const known: Row[] = [{ n: 1 }];
+function ofModule(): void { for (const row of known) jobs.push(() => row.n); } // refused
+function whole(): void { const all = known; jobs.push(() => all.length); } // refused
+function byName(): void { jobs.push(() => known[0].n); }
+function change(): void { known[0].n = 5; known.push({ n: 2 }); }
+for (const row of known) jobs.push(() => row.n); // refused
+for (const row of known) { const mine = { n: row.n }; jobs.push(() => mine.n); mine.n += 1; }
+
+// An object that a variable of the module, or a pattern, gets.
+interface Store { rows: number[] }
+let current: Store = { rows: [] };
+function use(store: Store): void { jobs.push(() => store.rows.length); }
+function moved(): void { const store: Store = { rows: [] }; current = store; use(store); current.rows.push(1); } // refused
+function apart(store: Store): void { use(store); let rows: number[]; [rows] = [store.rows]; rows.push(1); } // refused
+
+// Another value in the place of one, a function or a string: the variable
+// holds what it did.
+class Slots {
+  rows: Row[] = [{ n: 1 }];
+  table: Record<string, Row> = { a: { n: 1 } };
+  runs: Record<string, () => number> = { a: () => 1 };
+  names: string[] = ["a"];
+  replaced(): void { for (const row of this.rows) jobs.push(() => row.n); for (const row of Object.values(this.table)) jobs.push(() => row.n); }
+  functions(): void { for (const run of Object.values(this.runs)) jobs.push(() => run()); for (const name of this.names) jobs.push(() => name); }
+  list(): void { const rows = this.rows; jobs.push(() => rows[0].n); } // refused
+  up(): void { this.rows[0] = { n: 5 }; this.table["a"] = { n: 5 }; this.runs.a = () => 5; this.names[0] = "b"; }
+}
+
+// The list of the function itself, as any local variable.
+function own(names: string[]): void { const rows = names.map((name) => ({ n: name.length })); for (const row of rows) jobs.push(() => row.n); rows[0].n = 5; }
+
+const shop = new Shop();
+shop.loop(); shop.found(); shop.each(); jobs.push(...shop.mapped()); shop.assigned(); shop.got(); shop.pairs(); shop.values(); shop.entries();
+shop.itself(); shop.given(); shop.fixed(); shop.keys(); shop.up(); shop.taken();
+before([{ n: 1 }]); beforeEach([{ n: 1 }]); loopBefore([{ n: 1 }]); after([{ n: 1 }]); loopAfter([{ n: 1 }]);
+ofModule(); whole(); byName(); change(); moved(); apart({ rows: [] }); own(["a"]);
+const slots = new Slots();
+slots.replaced(); slots.functions(); slots.list(); slots.up();
+console.log(jobs.map((job) => job()).join());
+"#;
+
+#[test]
+fn a_kept_function_over_one_of_a_list_is_refused_where_that_changes() {
+    let (found, expected) = refused_lines(OVER_ONE_OF_A_LIST);
+    assert_eq!(expected.len(), 19);
+    assert_eq!(found, expected);
+}
+
+/// A method is called and a member set in more ways than `store.add()` and
+/// `store.rows = ..`: `S.prototype.add.call(store)`, `store["add"]()`,
+/// `Reflect.set(store, "rows", ..)`, a function `bind` made (issue #275).
+const BY_CALL_AND_REFLECT: &str = r#"class Store {
+  rows: number[] = [];
+  n = 0;
+  add(): void { this.rows.push(1); }
+  size(): number { return this.rows.length; }
+  up(): void { this.n += 1; }
+}
+const jobs: (() => number)[] = [];
+function keep(store: Store): void { jobs.push(() => store.rows.length); }
+function mark(k: number, store: Store): void { store.rows.push(k); }
+function called(): void { const store = new Store(); keep(store); store.add.call(store); } // refused
+function ofClass(): void { const store = new Store(); keep(store); Store.prototype.add.call(store); } // refused
+function byKey(): void { const store = new Store(); keep(store); store["add"](); } // refused
+function set(): void { const store = new Store(); keep(store); Reflect.set(store, "rows", [1, 2]); } // refused
+function defined(): void { const store = new Store(); keep(store); Object.defineProperty(store, "rows", { value: [1, 2, 3] }); } // refused
+function argument(): void { const store = new Store(); keep(store); mark.call(null, 1, store); } // refused
+function applied(): void { const store = new Store(); keep(store); mark.apply(null, [1, store]); } // refused
+function bound(): void { const store = new Store(); const add = store.add.bind(store); keep(store); add(); } // refused
+
+// Through a function that is seen to change another part of it.
+function behind(store: Store): void { Store.prototype.add.call(store); store.n = 1; }
+function through(): void { const store = new Store(); keep(store); behind(store); } // refused
+
+// Another part of it, another object, before it is kept, or nothing.
+function part(): void { const store = new Store(); keep(store); store.up.call(store); Reflect.set(store, "n", 4); }
+function other(): void { const store = new Store(); keep(store); store.add.call(new Store()); }
+function before(): void { const store = new Store(); store.add.call(store); [1].forEach(store.add.bind(store)); store.add.bind(store)(); keep(store); }
+function nothing(): void { const store = new Store(); keep(store); store.size.call(store); store["size"](); Reflect.get(store, "rows"); }
+
+class Own {
+  rows: number[] = [];
+  n = 0;
+  jobs: (() => number)[] = [];
+  wire(): void { this.jobs.push(() => this.rows.length); } // refused
+  count(): void { this.jobs.push(() => this.n); }
+  up(): void { Reflect.set(this, "rows", [1, 2]); }
+}
+
+called(); ofClass(); byKey(); set(); defined(); argument(); applied(); bound(); through(); part(); other(); before(); nothing();
+const own = new Own();
+own.wire(); own.count(); own.up();
+console.log(jobs.map((job) => job()).join(), own.jobs.map((job) => job()).join());
+"#;
+
+#[test]
+fn a_change_by_call_and_reflect_stops_a_kept_function() {
+    let (found, expected) = refused_lines(BY_CALL_AND_REFLECT);
+    assert_eq!(expected.len(), 10);
+    assert_eq!(found, expected);
+}
+
 /// What a function does counts for its callers also where only the type of a
 /// constant or of a member names it: `const bump: Run = (store) => ..`, and a
 /// method that takes less than its type gives (issue #232).
@@ -9536,7 +9845,7 @@ class Counter {
     return this.count;
   }
   up(): void { this.count += 1; }
-  later(): void { process.on("exit", () => { console.log(this.count); }); setTimeout(() => this.up(), 1); }
+  later(): void { setTimeout(() => this.up(), 1); }
   names(): string[] { return [...this.todos.values()].map((t) => t.text + this.count); }
 }
 function pick(todos: Todo[], cmd: string): number {
