@@ -142,7 +142,7 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
     - 패키지 변수에 둔 함수 리터럴(`var setup = func(m map[string]int) { .. }`)의 본문에서 담는 것, 가지고 있던 map을 돌려주는 클로저(`get := func() map[string]int { return m }`).
     - map이 든 값을 인터페이스에 담거나(`var h holder = cfg; h.fill()`) 메서드 값으로 둔 것(`f := cfg.fill`), 메서드가 리시버의 map을 읽기만 하는 명령에 담고 난 뒤 부른 쪽이 바꾸는 것(`cfg.setup(); cfg.items["q"] = 1`).
     - 별칭의 별칭이 네 번 넘게 이어진 매개변수나 패키지 변수.
-    - 넘겨받은 map을 리시버나 다른 매개변수가 가리키는 값에 두는 함수(`func (s *store) remember(m map[string]int) { s.last = m }`)와, 패키지 변수에 두는 함수 리터럴(`remember := func(m map[string]int) { last = m }`)에 넘긴 뒤 담은 것. `s.last`나 `last`로 닿는 것을 보지 못합니다.
+    - 넘겨받은 map을 리시버나 다른 매개변수가 가리키는 값에 두는 함수(`func (s *store) remember(m map[string]int) { s.last = m }`)와, 패키지 변수에 두는 함수 리터럴(`remember := func(m map[string]int) { last = m }`)이나 함수를 스무 번 넘게 이어 불러야 패키지 변수에 닿는 함수에 넘긴 뒤 담은 것. `s.last`나 `last`로 닿는 것을 보지 못합니다.
   - 바뀌지 않는 변수의 셀은 값 전체를 `Rc` 하나로 둡니다(`pub fn registry() -> Rc<HashMap<String, Rc<dyn Handler>>>`). 읽을 때마다 map을 복사하지 않습니다. 바뀌는 변수는 다른 변수처럼 상태(`REGISTRY_STATE`)입니다.
   - 이런 인터페이스를 오류 없이 돌려주는 함수가 nil을 줄 수 있으면(`h, ok := registry[name]; return h, ok`, IR `may_be_nil`) 시그니처는 모델이 정합니다(`Option`).
   - 메서드의 타입을 규칙이 옮기지 못하는 인터페이스는 모델이 `Clone`인 열거형으로 씁니다. 셀과 상태는 그 이름을 씁니다(`HashMap<String, Formatter>`). 뼈대만 볼 때(`--skeleton-only`)는 빈 타입을 대신 둡니다.
