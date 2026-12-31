@@ -5377,7 +5377,14 @@ const second = head.next!;
         let text = format!(
             "{rows}{above}\nconst best = rows[0]!;\nconsole.log(best.done, rows.length);\n"
         );
-        cases.push((text, vec![4], vec![]));
+        // A kept function that has one of `rows` holds a copy of it and
+        // changes that: line 3 is refused for itself (issue #275).
+        let refused = if above.contains("undo") {
+            vec![3, 4]
+        } else {
+            vec![4]
+        };
+        cases.push((text, refused, vec![]));
     }
     // What a method gives may be `best`, and it changes.
     for given in [
@@ -5513,12 +5520,10 @@ console.log(cwd.size, root.size);
         let file = format!("case{i}.ts");
         // One case has an `async` callback, which stops for its own reason.
         // Another sets `rows.length`, so any array may have empty places
-        // and is not printed (issue #268). Three keep a function that changes
-        // one of `rows`, which stops there too (issue #275).
+        // and is not printed (issue #268).
         let found = program.unsupported.iter().filter(|u| {
             u.file == file
                 && !u.construct.starts_with(rustport::ir::ASYNC_OUTSIDE_V1)
-                && !u.construct.starts_with(CALLBACK_OUTSIDE_V1)
                 && !u.construct.starts_with(NODE_OUTSIDE_V1)
         });
         let lines: Vec<u32> = found.map(|u| u.line).collect();
