@@ -460,6 +460,128 @@ fn bsearch_is_told_to_the_programs_that_call_the_library_s() {
     assert_eq!(calls(own), [""; 0]);
 }
 
+/// Issue #219: glibc's `qsort` puts the second element first only when the
+/// comparison answers with a positive number, so `return a > b;` sorts there
+/// and does not as an `Ordering`. The notes name the functions given to it
+/// that leave an answer out.
+#[test]
+fn a_comparison_that_leaves_an_answer_out_is_noted() {
+    let noted = |body: &str, given: &str| {
+        let program = program_of(&format!(
+            "#include <stdlib.h>
+#include <string.h>
+#define KEY(p) (*(const int *)(p))
+typedef int (*compare)(const void *, const void *);
+static int by_key(const void *a, const void *b) {{ {body} }}
+static void sort(int *all, compare given) {{ qsort(all, 3, sizeof *all, given); }}
+int main(void)
+{{
+    int all[] = {{3, 1, 2}};
+    qsort(all, 3, sizeof *all, {given});
+    sort(all, by_key);
+    return all[0];
+}}
+"
+        ));
+        assert_eq!(program.unsupported, [], "{body}");
+        let mut notes = program.notes.iter().filter_map(|n| {
+            let (_, rest) =
+                n.split_once("비교 함수가 음수, 0, 양수 가운데 하나를 돌려주지 않습니다(")?;
+            Some(rest.split_once(')')?.0.to_string())
+        });
+        let note = notes.next();
+        assert_eq!(notes.next(), None, "{body}");
+        note
+    };
+    for (body, left_out) in [
+        // The three of the public programs, the fourth and the fifth.
+        ("return KEY(a) > KEY(b);", Some("음수")),
+        (
+            "if (KEY(a) >= KEY(b)) return 1; else return 0;",
+            Some("음수"),
+        ),
+        ("return KEY(a) < KEY(b) ? -1 : 1;", Some("0")),
+        ("return !(KEY(a) <= KEY(b));", Some("음수")),
+        (
+            "int less = KEY(a) < KEY(b); if (less) return (int)(0); return (KEY(a) != KEY(b));",
+            Some("음수"),
+        ),
+        ("return -(KEY(a) < KEY(b));", Some("양수")),
+        ("return KEY(a) < KEY(b) ? -1 : 0;", Some("양수")),
+        // All three answers, or one that is not to be seen.
+        ("return KEY(a) < KEY(b) ? -1 : KEY(a) > KEY(b);", None),
+        (
+            "if (KEY(a) < KEY(b)) return -1; if (KEY(a) > KEY(b)) return 1; return 0;",
+            None,
+        ),
+        ("return (KEY(a) > KEY(b)) - (KEY(a) < KEY(b));", None),
+        ("return KEY(a) - KEY(b);", None),
+        ("if (a == b) return 0; return memcmp(a, b, 4);", None),
+        ("int more = KEY(a) > KEY(b); return more;", None),
+        // Everything is equal: both leave the array as it is.
+        ("(void)a; (void)b; return 0;", None),
+    ] {
+        let wanted = left_out.map(|answer| format!("by_key: {answer}"));
+        for given in ["by_key", "&by_key", "(compare)by_key"] {
+            assert_eq!(noted(body, given), wanted, "{body} {given}");
+        }
+    }
+}
+
+/// The comparison is the one the call sees: a static function of the same
+/// name in another file says nothing, and a program with a `qsort` of its
+/// own does not sort as glibc does.
+#[test]
+fn the_comparison_noted_is_the_one_given_to_the_library_s_qsort() {
+    let notes = |own: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let by = |answer: &str| {
+            format!("static int by(const void *a, const void *b) {{ return {answer}; }}\n")
+        };
+        let more = "*(const int *)a > *(const int *)b";
+        let all = "*(const int *)a - *(const int *)b";
+        for (name, source) in [
+            (
+                "a.c",
+                format!("{}int first(void) {{ return by(0, 0); }}\n", by(more)),
+            ),
+            (
+                "b.c",
+                format!(
+                    "#include <stdlib.h>\n{}void second(int *v) {{ qsort(v, 2, sizeof *v, by); }}\n",
+                    by(all)
+                ),
+            ),
+            (
+                "main.c",
+                format!(
+                    "{own}#include \"by.h\"\nint main(void)\n{{\n    int v[] = {{2, 1}};\n    qsort(v, 2, sizeof *v, by_more);\n    return v[0];\n}}\n"
+                ),
+            ),
+            (
+                "by.h",
+                "int by_more(const void *a, const void *b);\n".to_string(),
+            ),
+            (
+                "by.c",
+                format!(
+                    "#include \"by.h\"\nint by_more(const void *a, const void *b) {{ return {more}; }}\n"
+                ),
+            ),
+        ] {
+            fs::write(dir.path().join(name), source).unwrap();
+        }
+        let notes = extract_c(dir.path(), None).unwrap().notes;
+        let notes = notes.into_iter().filter(|n| n.contains("비교 함수가 음수"));
+        notes.collect::<Vec<_>>()
+    };
+    let noted = notes("#include <stdlib.h>\n");
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert!(noted[0].contains("(by_more: 음수)"), "{noted:?}");
+    let own = "#include <stddef.h>\nstatic void qsort(void *v, size_t n, size_t size, int (*by)(const void *, const void *)) { (void)v; (void)n; (void)size; (void)by; }\n";
+    assert_eq!(notes(own), [""; 0]);
+}
+
 /// Issue #184: `rand` gives glibc's numbers for a seed the program knows.
 /// Where the seed may change from run to run the call that gives it is
 /// listed: `time` always, `getpid` and its kin only in a program that calls
