@@ -55,7 +55,7 @@ bin = "csvsum"                  # cargo build --release가 만드는 실행 파�
 - `build`와 `run`은 임의 명령입니다. 샘플 폴더를 받아 `record`나 `compare`를 실행하는 것은 그 코드를 실행하는 것과 같습니다. 격리 안에서 돌지만([docs/sandbox.md](sandbox.md)), 남이 준 샘플 폴더는 남이 준 프로그램처럼 다뤄야 합니다.
 - `build`는 명령 한 번(`record`, `compare` 한 번)에 한 번만 임시 폴더에서 실행하고 결과를 재사용합니다. 환경은 케이스와 같은 깨끗한 환경이고 시간 제한은 300초입니다. 격리 안에서 샘플 `src/`를 읽고 그 임시 폴더에만 쓸 수 있으며, 빌드용 자원 상한이 걸립니다. C 샘플의 `cc`, `gcc`, `clang`에는 `-fsigned-char`를 더합니다([docs/convert-c.md](convert-c.md)의 "`char`의 부호").
 - Python 샘플은 `python3 -B`로 실행합니다. `-B`가 없으면 Python이 `src/__pycache__`를 써서 샘플 폴더가 바뀝니다.
-- TypeScript 샘플은 Node의 타입 제거로 `.ts`를 바로 실행합니다(`node --disable-warning=ExperimentalWarning {src}/main.ts`, Node 22.18 이상). 경고를 끄는 옵션은 Node 버전에 따라 stderr가 달라지지 않게 합니다.
+- TypeScript 샘플은 Node의 타입 제거로 `.ts`를 바로 실행합니다(`node --disable-warning=ExperimentalWarning {src}/main.ts`, Node 24 이상). 경고를 끄는 옵션은 Node 버전에 따라 stderr가 달라지지 않게 합니다.
 - Go 샘플은 `src/`가 모듈 하나입니다(`go.mod`, 표준 라이브러리만). 빌드는 `["go", "-C", "{src}", "build", "-trimpath", "-o", "{bin}", "."]`, 실행은 `["{bin}"]`입니다. 빌드는 임시 폴더에서 돌기 때문에 `-C {src}`로 모듈 폴더에서 빌드합니다. Go 빌드에는 Go 설정이 더해집니다(`GOTOOLCHAIN=local`, `GOPROXY=off`, `GOFLAGS=-mod=mod -buildvcs=false`(빌드가 git을 부르지 않음), `CGO_ENABLED=0`, `GOWORK=off`, `GOENV=off`, `GOTELEMETRY=off`, 빌드 임시 폴더 안의 `GOCACHE`·`GOPATH`·`GOMODCACHE`). 그래서 내려받기 없이 설치된 Go만 쓰고, 캐시는 빌드가 끝나면 함께 지워집니다. 케이스는 빌드된 실행 파일을 다른 언어와 같은 환경으로 실행합니다.
 - Java 샘플은 `src/`가 패키지의 뿌리입니다(`src/tabbook/Main.java`는 `tabbook.Main`). 표준 라이브러리만 쓰고 Maven이나 Gradle은 부르지 않습니다. 빌드는 `["javac", <JVM 옵션>, "--release", "25", "-d", "{bin}", "-sourcepath", "{src}", "{src}/tabbook/Main.java"]`, 실행은 `["java", <JVM 옵션>, "-cp", "{bin}", "tabbook.Main"]`입니다.
   - `{bin}`은 실행 파일이 아니라 `javac -d`가 만드는 클래스 폴더입니다.

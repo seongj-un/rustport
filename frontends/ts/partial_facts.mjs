@@ -21,6 +21,7 @@
 // read in linear time (tests/partial_ts.rs). Exit codes: 0 written, 1
 // syntax errors, 2 usage or I/O errors.
 
+import "./node_version.mjs";
 import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";

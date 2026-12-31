@@ -50,7 +50,7 @@ v1의 목표는 표준 라이브러리만 쓰는 작은 명령줄 프로그램�
 
 | 언어 | 도구 |
 |---|---|
-| TypeScript | `node` 22.18 이상, `npm` |
+| TypeScript | `node` 24 이상, `npm` |
 | Python | `python3` 3.12 이상 |
 | C | `cc`, 그리고 `clang-18`이나 `clang` |
 | Go | `go` 1.27 |

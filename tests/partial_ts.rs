@@ -7060,9 +7060,6 @@ const NODE_FULL_HEAP: &str =
 /// limit). And a heap that fills ends by Node's own report with that
 /// eighth still free, where the kernel used to refuse memory to whatever
 /// asked next.
-///
-/// Node 22 maps the region as it compiles, not at start. There the region
-/// is room outside the heap, and that it is mapped is not asserted.
 #[test]
 fn ts_facts_run_node_inside_the_data_limit() {
     const MIB: u64 = 1024 * 1024;
@@ -7104,12 +7101,6 @@ fn ts_facts_run_node_inside_the_data_limit() {
         number("rwx_kb") * 1024,
     );
     let version = start["node"].as_str().unwrap_or_else(|| panic!("{start}"));
-    let major: u64 = version
-        .trim_start_matches('v')
-        .split('.')
-        .next()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("{version}"));
 
     let src = dir.path().join("src");
     module_name_shapes(&src, 4000);
@@ -7177,8 +7168,7 @@ fn ts_facts_run_node_inside_the_data_limit() {
     assert!(seen.threads > 0 && seen.data_kb > 0, "{seen:?}");
 
     // What is on top of the frontends' limit is the region `node` maps for
-    // compiled code: the region is no larger, and from Node 24 on, which
-    // maps all of it at start, no smaller.
+    // compiled code when it starts: the region is no larger and no smaller.
     let slack = 16 * MIB;
     assert!(
         rwx <= code + slack,
@@ -7186,14 +7176,12 @@ fn ts_facts_run_node_inside_the_data_limit() {
         rwx / MIB,
         code / MIB
     );
-    if major >= 24 {
-        assert!(
-            code <= rwx + slack,
-            "node {version} maps {} MiB writable and executable at start: the {} MiB on top of the data limit are more than that, and room it can fill",
-            rwx / MIB,
-            code / MIB
-        );
-    }
+    assert!(
+        code <= rwx + slack,
+        "node {version} maps {} MiB writable and executable at start: the {} MiB on top of the data limit are more than that, and room it can fill",
+        rwx / MIB,
+        code / MIB
+    );
     // What `node` can fill is inside the frontends' limit: what it has at
     // start without that region, its heap, and an eighth outside the heap.
     let outside = budget / 8;
@@ -7462,5 +7450,109 @@ fn linking_2000_ts_functions_runs_in_time() {
         "n=2000 {:.2}s, n=4000 {:.2}s",
         took[0],
         took[1]
+    );
+}
+
+/// Issue #385: how a case of a TypeScript original ends that fills its
+/// memory. A case runs `node` without options under 2 GiB of data
+/// (`Limits::CASE`), and the region V8 maps for compiled code is inside
+/// them: the first line shown has what `node` starts with. The case here
+/// has less, so that the test does not fill 2 GiB: rustport runs under a
+/// lower hard limit, which it cannot raise for what it starts. Three times
+/// the region leaves room for the heap V8 then picks, half the limit and
+/// the young objects, as 2 GiB do.
+///
+/// It ends by signal 6 after a report that memory ran out. Which one it is
+/// depends on the version: a `node` that reads `RLIMIT_DATA` (24.24.0)
+/// fills its heap and Node reports that, one that does not has a heap as
+/// large as the machine allows and the kernel refuses first. `record`
+/// takes the end as it is, the signal for the exit code and what was
+/// printed until then, and finds the same on the next run (the report has
+/// addresses and times, so the case does not compare stderr).
+#[test]
+fn a_typescript_case_that_fills_its_memory_ends_with_signal_6() {
+    use rustport::sandbox::Limits;
+    const MIB: u64 = 1024 * 1024;
+    let code = rustport::frontend::node_limits().data - Limits::FRONTEND.data;
+    let limits = Limits {
+        data: 3 * code,
+        ..Limits::CASE
+    };
+    assert!(limits.data < Limits::CASE.data);
+    let dir = tempfile::tempdir().unwrap();
+    let minute = std::time::Duration::from_secs(60);
+
+    let script = dir.path().join("start.mjs");
+    write(&script, NODE_AT_START);
+    let mut spec = Run::new("node").arg(&script).spec(minute);
+    spec.limits = Some(Limits::CASE);
+    let out = rustport::exec::run(&spec).unwrap_or_else(|e| panic!("{e:?}"));
+    let start: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    let mib = |key: &str, unit: u64| start[key].as_u64().unwrap() / unit;
+
+    let sample = dir.path().join("hoard");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"hoard\"\nlang = \"ts\"\ndescription = \"keeps every array it makes\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"hoard\"\n",
+    );
+    write(
+        &sample.join("cases/full/case.toml"),
+        "stderr = \"ignore\"\ntimeout_secs = 60\n",
+    );
+    write(
+        &sample.join("src/main.ts"),
+        "const kept: number[][] = [];\nconsole.log(\"filling\");\nfor (;;) kept.push(new Array<number>(1 << 16).fill(kept.length));\n",
+    );
+    let run = |args: &[&str]| {
+        let mut spec = rustport().args(args).arg(&sample).spec(2 * minute);
+        spec.limits = Some(limits);
+        rustport::exec::run(&spec).unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let marker = sample.join("src/main.ts");
+    let (out, seen) = watching_node(marker.to_str().unwrap(), || run(&["record"]));
+    let expected = |file: &str| {
+        fs::read_to_string(sample.join("cases/full/expected").join(file))
+            .unwrap_or_else(|e| panic!("{file}: {e}: {}", String::from_utf8_lossy(&out.stderr)))
+    };
+    let report = expected("stderr");
+    let said = report
+        .lines()
+        .find(|line| line.starts_with("FATAL ERROR: ") || line.contains("std::bad_alloc"))
+        .unwrap_or_else(|| panic!("no line about memory: {report}"));
+    show_when_passing(&format!(
+        "a typescript case: node {} has {} MiB of data at start under {} MiB ({} MiB of it writable and executable, {} MiB resident), heap limit {} MiB; one that fills its memory had {} MiB at most ({} MiB resident) under {} MiB and ended with {}: {said}",
+        start["node"].as_str().unwrap(),
+        mib("data_kb", 1024),
+        Limits::CASE.data / MIB,
+        mib("rwx_kb", 1024),
+        mib("resident_kb", 1024),
+        mib("heap_limit", MIB),
+        seen.data_kb / 1024,
+        seen.resident_kb / 1024,
+        seen.data_limit / MIB,
+        expected("exit_code").trim(),
+    ));
+
+    // The region is in what a case starts with, and the case had the limit
+    // this test set, not the 2 GiB.
+    assert!(mib("rwx_kb", 1024) + 16 >= code / MIB, "{start}");
+    assert_eq!(seen.data_limit, limits.data, "{seen:?}");
+    assert!(seen.data_kb * 1024 <= limits.data, "{seen:?}");
+    assert!(
+        said.contains("JavaScript heap out of memory") || said.contains("std::bad_alloc"),
+        "{said}"
+    );
+    assert_eq!(expected("exit_code"), "signal 6\n");
+    assert_eq!(expected("stdout"), "filling\n");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("결과: 1/1 케이스를 기록했습니다"), "{text}");
+    let again = run(&["record", "--check"]);
+    let text = String::from_utf8_lossy(&again.stdout);
+    assert!(again.status.success(), "{text}");
+    assert!(
+        text.contains("결과: 1/1 케이스가 저장된 기대 결과와 같습니다"),
+        "{text}"
     );
 }

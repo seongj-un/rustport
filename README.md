@@ -50,7 +50,7 @@ The goal for v1 is to convert a small command-line program that uses only the st
 
 | Language | Tools |
 |---|---|
-| TypeScript | `node` 22.18 or later, `npm` |
+| TypeScript | `node` 24 or later, `npm` |
 | Python | `python3` 3.12 or later |
 | C | `cc`, and `clang-18` or `clang` |
 | Go | `go` 1.27 |

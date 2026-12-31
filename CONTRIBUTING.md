@@ -23,7 +23,7 @@ One principle decides most questions: **rustport must not be wrong without sayin
 You need Linux with Landlock ABI 3 or later (Linux 6.2 or later). On macOS or Windows, use a Linux virtual machine. The tests cover every language, so install all of these:
 
 - Rust 1.100.0 with `rustfmt` and `clippy`
-- Node.js 22.18 or later, with `npm`
+- Node.js 24 or later, with `npm`
 - Python 3.12 or later
 - `cc` and `clang-18`
 - Go 1.27 (CI uses 1.27.5)

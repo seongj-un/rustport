@@ -9,6 +9,7 @@
 // files: the compiler host refuses every other path. Exit codes: 0 written,
 // 1 the sources have syntax errors, 2 usage or I/O errors.
 
+import "./node_version.mjs";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";

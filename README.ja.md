@@ -50,7 +50,7 @@ v1 の目標は、標準ライブラリだけを使う小さなコマンドラ�
 
 | 言語 | ツール |
 |---|---|
-| TypeScript | `node` 22.18 以降、`npm` |
+| TypeScript | `node` 24 以降、`npm` |
 | Python | `python3` 3.12 以降 |
 | C | `cc`、および `clang-18` または `clang` |
 | Go | `go` 1.27 |

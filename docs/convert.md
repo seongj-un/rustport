@@ -28,7 +28,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ## 단계
 
-1. **프런트엔드**: `frontends/ts/extract.mjs`가 TypeScript 컴파일러 API(6.0.3 고정, 타입 검사기 포함)로 `src/`를 읽어 중간 표현을 냅니다(`docs/ir.md`). 실행하려면 먼저 `npm ci --prefix frontends/ts`가 필요합니다.
+1. **프런트엔드**: `frontends/ts/extract.mjs`가 TypeScript 컴파일러 API(6.0.3 고정, 타입 검사기 포함)로 `src/`를 읽어 중간 표현을 냅니다(`docs/ir.md`). 실행하려면 Node 24 이상이 있어야 하고, 먼저 `npm ci --prefix frontends/ts`가 필요합니다.
 2. **뼈대(규칙)** `src/skeleton/`: TypeScript 파일마다 Rust 모듈 하나, 타입 선언, 함수 시그니처, 런타임 `src/js.rs`, 예외 `src/thrown.rs`, `src/main.rs`.
 3. **채우기(LLM)** `src/fill/`: 모듈마다 요청 하나로 그 모듈의 함수를 받고, 함수 하나씩 검사합니다.
 4. **검증 루프** `src/verify/`: 격리 안 빌드, 컴파일 오류를 함수별로 돌려주기, 케이스 실행과 차이 돌려주기.
