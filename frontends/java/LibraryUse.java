@@ -573,14 +573,28 @@ final class LibraryUse {
         Shapes.Shape array = flow.array(shapes.fresh(shapes.core(type).getKind() == TypeKind.ARRAY ? type : called.getReturnType()));
         Shapes.Shape held = receiver.args().length == 0 ? unknown() : isStream(receiver) ? receiver.args()[0] : item(receiver);
         shapes.flow(held, array.element());
-        if (args.size() == 1 && !isFunction(args.get(0)) && !fits(trees)) {
-            graph.mark(array.element().node(), Graph.NULL);
-            if (args.get(0).args().length > 0) {
-                // It is the array that was given, when that has room.
-                shapes.flow(array, args.get(0));
+        boolean isMade = args.size() == 1 && called.getParameters().get(0).asType().getKind() != TypeKind.ARRAY;
+        if (args.size() == 1 && !(isMade ? makes(trees) : fits(trees))) {
+            if (!isMade || !isStream(receiver)) {
+                graph.mark(array.element().node(), Graph.NULL);
+            }
+            // It is the array that was given, when that has room, and the one that a function gives.
+            Shapes.Shape function = isMade ? shapes.asSuper(args.get(0), Project.element(called.getParameters().get(0).asType())) : null;
+            Shapes.Shape given = !isMade ? args.get(0) : function != null && function.args().length > 0 ? function.args()[0] : null;
+            if (given != null && given.args().length > 0) {
+                shapes.flow(array, given);
             }
         }
         return array;
+    }
+
+    /** {@code String[]::new} and {@code n -> new String[n]}: the array is as long as what goes in, and nobody else has it. */
+    private static boolean makes(List<? extends ExpressionTree> trees) {
+        ExpressionTree function = trees == null ? null : trees.get(0);
+        return function instanceof MemberReferenceTree reference && reference.getMode() == MemberReferenceTree.ReferenceMode.NEW
+                || function instanceof LambdaExpressionTree lambda && lambda.getBody() instanceof NewArrayTree array
+                && array.getDimensions().size() == 1
+                && array.getDimensions().get(0).toString().equals(lambda.getParameters().get(0).getName().toString());
     }
 
     /** {@code new String[0]} and {@code new String[list.size()]}: no room is left. */
@@ -623,8 +637,9 @@ final class LibraryUse {
             } else if (name.equals("removeIf") || name.equals("replaceAll") ? !isQuiet(trees) : !ORDER_FREE.contains(name)) {
                 flow.order(site, receiver);
             }
-        } else if (name.equals("flatMapping") && args.get(0).args().length > 0 && Loud.isLoud(project, flow, trees)) {
-            // As for flatMap: the elements come in the order of the streams that the function gives.
+        } else if (name.equals("flatMapping") && args.get(0).args().length > 0
+                && (trees == null || !isFree(trees.get(1)) || Loud.isLoud(project, flow, trees))) {
+            // As for flatMap: the elements come in the order of the streams that the function gives, and so go to the collector.
             flow.order(site, args.get(0).args()[args.get(0).args().length - 1]);
         }
         for (int i = 0; i < args.size(); i++) {
@@ -765,9 +780,10 @@ final class LibraryUse {
                 || shapes.unboxed(shapes.core(shape.type())) != null || element.getQualifiedName().contentEquals("java.math.BigInteger"));
     }
 
-    /** Whether a collector gives the same whatever the order. */
-    private static boolean isFree(ExpressionTree collector) {
-        if (!(collector instanceof MethodInvocationTree call)) {
+    /** Whether a collector gives the same whatever the order. One that a method of the program gives may be any. */
+    private boolean isFree(ExpressionTree collector) {
+        if (!(collector instanceof MethodInvocationTree call) || !(flow.element(call) instanceof ExecutableElement method)
+                || !((TypeElement) method.getEnclosingElement()).getQualifiedName().contentEquals("java.util.stream.Collectors")) {
             return false;
         }
         String name = call.getMethodSelect() instanceof MemberSelectTree select ? select.getIdentifier().toString()

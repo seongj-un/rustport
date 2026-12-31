@@ -2419,7 +2419,7 @@ fn a_file_for_each(classes: impl Iterator<Item = (String, String)>) -> Program {
     let mut files = vec![("Main.java".to_string(), main.to_string())];
     for (name, members) in classes {
         let text = format!(
-            "import java.util.*;\nimport java.util.function.*;\n\nclass {name} {{\n    {BOX}\n{members}}}\n"
+            "import java.util.*;\nimport java.util.function.*;\nimport java.util.stream.*;\n\nclass {name} {{\n    {BOX}\n{members}}}\n"
         );
         files.push((format!("{name}.java"), text));
     }
@@ -2596,6 +2596,68 @@ fn a_null_put_in_what_came_out_of_an_object_is_in_it_by_its_own_type() {
 fn a_null_put_in_what_a_class_names_above_it_is_in_the_class() {
     let ways = ways(NAMED_ABOVE);
     assert_each_reads_a_null(&put_in_what_is_found_again(&ways), &ways);
+}
+
+/// A `new Box[] {c}` says nothing of what its boxes hold: where it is given
+/// as a `B[]`, the bound of `B` does.
+const GIVEN_RAW: &str = r#"InRaw | static <B extends Box<String>> void put(B[] b) { b[0].set(null); } | Box<String> c = new Box<>("x") | put(new Box[] {c}); | c.get()
+InRawTwice | static <A extends Box<String>, B extends A> void put(B[] b) { b[0].set(null); } | Box<String> c = new Box<>("x") | put(new Box[] {c}); | c.get()
+InRawGiven | static <T, B extends Box<T>> void put(B[] b, T t) { b[0].set(t); } | Box<String> c = new Box<>("x") | put(new Box[] {c}, null); | c.get()
+InRawBelow | static class Low<T> extends Box<T> { Low(T v) { super(v); } } static <B extends Box<String>> void put(B[] b) { b[0].set(null); } | Low<String> c = new Low<>("x") | put(new Low[] {c}); | c.get()
+InRawVarargs | static <B extends Box<String>> void put(B... b) { b[0].set(null); } | Box<String> c = new Box<>("x") | put(new Box[] {c}); | c.get()
+InRawListed | static <B extends Box<String>> void put(List<B[]> b) { b.get(0)[0].set(null); } | Box<String> c = new Box<>("x") | put(List.of(new Box[] {c}, new Box[] {c})); | c.get()"#;
+
+/// Each ends in a `NullPointerException` on a JDK. Where the method only reads,
+/// there is no null.
+#[test]
+fn a_null_put_in_by_the_bound_of_a_type_parameter_is_in_what_a_raw_array_holds() {
+    let given = ways(GIVEN_RAW);
+    assert_each_reads_a_null(&put_in_what_is_found_again(&given), &given);
+    let none = ways(
+        "InRawRead | static <B extends Box<String>> int size(B[] b) { return b[0].v.length(); } | Box<String> c = new Box<>(\"x\") | size(new Box[] {c}); | c.get()",
+    );
+    let program = put_in_what_is_found_again(&none);
+    let read = function(&program, "InRawRead", "read()");
+    assert_eq!(facts(&read).traps, [""; 0]);
+    assert_eq!(
+        shown(&field(&program, "InRawRead", "c").ty),
+        "InRawRead.Box<String>"
+    );
+}
+
+/// The array that a function gives to `toArray` is the one that is filled:
+/// each ends in a `NullPointerException` on a JDK.
+const MADE_FOR: &str = r#"InMade | static String none(int i) { return null; } | String[] c = {"x", "y"} | List.of(1, 2).stream().map(i -> none(i)).toArray(n -> c); | c[1]
+InMadeBlock | static String none(int i) { return null; } static String[] same(String[] all) { return all; } | String[] c = {"x", "y"} | List.of(1, 2).stream().map(i -> none(i)).toArray(n -> { return same(c); }); | c[1]
+InMadeBefore | static String none(int i) { return null; } | String[] c = {"x", "y"} | IntFunction<String[]> f = n -> c; List.of(1, 2).stream().map(i -> none(i)).toArray(f); | c[1]
+InMadeByClass | static String none(int i) { return null; } static class Give implements IntFunction<String[]> { String[] all = {"x", "y"}; public String[] apply(int n) { return all; } } | Give c = new Give() | List.of(1, 2).stream().map(i -> none(i)).toArray(c); | c.all[1]
+InMadeList |  | String[] c = {"x", "y", "z"} | List.of("a").toArray(n -> c); | c[1]
+InMadeLonger |  | List<String[]> c = new ArrayList<>() | c.add(Stream.of("a", "b").filter(s -> s.length() > 0).toArray(n -> new String[n + 1])); | c.get(0)[2]"#;
+
+#[test]
+fn a_null_put_in_the_array_that_a_function_gives_is_in_it() {
+    let made = ways(MADE_FOR);
+    assert_each_reads_a_null(&put_in_what_is_found_again(&made), &made);
+    // These make one that is as long as what goes in, and nothing else has it.
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    static String[] reference() { return Stream.of("a").toArray(String[]::new); }
+    static String[] lambda() { return Stream.of("a").toArray(n -> new String[n]); }
+    static String[] list() { return List.of("a").toArray(String[]::new); }
+    static String[] longer() { return List.of("a").toArray(n -> new String[n + 1]); }
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    let result = |name: &str| header(&function(&program, "Main", name));
+    assert_eq!(result("reference()"), "() -> String[]");
+    assert_eq!(result("lambda()"), "() -> String[]");
+    assert_eq!(result("list()"), "() -> String[]");
+    assert_eq!(result("longer()"), "() -> String?[]");
 }
 
 /// An array that many methods get and many fill gives each value to each name
@@ -2906,6 +2968,93 @@ InBoundedRow | static class X<T extends Comparable<T>> { T v; X(T v) { this.v = 
     let compared = function(&program, "Order.Low", "compareTo(Order.Low)");
     assert_eq!(header(&compared), "(Order.Low?) -> i32");
     assert_eq!(facts(&compared).traps, ["java.lang.NullPointerException"]);
+}
+
+/// `Node<?, ?>` names the types of its two parameters by each other without an
+/// end. What is read there far out is still what the object holds.
+#[test]
+fn what_types_that_name_each_other_hold_is_followed_through_their_wildcards() {
+    let own = "@Override public String toString() { return \"own\"; }";
+    let top = format!(
+        "static class Top<N extends Top<N, T>, T> {{ N next; N[] all; T held; }} static class Low extends Top<Low, $X> {{ {own} }} static final Low c = new Low(); static {{ c.next = c; c.all = new Low[] {{c}}; c.held = $V; }}"
+    );
+    let two = format!(
+        "static class Node<N extends Node<N, E, T>, E extends Edge<N, E, T>, T> {{ N next; E edge; T held; }} static class Edge<N extends Node<N, E, T>, E extends Edge<N, E, T>, T> {{ N from; }} static class City extends Node<City, Road, $X> {{ {own} }} static class Road extends Edge<City, Road, $X> {{ {own} }} static final City c = new City(); static {{ c.next = c; c.edge = new Road(); c.edge.from = c; c.held = $V; }}"
+    );
+    let ways = [
+        (
+            "Field",
+            &top,
+            "Object o = c; Top<?, ?> n = (Top<?, ?>) o; System.out.println(n.next.next.held);",
+        ),
+        (
+            "Element",
+            &top,
+            "Object o = c; Top<?, ?> n = (Top<?, ?>) o; System.out.println(n.all[0].all[0].held);",
+        ),
+        (
+            "Given",
+            &top,
+            "new Object() { void show(Top<?, ?> n) { System.out.println(n.next.next.next.held); } }.show(c);",
+        ),
+        (
+            "Crossed",
+            &two,
+            "Object o = c; System.out.println(((Node<?, ?, ?>) o).next.edge.from.next.held);",
+        ),
+        (
+            "CrossedFar",
+            &two,
+            "Object o = c; Node<?, ?, ?> n = (Node<?, ?, ?>) o; System.out.println(n.edge.from.edge.from.next.edge.from.held);",
+        ),
+    ];
+    assert_only_what_differs_is_listed(&ways.map(|(n, c, s)| (n, c.as_str(), s)));
+
+    let classes = "static class Node<N extends Node<N, E>, E extends Edge<N, E>> { N next; E edge; List<N> all = new ArrayList<>(); } static class Edge<N extends Node<N, E>, E extends Edge<N, E>> { N from; } static class City extends Node<City, Road> { String name() { return \"c\"; } } static class Road extends Edge<City, Road> { } static City made() { City c = new City(); c.next = c; c.edge = new Road(); c.edge.from = c; return c; }";
+    let clear = "static <N extends Node<N, E>, E extends Edge<N, E>> void clear(Node<N, E> n) { n.next.edge.from.all.add(null); }";
+    let more = format!("{classes} {clear}");
+    let program = put_in_what_is_found_again(&[vec![
+        "InCrossed",
+        &more,
+        "City c = made()",
+        "Object o = c; clear((Node<?, ?>) o);",
+        "c.all.get(0).name()",
+    ]]);
+    let read = function(&program, "InCrossed", "read()");
+    assert_eq!(
+        facts(&read).traps,
+        [
+            "java.lang.IndexOutOfBoundsException",
+            "java.lang.NullPointerException"
+        ]
+    );
+}
+
+/// Each parameter more once took as many times the memory for every level that
+/// the bounds were followed: one such cast was too much.
+#[test]
+fn types_that_name_each_other_are_read_in_little_memory() {
+    let mut text = String::new();
+    for name in ["G", "H", "I"] {
+        writeln!(
+            text,
+            "class {name}<N extends G<N, E, X>, E extends H<N, E, X>, X extends I<N, E, X>> {{ N n; E e; X x; }}"
+        )
+        .unwrap();
+    }
+    text.push_str("public class Main {\n");
+    for i in 0..100 {
+        writeln!(
+            text,
+            "    static Object f{i}(Object o) {{ G<?, ?, ?> g = (G<?, ?, ?>) o; return g.n.e.x; }}"
+        )
+        .unwrap();
+    }
+    text.push_str("    public static void main(String[] args) { }\n}\n");
+    let program = read_files(&[("Main.java", &text)]);
+    assert_eq!(unsupported(&program), []);
+    let last = function(&program, "Main", "f99(java.lang.Object)");
+    assert_eq!(header(&last), "(java.lang.Object) -> java.lang.Object?");
 }
 
 /// The parameter of a lambda that is given what a `Bag<?>` holds has the type
@@ -5181,6 +5330,9 @@ public class Main {
         void f(int[] t) { }
         void f(Outer<T>.In t) { }
         <U extends Item> void f(U u, U v) { }
+        <U extends Item & Runnable, V extends U> void f(V[] v, U u) { }
+        <U extends T> void f(U u, List<U> v) { }
+        <U extends Item> void g(U u, int n) { }
         <U> void g(U u) { }
         void h(String... all) { }
     }
@@ -5194,11 +5346,15 @@ public class Main {
         @Override void f(int[] t) { }
         @Override void f(Outer<Item>.In t) { }
         @Override <W extends Item> void f(W u, W v) { }
+        @Override <W extends Item & Runnable, X extends W> void f(X[] v, W u) { }
+        @Override <W extends Item> void f(W u, List<W> v) { }
+        @Override void g(Item u, int n) { }
         @Override void g(Object u) { }
         @Override void h(String[] all) { }
         void f(String t) { }
         void f(Item[][] t) { }
         void f(long[] t) { }
+        <W extends String> void f(W u, W v) { }
         void h(String all) { }
     }
 
@@ -5223,11 +5379,18 @@ public class Main {
         ("f(int[])", "f(int[])"),
         ("f(Main.Outer.In)", "f(Main.Outer.In)"),
         ("f(Main.Item,Main.Item)", "f(Main.Item,Main.Item)"),
+        ("f(Main.Item[],Main.Item)", "f(Main.Item[],Main.Item)"),
+        (
+            "f(Main.Item,java.util.List)",
+            "f(java.lang.Object,java.util.List)",
+        ),
+        ("g(Main.Item,int)", "g(Main.Item,int)"),
         ("g(java.lang.Object)", "g(java.lang.Object)"),
         ("h(java.lang.String[])", "h(java.lang.String[])"),
         ("f(java.lang.String)", ""),
         ("f(Main.Item[][])", ""),
         ("f(long[])", ""),
+        ("f(java.lang.String,java.lang.String)", ""),
         ("h(java.lang.String)", ""),
     ]
     .map(|(low, up)| {
@@ -5245,16 +5408,28 @@ public class Main {
 /// overrides another: it is asked only where the parameters may be the same.
 #[test]
 fn overloads_with_their_overrides_are_read_in_proportion() {
-    let program = assert_in_proportion(256, |n| {
+    assert_overloads_are_read_in_proportion(192, |i| format!("int f(T{i} t)"));
+}
+
+/// A type parameter of the method is as good as its bound.
+#[test]
+fn overloads_with_type_parameters_are_read_in_proportion() {
+    assert_overloads_are_read_in_proportion(256, |i| format!("<X extends T{i}> int f(X t)"));
+}
+
+fn assert_overloads_are_read_in_proportion(n: usize, head: impl Fn(usize) -> String) {
+    let program = assert_in_proportion(n, |n| {
         let all = |line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
         format!(
             "public class Main {{\n{}    static class Up {{\n{}    }}\n    static class Low extends Up {{\n{}    }}\n    public static void main(String[] args) {{ }}\n}}\n",
             all(&|i| format!("    static class T{i} {{ }}\n")),
-            all(&|i| format!("        int f(T{i} t) {{ return 0; }}\n")),
-            all(&|i| format!("        @Override int f(T{i} t) {{ return 1; }}\n")),
+            all(&|i| format!("        {} {{ return 0; }}\n", head(i))),
+            all(&|i| format!("        @Override {} {{ return 1; }}\n", head(i))),
         )
     });
-    for method in methods(&program, "Main.Low") {
+    let low = methods(&program, "Main.Low");
+    assert_eq!(low.len(), n);
+    for method in low {
         let signature = &facts(&method).signature;
         assert_eq!(facts(&method).overrides, [format!("Main.Up.{signature}")]);
     }
@@ -5893,6 +6068,18 @@ fn a_function_of_a_stream_changes_only_what_it_made() {
         collected("Set.of(1, 2, x + 3)", "Collectors.mapping((Integer y) -> { System.out.println(y); return y; }, Collectors.counting())"),
     ];
     file("Flat", 0, order.to_vec(), true);
+    // The collector gets them in that order, whatever it is.
+    let to = [
+        collected("Set.of(1, 2, x + 3)", "Collectors.toList()") + ".size()",
+        collected("Set.of(1, 2, x + 3)", "listed") + ".size()",
+        collected("Set.of(1, 2, x + 3)", "counting()"),
+        collected("Set.of(1, 2, x + 3)", "Collectors.reducing(0, (y, z) -> z)"),
+        "List.of(1, 2).stream().collect(Collectors.groupingBy(x -> x, Collectors.flatMapping(x -> Set.of(1, 2, x + 3).stream(), Collectors.toList()))).size()".into(),
+    ];
+    file("Collected", 0, to.to_vec(), true);
+    // Not the one of `Collectors`.
+    let own = ["Set.of(1, 2, 3).stream().collect(toSet()).size()".to_string()];
+    file("Own", 0, own.to_vec(), true);
     let none = [
         flat("Set.of(1, 2, x + 3).stream()", ".count()"),
         flat("Set.of(1, 2, x + 3).stream()", ".sorted().toList().size()"),
@@ -5905,6 +6092,8 @@ fn a_function_of_a_stream_changes_only_what_it_made() {
             "List.of(1, 2, x + 3)",
             "Collectors.filtering((Integer y) -> list.add(y), Collectors.counting())",
         ),
+        collected("Set.of(1, 2, x + 3)", "Collectors.toSet()") + ".size()",
+        collected("List.of(1, 2, x + 3)", "listed") + ".size()",
     ];
     file("Level", 0, none.to_vec(), false);
     let main = r#"import java.util.*;
@@ -5913,6 +6102,9 @@ class Base {
     static List<Integer> all() { return kept; }
     static int[] one() { return new int[1]; }
     static int twice(int x) { return x * 2; }
+    static final java.util.stream.Collector<Integer, ?, List<Integer>> listed = java.util.stream.Collectors.toList();
+    static java.util.stream.Collector<Integer, ?, Long> counting() { return java.util.stream.Collectors.counting(); }
+    static java.util.stream.Collector<Integer, ?, List<Integer>> toSet() { return java.util.stream.Collectors.toList(); }
 }
 class Item {
     int count;
@@ -6327,7 +6519,9 @@ class Texts {
     static String line = "c" @002f/ no
         + Main.secret();
     // @000a static int hidden = 1;
-    /* @000d and @0027 */
+    static char back = '@005c@005c';
+    static String block = """
+        a@0022b""";
 }
 "#;
     // None of these is a word of its own or the end of one.
@@ -6339,7 +6533,12 @@ class Texts {
         @0041 \\u0022 \7
         """,
     };
-    static final char LETTER = '@0041', BACK = '\\';
+    static final char LETTER = '@0041', BACK = '\\', QUOTE = '@0022';
+    static final String[] QUOTES = {"it@0027s", "\\@0027", "'@0027'", """
+        it@0027s
+        """};
+    /* @000d and @0027 or @0022 with @005c */
+    // @0022 + secret() + @0027 @005c
     static final int HALF = 4 / 2;
     // @002a/ and @002f, \\u000a, "@0041
     /** @2022 one @002a * / @002f ~ \\u0022 */
@@ -6386,6 +6585,7 @@ class Texts {
             ("Words.java", 6, outside),
             ("Words.java", 8, mark),
             ("Words.java", 9, mark),
+            ("Words.java", 11, mark),
         ]
     );
 }

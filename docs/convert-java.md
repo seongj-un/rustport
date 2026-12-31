@@ -160,8 +160,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 프런트엔드가 멈추는 것: 스레드, 리플렉션, 시각, 허용 목록(`frontends/java/LibraryTable.java`)에 없는 JDK 멤버와 라이브러리, 실행마다 달라지는 순서와 글. [ir.md](ir.md)의 `unsupported`에 있습니다.
   - 상위 클래스의 메서드가 실행할 때만 인터페이스의 메서드를 대신하는 클래스: `interface Greeter<T> { default String greet(T t) }`와 `class Base { public String greet(Object o) }`가 있을 때의 `class Hello extends Base implements Greeter<String>`. `javac`에게는 다른 메서드이지만 JVM은 `Base`의 것을 부릅니다. 컴파일러가 더한 메서드도 같습니다(`class Base implements Fn<CharSequence>`의 `greet(CharSequence)`는 JVM에 `greet(Object)`로도 있습니다). 한쪽 메서드의 이름을 바꾸면 됩니다(`Hello`에 `greet(String)`을 적으면 컴파일되지 않습니다).
 - 원문을 쓰인 그대로 읽으면 Java와 다른 낱말이 되는 글자(`frontends/java/Escapes.java`). Java는 낱말을 나누기 전에 유니코드 이스케이프를 그 글자로 바꾸므로 `"\u0022 + f() + \u0022"`는 `f()`를 부르는 코드인데, 규칙은 원문을 그대로 읽습니다.
-  - 멈추는 것: 리터럴과 주석 밖의 이스케이프(`spl\u0069t`), 따옴표·역슬래시·줄바꿈이 되는 이스케이프(주석 안도), 주석을 끝내는 이스케이프(`\u002a/`), 8진 이스케이프를 잇는 이스케이프(`"\1\u0032"`), 이름 속의 보이지 않는 글자(U+200D 등)
-  - 글자 하나를 나타낼 뿐인 것(`"\uAC00"`, `"\u001b[0m"`)과 이스케이프가 아닌 것(`"\\u0022"`)은 그대로 받습니다.
+  - 멈추는 것: 리터럴과 주석 밖의 이스케이프(`spl\u0069t`), 낱말을 끝내거나 다음 글자의 뜻을 바꾸는 따옴표·역슬래시·줄바꿈의 이스케이프(문자열 안의 `\u0022`, 리터럴 안의 `\u005c`, `//` 주석 안의 `\u000a`), 주석을 끝내는 이스케이프(`\u002a/`), 8진 이스케이프를 잇는 이스케이프(`"\1\u0032"`), 이름 속의 보이지 않는 글자(U+200D 등)
+  - 글자 하나를 나타낼 뿐인 것(`"\uAC00"`, `"\u001b[0m"`, `"it\u0027s"`, `'\u0022'`, 주석 안의 `\u0022`)과 이스케이프가 아닌 것(`"\\u0022"`)은 그대로 받습니다.
 - 위에 프로그램의 타입이 한 줄로 25개를 넘는 타입. 타입마다 아래의 모든 타입을 담는 enum과 위의 모든 타입으로 가는 변환을 쓰므로 뼈대가 깊이의 세제곱으로 커집니다(200단이면 139 MB).
 - 런타임에 없거나 규칙의 이름표에 아직 넣지 않은 JDK 멤버와 타입: `the JVM runtime has no java.lang.Math.sin(double)`.
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.
@@ -173,7 +173,7 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 스트림
   - 변환 전에 멈추는 것: `parallel()`과 `parallelStream()`, 허용 목록에 없는 멤버(`Collectors.teeing`, `mapMulti`, `Stream.builder`, `onClose`).
   - 순서가 실행마다 달라지는 원천(`Set.of(1, 2).stream()`)에서 그 순서가 드러나는 것. 끝 연산이 순서와 상관없어도(`count`, `sum`, `sorted`) 스트림에 준 함수가 출력하거나 자기 것이 아닌 것을 바꾸면 멈춥니다. 자기 것으로 보는 것은 그 함수 안에서 `new`나 배열로 만든 것(그것을 담은 지역 변수, `subList`나 `keySet`처럼 그것의 한 부분도)과 받은 원소 자체뿐입니다. 필드, 매개변수, 메서드가 돌려준 것(`groups.get(k).add(x)`), `for`가 꺼낸 것, 배열 안의 배열은 바꾸면 멈춥니다. `Iterator`나 `Random`에서 다음 값을 꺼내는 것도 바꾸는 것입니다.
-    `flatMap`이나 `Collectors.flatMapping`의 함수가 그런 스트림을 줄 때 그 뒤에 준 함수와, 순서가 실행마다 달라지는 `Set`과 `Map`의 `removeIf`와 `replaceAll`에 준 함수도 같은 기준으로 봅니다. `removeIf`와 `replaceAll`은 변수에 담긴 함수를 주면 무엇을 하는지 보지 않고 멈춥니다.
+    `flatMap`이나 `Collectors.flatMapping`의 함수가 그런 스트림을 줄 때 그 뒤에 준 함수와, 순서가 실행마다 달라지는 `Set`과 `Map`의 `removeIf`와 `replaceAll`에 준 함수도 같은 기준으로 봅니다. `removeIf`와 `replaceAll`은 변수에 담긴 함수를 주면 무엇을 하는지 보지 않고 멈춥니다. `flatMapping`의 안쪽 수집기도 순서를 드러내면 멈춥니다. `toSet()`과 `counting()`은 괜찮고, `toList()`는 멈추고, 변수에 담겼거나 메서드가 돌려준 수집기는 무엇인지 보지 않고 멈춥니다.
   - 실행 중에 이유를 말하고 멈추는 것: 스트림이 도는 동안 바뀐 `LinkedList`, `TreeSet`, `TreeMap`, 비어 있지 않은 맵에 모으는 `groupingBy`, 그 맵을 다 채우기 전이나 도중에 난 예외 뒤에 쓰는 것, `Collector`끼리의 `equals`. JDK의 결과가 내부 구조에 달려 있습니다.
   - 순서가 실행마다 달라지는 원천에서 모은 결과에 그 순서가 드러나면 실행 중에 멈춥니다: 목록과 `joining`, 원소가 둘 이상인 `LinkedHashMap`과 `LinkedHashSet`, 한 칸에 열쇠가 둘 이상이거나 표의 크기가 순서에 달린 `HashMap`(도는 순간), 직접 쓴 `equals`나 `compareTo`가 같다고 하는 두 객체 가운데 하나만 남는 것.
 - `StackOverflowError`, `OutOfMemoryError`, `VirtualMachineError`를 잡는 `catch`. Rust에서는 스택이 넘치거나 메모리가 모자라면 잡을 수 없이 끝납니다.
