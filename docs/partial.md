@@ -354,7 +354,17 @@ target/debug/rustport convert samples/python/dupfind \
 - 그래서 원본이 가장 오래 걸리는 케이스를 `heaviest_case`(`name`, `original_ms`, `partial_ms`, 같은 기준의 `met`)로 따로 적습니다. 샘플에서는 벤치 케이스입니다(dupfind의 `bench-many-names`, namematch의 `bench-generated`, blockpack의 `bench`). 두 시간이 모두 있는 케이스가 없으면 `null`입니다.
 - 수락했지만 합계가 기준에 못 미치면 합계와 그 케이스의 시간을 한 줄씩 알립니다.
 
-**녹화와 재생.** `--record-llm <빈 폴더>`는 요청과 응답을 전체 변환과 같은 형식으로 남기고, 먼저 녹화 정보(`rustport-recording.json`: `kind`는 `partial`, `lang`, `selected`)를 씁니다. `--replay <폴더>`는 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 그 요청을 `<키>.missed.json`으로 남기고 멈추므로, 빈 폴더를 주면 모델을 부르지 않고 첫 프롬프트를 읽어 볼 수 있습니다. `tests/replay/`에는 실제 모델의 녹화만 둡니다. 부분 변환의 녹화는 `tests/replay/partial-<py|ts|c>-<샘플>/`(예: `partial-py-dupfind`)에 둡니다. 그 폴더는 시험(`every_recorded_partial_conversion_replays_and_is_accepted`)이 찾아서, 참조 폴더가 없는 샘플 사본에서 모델 없이 재생하고 다섯 조건으로 수락되는지 확인합니다. 선택은 녹화 정보의 `selected`를 그 순서대로, 모델 이름은 녹화된 요청의 것을 씁니다. 아직 커밋된 녹화가 없어서 이 시험은 지금 재생하는 것이 없습니다.
+**녹화와 재생.** `--record-llm <빈 폴더>`는 요청과 응답을 전체 변환과 같은 형식으로 남기고, 먼저 녹화 정보(`rustport-recording.json`: `kind`는 `partial`, `lang`, `selected`)를 씁니다. `--replay <폴더>`는 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 그 요청을 `<키>.missed.json`으로 남기고 멈추므로, 빈 폴더를 주면 모델을 부르지 않고 첫 프롬프트를 읽어 볼 수 있습니다. `tests/replay/`에는 실제 모델의 녹화만 둡니다. 부분 변환의 녹화는 `tests/replay/partial-<py|ts|c>-<샘플>/`(예: `partial-py-dupfind`)에 둡니다. 그 폴더는 시험(`every_recorded_partial_conversion_replays_and_is_accepted`)이 찾아서, 참조 폴더가 없는 샘플 사본에서 모델 없이 재생하고 다섯 조건으로 수락되는지 확인합니다. 선택은 녹화 정보의 `selected`를 그 순서대로, 모델 이름은 녹화된 요청의 것을 씁니다. 녹화를 커밋하기 전에는 [docs/convert.md](convert.md)의 "다시 녹화하기"에 적은 대로 경로, 자격 정보, 케이스의 내용을 확인합니다. 지금 있는 녹화는 `partial-py-dupfind`, `partial-ts-namematch`, `partial-c-blockpack` 셋입니다.
+
+**실제 모델로 돌린 결과.** 2026-12-31에 `sonnet`으로 샘플마다 한 번씩 돌렸고, 고른 함수는 그때 `suggest`가 앞세운 세 개입니다. 셋 다 다섯 조건으로 수락됐고 컴파일 수정이나 되먹임 요청은 없었습니다. 시간은 케이스의 합이고, macOS의 Docker(aarch64, 2코어)에서 한 번 잰 값이라 실행마다 조금씩 다릅니다.
+
+| 샘플 | 고른 함수 | 모델 호출 | 케이스 | 합계(원본 → 부분 변환) | 벤치 케이스(원본 → 부분 변환) |
+|---|---|---|---|---|---|
+| `samples/python/dupfind` | `near_pairs`, `edit_distance`, `group_pairs` | 1회 | 15/15 | 652.3 → 349.7ms | 340.3 → 32.4ms |
+| `samples/ts/namematch` | `matchAll`, `rank`, `minihttp.ts`의 `text` | 2회 | 14/14 | 903.5 → 897.2ms | 152.7 → 92.9ms |
+| `samples/c/blockpack` | `pack_block`, `rle_encode`, `unpack_block` | 1회 | 14/14 | 207.8 → 200.6ms | 190.0 → 190.9ms |
+
+셋 다 언어마다 둔 속도 기준을 채웠습니다. 다만 namematch의 합계는 기준(원본보다 빠름) 자체가 재는 때마다 뒤집힐 수 있습니다. 예외로 끝나 원본의 길로 돌아간 케이스 `bad-limit` 하나의 차이(74.3 → 59.7ms)가 합계의 차이보다 크고, 손으로 쓴 답으로 쟀을 때는 합계가 기준을 채우지 못했습니다. 이득은 벤치 케이스에서 보입니다. blockpack은 원본과 거의 같고, 기준(10% 이내)에는 여유가 있습니다. namematch의 `text`는 호출당으로는 느려졌습니다([docs/partial-ts.md](partial-ts.md)의 속도 절에 적은 이유와 같습니다).
 
 **시험**(`tests/partial_fill.rs`). `claude`는 실행하지 않습니다. 시험이 넣는 가짜 백엔드가 손으로 쓴 답(`tests/fixtures/partial-fill/dupfind/textcore.rs`. 샘플의 원본만 보고 쓴 것)을 돌려주고, 샘플은 `reference-partial/` 없이 복사해 씁니다. 고른 함수는 `near_pairs`, `edit_distance`, `group_pairs`로 고정합니다(`suggest`의 3위부터는 잰 시간에 따라 바뀜).
 
@@ -385,7 +395,7 @@ TypeScript(namematch)와 C(blockpack)도 같은 파일에서 같은 방식으로
 - `float`의 `sum()`: 답이 `py::sum`을 실제로 불렀는지는 검사하지 않습니다. 반복문으로 더한 답은 케이스가 그 합에 닿을 때 비교에서 차이로 드러납니다. `float` 사이의 `int`를 어떻게 더할지는 모듈을 불러들인 Python의 버전을 따르고, 버전을 읽지 못하면 3.14처럼 더합니다(위 "프롬프트에 들어가는 것"의 `float`의 `sum()`).
 - 함수 대조가 시그널이 아닌 방식으로 끝나면(시간 제한 600초, 0이 아닌 종료 코드) 되먹임 없이 채우기를 끝냅니다. 그때까지의 상태와 채우기 보고서는 남습니다.
 - 컴파일 오류에서 빼는 두 줄은 지금 rustc(1.100)의 문장에 맞춘 것입니다. 긴 타입의 파일 이름을 다른 문장으로 알리는 rustc에서는 그 요청의 녹화가 재생되지 않을 수 있고, 긴 타입 오류의 시험이 그것을 잡습니다.
-- 실제 모델로 돌린 결과와 그 녹화는 아직 없습니다. 위 시험은 손으로 쓴 답으로 파이프라인을 확인한 것이고, 모델이 쓴 답이 조건을 채우는지는 실제 변환에서 확인해야 합니다.
+- 실제 모델로는 이 저장소의 샘플 세 개를 한 번씩만 돌렸습니다(위 "실제 모델로 돌린 결과"). 다른 프로그램에서 모델이 쓴 답이 조건을 채우는지는 확인하지 않았습니다. 나머지 시험은 손으로 쓴 답으로 파이프라인을 확인한 것입니다.
 
 ## 옛 바이너리와 비교해 잴 때
 

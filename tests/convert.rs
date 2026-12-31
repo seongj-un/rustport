@@ -4256,25 +4256,34 @@ fn conversion_input_and_prompts_leave_out_the_reference_crate() {
         assert!(!prompt.contains(MARKER), "{}", module.name);
         assert!(!prompt.contains("reference-rust"), "{}", module.name);
     }
-    // Nor does the recording of the real conversion hold it, a home folder
-    // or this machine's paths.
+}
+
+/// No committed recording (`tests/replay/*`, of whole and of partial
+/// conversions) holds an answer from a reference folder, a home folder, a
+/// temporary path or a login. A replay would not show it: only the prompt is
+/// part of the key, and the answer and the other fields are not.
+#[test]
+fn committed_recordings_hold_no_reference_path_or_login() {
     let home = std::env::var("HOME").unwrap_or_default();
-    for recordings in [
-        "tests/replay/ts-ledger",
-        "tests/replay/py-csvsum",
-        "tests/replay/c-wordstat",
-    ] {
+    let mut folders = std::collections::BTreeSet::new();
+    for folder in fs::read_dir(repo().join("tests/replay")).unwrap() {
+        let folder = folder.unwrap();
         let mut count = 0;
-        for entry in fs::read_dir(repo().join(recordings)).unwrap() {
+        for entry in fs::read_dir(folder.path()).unwrap() {
             let path = entry.unwrap().path();
             let text = fs::read_to_string(&path).unwrap();
             count += 1;
             for needle in [
                 MARKER,
                 "reference-rust",
+                "reference-partial",
                 "/home/",
+                "/Users/",
                 "/tmp/",
                 ".cache/rustport",
+                "sk-ant-",
+                "accessToken",
+                "refreshToken",
             ] {
                 assert!(!text.contains(needle), "{needle} in {}", path.display());
             }
@@ -4282,7 +4291,11 @@ fn conversion_input_and_prompts_leave_out_the_reference_crate() {
                 assert!(!text.contains(&home), "{}", path.display());
             }
         }
-        assert!(count > 0, "{recordings}");
+        assert!(count > 0, "{}", folder.path().display());
+        folders.insert(folder.file_name().to_string_lossy().into_owned());
+    }
+    for name in ["ts-ledger", "go-invstock", "partial-py-dupfind"] {
+        assert!(folders.contains(name), "{name} in {folders:?}");
     }
 }
 
