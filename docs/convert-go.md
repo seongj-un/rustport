@@ -196,7 +196,11 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
   - 글은 모델이 `panic!`에 쓴 것 그대로이고, 둘째 줄부터 탭을 붙입니다. Rust가 스스로 멈춘 것은 Go의 문구로 바꿉니다: 범위 밖 읽기(`runtime error: index out of range [5] with length 3`), 범위 밖 자르기, 0으로 나누기, nil 포인터(`None`의 `unwrap()`).
   - 미룬 호출이 다시 panic하면 `panic: first`와 `\tpanic: second`를 함께 씁니다.
   - 이어서 Go처럼 빈 줄과 `goroutine 1 [running]:`을 쓰고, 호출 목록 자리에는 변환된 코드의 자리(`src/main_go.rs:20:5`) 한 줄을 씁니다. 환경 변수 `GOTRACEBACK`이 `none`이나 `0`이면 Go처럼 이 부분을 뺍니다.
-  - 변환본만 겪는 멈춤은 Rust의 문구와 종료 코드 101로 남깁니다. 모델이 쓰지 않은 함수(`todo!()`), `RefCell`을 겹쳐 빌린 것, 글자 중간에서 자른 것입니다. 원본의 panic과 구별됩니다.
+  - 다음은 Go가 멈추지 않거나 닿지 않는 자리라 변환의 실수입니다. Rust의 문구와 종료 코드 101로 남겨 원본의 panic과 구별합니다. 미룬 호출의 panic과 겹쳐도 101입니다.
+    - 모델이 쓰지 않은 함수(`todo!()`), 닿을 수 없다고 쓴 가지(`unreachable!()`)
+    - `RefCell`을 겹쳐 빌린 것, 글자 중간에서 자른 것(`&s[..n]`, `truncate`, `insert`, `drain`, `split_off`, `replace_range`)
+    - 없는 키를 `m[&k]`로 읽은 것(Go는 0값), Go에서는 감기는 정수 계산의 넘침(`i64::MIN / -1`)
+  - `main`이 아닌 스레드의 panic은 Rust가 하던 대로 둡니다. 고루틴은 변환 전에 멈추므로 규칙이 만드는 스레드는 없습니다.
   - `end_panics`는 `pub(crate)`이고 `Drop`이 함수 안에 있어 프롬프트의 런타임 개요에 나오지 않습니다.
 - `errors`: `New`, `Is`, `As`, `Unwrap`, `Join`, `fmt.Errorf`의 `%w`. 오류 값은 `Rc<dyn ErrorValue>`이고 sentinel은 키로 같은 값을 돌려줍니다.
 - `flag`: Go의 사용법 문구와 오류 문구, 오류면 종료 코드 2, `-h`는 0. 사용자 정의 `flag.Usage`를 지원합니다.
@@ -229,13 +233,14 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
 - `math.Exp`는 시스템의 `exp`를 씁니다. Go의 amd64 어셈블리와 일부 입력에서 마지막 비트가 다를 수 있습니다.
 - 정렬이 불안정한 `sort.Slice`에서 같은 키의 순서, map 순회 순서에 따라 출력이 달라지는 프로그램은 범위 밖입니다(Go 자체도 실행마다 다를 수 있습니다).
 - 트레이트 객체의 슬라이스를 읽기만 하는 매개변수(`&[Box<dyn T>]`)에서는 `&mut self` 메서드를 부를 수 없습니다. 이런 함수는 4단계 B에서 모델 응답 검사로 드러납니다.
-- panic의 표준 오류는 `panic: <글>`까지만 Go와 같습니다. 고루틴의 호출 목록은 원본의 함수, 줄, 주소라 같게 쓸 수 없습니다. panic을 지나는 케이스는 `case.toml`에 `env = { GOTRACEBACK = "none" }`을 두면 원본과 변환본이 모두 `panic: <글>`만 써서 표준 오류까지 비교합니다. 그 밖에는 `stderr = "ignore"`로 두고 표준 출력과 종료 코드를 비교합니다. 아래는 그래도 다릅니다.
+- panic의 표준 오류는 `panic: <글>`까지만 Go와 같습니다. 고루틴의 호출 목록은 원본의 함수, 줄, 주소라 같게 쓸 수 없습니다. panic을 지나는 케이스는 `case.toml`에 `env = { GOTRACEBACK = "none" }`을 둡니다. 원본과 변환본이 모두 `panic: <글>`만 써서 표준 오류까지 비교합니다. `stderr = "ignore"`는 글에 주소가 나오는 panic(nil 포인터, 메서드 없는 구조체)에만 씁니다. 아래는 그래도 다릅니다.
   - nil 포인터는 Go가 주소를 담은 줄(`[signal SIGSEGV: ... pc=0x...]`)을 더 씁니다. 메서드 없는 구조체로 부른 `panic`도 주소를 씁니다(`panic: (main.T) 0xb9d58`).
   - `s[a:b]`에서 둘 다 범위 밖이면 Go는 `b`를, 변환본은 `a`를 적습니다. 슬라이스의 용량이 길이보다 크면 `with capacity`의 숫자가 다릅니다.
   - 미룬 호출은 모델이 `Drop`으로 옮긴 것만 panic 때도 불립니다. 나가는 자리마다 손으로 부른 것은 불리지 않습니다. 미룬 호출이 다시 panic하면 그보다 바깥의 미룬 호출은 부르지 않고 끝납니다.
   - nil map에 쓰면 Go는 `panic: assignment to entry in nil map`으로 끝납니다. 규칙은 map을 `HashMap`으로 옮기므로 변환본은 그대로 씁니다.
   - 스택이 넘치면 Go는 종료 코드 2, 변환본은 `SIGABRT`로 끝납니다.
-  - `None`의 `unwrap()`과 범위 밖 읽기는 원본의 panic인지 변환의 실수인지 구별할 수 없어 모두 종료 코드 2입니다. 원본이 `os.Exit(2)`로 끝나는 케이스에 `stderr = "ignore"`를 두면 이런 실수가 드러나지 않습니다.
+  - `None`의 `unwrap()`과 범위 밖 읽기는 원본의 panic인지 변환의 실수인지 구별할 수 없어 모두 종료 코드 2입니다. 기록된 종료 코드가 2이고 `stderr = "ignore"`인 케이스(panic, `flag` 오류, `os.Exit(2)`)에서는 표준 출력과 파일이 같으면 이런 실수가 드러나지 않습니다.
+  - 원본이 쓴 글이 꼭 `not yet implemented`이면(`panic("not yet implemented")`) 모델이 쓰지 않은 함수와 구별할 수 없어 101로 끝납니다. 뒤에 말이 붙은 글은 Go처럼 2입니다. 원본의 `panic("unreachable")`을 모델이 `unreachable!()`로 옮긴 자리도 닿으면 101입니다.
 
 ## 시험
 
@@ -244,7 +249,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
 - `tests/skeleton_go_shared.rs`: 패키지 변수가 담는 인터페이스의 규칙, 리시버를 바꾸는지의 판정 70가지, 도는 동안 다시 불릴 수 있는 메서드의 시그니처, map을 나눠 갖는 명령 26가지, 여전히 멈추는 모양, 다른 곳에도 담은 값을 돌려주는 함수 167가지, 담는 순서를 바꾼 것, 그런 함수의 결과에 새 값을 넣는 것, n=2000과 타입·인터페이스 400개씩의 시간 시험
 - `tests/go_registry.rs`: 값과 포인터를 섞은 registry, 모델이 쓰는 인터페이스, 도는 동안 자기 자신을 다시 부르는 명령, 읽기만 하는 값 리시버(패키지 변수 없음), 자신을 명령에 넘긴 뒤 돌려주는 생성자를 Go 1.27.5로 기록하고, 뼈대에 손으로 쓴 답을 채워 케이스마다 비교합니다. 답은 모델의 답과 같은 검사로 읽습니다.
 - `src/skeleton/runtime_go/tests.rs`(lib 시험 `runtime_go`): Go 1.27.5 출력 대조 표
-- `tests/go_panic.rs`: panic으로 끝나는 프로그램을 Go 1.27.5로 기록하고 런타임 답을 케이스마다 비교합니다. `panic(글)`과 `error`, 범위 밖 읽기와 자르기, 0으로 나누기, nil 포인터, `defer`, 미룬 호출의 panic과 `os.Exit`, `bufio.Writer`에 남은 것, `init`의 panic, 101로 남는 멈춤 셋을 봅니다.
+- `tests/go_panic.rs`: panic으로 끝나는 프로그램을 Go 1.27.5로 기록하고 런타임 답을 케이스마다 비교합니다. `panic(글)`과 `error`, 범위 밖 읽기와 자르기, 0으로 나누기, nil 포인터, `defer`, 미룬 호출의 panic과 `os.Exit`, `bufio.Writer`에 남은 것, `init`의 panic, 101로 남는 변환의 실수(미룬 호출과 겹친 것 포함), 다른 스레드의 panic을 봅니다.
 - `tests/samples.rs`: invstock은 손으로 쓴 `reference-rust`가 없는 유일한 샘플입니다(`WITHOUT_REFERENCE`). 대신 녹화로 재현한 변환 결과를 비교합니다(아래 `tests/convert.rs`). 다른 샘플은 reference가 없으면 실패합니다. 한글 입력 케이스는 `hangul-items`입니다. Go의 `%-*s`는 폭을 문자 수로 셉니다. 이름을 자르는 `name[:t.Width-1]`은 바이트로 자르므로, 케이스의 한글 이름은 열 폭보다 짧게 둡니다(긴 한글 이름은 글자 중간에서 잘려 출력이 UTF-8이 아니게 됩니다).
 - `tests/fill_go.rs`: Go 프롬프트(시스템 규칙, 런타임 개요, 패키지의 모든 파일)와 응답 검사의 Go 규칙(표준 입출력, `std::process`, `rt_` 이름, 권한 대조, 트레이트 블록), n=2000 시간 시험
 - `tests/convert.rs`: 범위 밖 구문이 모델 호출 전에 멈추는 것, 그리고 `tests/replay/go-invstock`(issue #69에서 Go 프롬프트를 고친 뒤 다시 한 실제 변환의 녹화, LLM 호출 4회)을 재현해 invstock 31케이스를 모두 통과하는 것

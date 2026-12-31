@@ -42,6 +42,7 @@ pub mod utf8;
 
 use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[allow(unused_imports)]
 pub use errors::Error;
@@ -116,20 +117,29 @@ pub(crate) fn end_panics() -> impl Sized {
         }
     }
     let rust = std::panic::take_hook();
+    let main = std::thread::current().id();
+    let faulted = AtomicBool::new(false);
     std::panic::set_hook(Box::new(move |info| {
+        // Only this thread is Go's `main`; `End` never sees another's panic.
+        if std::thread::current().id() != main {
+            return rust(info);
+        }
         let payload = info.payload();
         let text = match payload.downcast_ref::<String>() {
             Some(text) => text.as_str(),
             None => payload.downcast_ref::<&str>().copied().unwrap_or(""),
         };
-        // Faults only a conversion has (a function not written, a `RefCell`
-        // borrowed twice, a text cut inside a character) stay as Rust ends
-        // them: they never pass for a panic of the original.
-        if text.starts_with("not yet implemented")
-            || text.starts_with("RefCell already ")
-            || text.contains(" is not a char boundary; ")
-        {
-            return rust(info);
+        // A fault of the conversion stays as Rust ends it, with 101, so it
+        // never passes for a panic of the original. When a deferred call has
+        // it after a panic, or panics after it, Rust would abort instead.
+        let before = faulted.load(Ordering::Relaxed);
+        if before || conversion_fault(text) {
+            faulted.store(true, Ordering::Relaxed);
+            rust(info);
+            if before || PANIC.take().is_some() {
+                os::exit(101);
+            }
+            return;
         }
         let text = format!("panic: {}", go_panic_text(text).replace('\n', "\n\t"));
         let place = info.location().map(|at| at.to_string()).unwrap_or_default();
@@ -141,6 +151,22 @@ pub(crate) fn end_panics() -> impl Sized {
         }
     }));
     End
+}
+
+// Whether `text` is of a stop only a conversion has, where Go goes on or
+// never comes: a function not written (the skeleton's `todo!()`, no other
+// text), a branch the answer calls impossible, a `RefCell` borrowed twice, a
+// text cut inside a character, a map read without its key, and arithmetic
+// that wraps in Go.
+fn conversion_fault(text: &str) -> bool {
+    text == "not yet implemented"
+        || text == "no entry found for key"
+        || text.starts_with("internal error: entered unreachable code")
+        || text.starts_with("RefCell already ")
+        || text.starts_with("assertion failed: self.is_char_boundary(")
+        || text.contains(" is not a char boundary; ")
+        || text.ends_with(" of range should be a character boundary")
+        || (text.starts_with("attempt to ") && text.ends_with(" with overflow"))
 }
 
 // Go's trace names the original's functions and lines; here it is the place

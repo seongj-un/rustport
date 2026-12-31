@@ -67,6 +67,8 @@ func main() {
 		panic(fmt.Errorf("outer: %w", errors.New("inner")))
 	case "own-error":
 		panic(broken{4})
+	case "own-todo":
+		panic("not yet implemented: export")
 	case "index":
 		fmt.Println(xs[z+5])
 	case "index-negative":
@@ -128,6 +130,7 @@ func main() {
 const RUST_MAIN: &str = r#"use crate::go;
 use go::io::Writer as _;
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 struct Node {
     v: i64,
@@ -174,6 +177,7 @@ pub fn main() {
         "sprintf" => panic!("{}", go::sprintf!("bad %d %q", 7i64, "x")),
         "error" => panic!("{}", go::errorf!("outer: %w", go::errors::new("inner")).error()),
         "own-error" => panic!("{}", go::sprintf!("broken %d", 4i64)),
+        "own-todo" => panic!("not yet implemented: export"),
         "index" => {
             go::println!(xs[(z + 5) as usize]);
         }
@@ -251,7 +255,44 @@ pub fn main() {
         "fault-cut" => {
             go::println!("가"[..(z + 1) as usize].to_string());
         }
+        "fault-truncate" => String::from("가").truncate((z + 1) as usize),
+        "fault-insert" => String::from("가").insert((z + 1) as usize, 'x'),
+        "fault-drain" => {
+            String::from("가").drain(..(z + 1) as usize);
+        }
+        "fault-split" => {
+            go::println!(String::from("가").split_off((z + 1) as usize));
+        }
+        "fault-replace" => String::from("가").replace_range(..(z + 1) as usize, "x"),
+        "fault-divide" => {
+            go::println!((i64::MIN + z) / (z - 1));
+        }
+        "fault-remainder" => {
+            go::println!((i64::MIN + z) % (z - 1));
+        }
+        "fault-key" => {
+            let counts: HashMap<String, i64> = HashMap::new();
+            go::println!(counts["absent"]);
+        }
         "fault-todo" => todo!(),
+        "fault-unreachable" => unreachable!(),
+        "fault-in-defer" => {
+            let cell = RefCell::new(1i64);
+            let _held = cell.borrow_mut();
+            let _shown = Defer(|| {
+                go::println!(*cell.borrow());
+            });
+            panic!("first");
+        }
+        "fault-then-defer" => {
+            let cell = RefCell::new(1i64);
+            let _held = cell.borrow_mut();
+            let _second = Defer(second);
+            go::println!(*cell.borrow());
+        }
+        "fault-thread" => {
+            let _ = std::thread::spawn(|| panic!("in a thread")).join();
+        }
         _ => {}
     }
     go::println!("end");
@@ -260,7 +301,7 @@ pub fn main() {
 
 /// (case, what Go 1.27.5 wrote to stdout, the text after `panic: ` on
 /// stderr, whether stderr is compared)
-const CASES: [(&str, &str, &str, bool); 28] = [
+const CASES: [(&str, &str, &str, bool); 29] = [
     ("init", "", "in init", true),
     ("text", "start\n", "boom", true),
     ("lines", "start\n", "one\n\ttwo\n\t", true),
@@ -268,6 +309,7 @@ const CASES: [(&str, &str, &str, bool); 28] = [
     ("sprintf", "start\n", "bad 7 \"x\"", true),
     ("error", "start\n", "outer: inner", true),
     ("own-error", "start\n", "broken 4", true),
+    ("own-todo", "start\n", "not yet implemented: export", true),
     (
         "index",
         "start\n",
@@ -373,8 +415,63 @@ const CASES: [(&str, &str, &str, bool); 28] = [
     ("trace-0", "start\n", "with a trace", true),
 ];
 
-/// Cases where Go goes on and only the answer stops.
-const FAULTS: [&str; 3] = ["fault-cell", "fault-cut", "fault-todo"];
+/// Cases where Go goes on and only the answer stops: its exit code, and what
+/// Rust says on stderr. A fault keeps Rust's exit code also when a deferred
+/// call has it after a panic, or panics after it.
+const FAULTS: [(&str, i32, &[&str]); 15] = [
+    ("fault-cell", 101, &["RefCell already mutably borrowed"]),
+    (
+        "fault-cut",
+        101,
+        &["end byte index 1 is not a char boundary; "],
+    ),
+    ("fault-divide", 101, &["attempt to divide with overflow"]),
+    (
+        "fault-drain",
+        101,
+        &["assertion failed: self.is_char_boundary(end)"],
+    ),
+    ("fault-in-defer", 101, &["RefCell already mutably borrowed"]),
+    (
+        "fault-insert",
+        101,
+        &["assertion failed: self.is_char_boundary(idx)"],
+    ),
+    ("fault-key", 101, &["no entry found for key"]),
+    (
+        "fault-remainder",
+        101,
+        &["attempt to calculate the remainder with overflow"],
+    ),
+    (
+        "fault-replace",
+        101,
+        &["end of range should be a character boundary"],
+    ),
+    (
+        "fault-split",
+        101,
+        &["assertion failed: self.is_char_boundary(at)"],
+    ),
+    (
+        "fault-then-defer",
+        101,
+        &["RefCell already mutably borrowed", "second\nline"],
+    ),
+    // Go's `main` is not on that thread, and the program goes on.
+    ("fault-thread", 0, &["in a thread"]),
+    ("fault-todo", 101, &["not yet implemented"]),
+    (
+        "fault-truncate",
+        101,
+        &["assertion failed: self.is_char_boundary(new_len)"],
+    ),
+    (
+        "fault-unreachable",
+        101,
+        &["internal error: entered unreachable code"],
+    ),
+];
 
 fn sample(root: &Path) -> PathBuf {
     let sample = root.join("panics");
@@ -403,7 +500,7 @@ fn sample(root: &Path) -> PathBuf {
     }
     case("defer-exits", "");
     case("no-panic", "");
-    for name in FAULTS {
+    for (name, _, _) in FAULTS {
         case(name, "");
     }
     sample
@@ -471,27 +568,36 @@ fn a_panic_ends_the_program_as_in_go() {
         .as_array()
         .unwrap_or_else(|| panic!("{}", stderr_text(&json)));
     assert_eq!(cases.len(), CASES.len() + FAULTS.len() + 2);
-    let differ: Vec<String> = cases
-        .iter()
-        .filter(|case| case["mismatches"] != Value::Array(Vec::new()))
-        .map(|case| format!("{}: {}", case["name"], case["mismatches"]))
-        .collect();
-    assert_eq!(differ.len(), FAULTS.len(), "{}", differ.join("\n"));
     let answer = |case: &str| {
         Run::new(target.join("release/panics"))
             .arg(case)
+            .env("GOTRACEBACK", "")
             .output()
             .unwrap()
     };
-    // Only the conversion's own faults, which no Go program has: they keep
-    // Rust's text and exit code, so none passes for a panic of the original.
-    for (case, name) in differ.iter().zip(FAULTS) {
-        assert!(case.starts_with(&format!("\"{name}\": ")), "{case}");
-        let run = answer(name);
-        assert_eq!(run.status.code(), Some(101), "{name}");
-        let stderr = stderr_text(&run);
-        assert!(stderr.contains(" panicked at src/main_go.rs:"), "{stderr}");
+    // Only the conversion's own faults differ, which no Go program has: they
+    // keep Rust's text and exit code, so none passes for a panic of the
+    // original.
+    let mut wrong = Vec::new();
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let same = case["mismatches"] == Value::Array(Vec::new());
+        if same == FAULTS.iter().any(|(fault, _, _)| *fault == name) {
+            wrong.push(format!("{name}: {}", case["mismatches"]));
+        }
     }
+    for (name, code, says) in FAULTS {
+        let run = answer(name);
+        let stderr = stderr_text(&run);
+        if run.status.code() != Some(code)
+            || !stderr.contains(" panicked at ")
+            || says.iter().any(|text| !stderr.contains(text))
+            || stderr.contains("panic: ")
+        {
+            wrong.push(format!("{name}: {}: {stderr}", run.status));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
     // With a trace: Go's first lines, then the place in the converted code.
     let line = RUST_MAIN
