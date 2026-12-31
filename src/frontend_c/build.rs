@@ -254,6 +254,9 @@ struct Builder<'a> {
     comparisons: BTreeSet<(String, String)>,
     /// The program calls the library's `srand` ([`SEED_SOURCES`]).
     uses_srand: bool,
+    /// The program gives `atexit` a function where `main` reaches it, or has
+    /// a `destructor` ([`ENDS_WITHOUT_ATEXIT`]).
+    runs_at_exit: bool,
     /// A `scanf` format has a `%s` or `%[` without a width.
     scanf_no_width: bool,
     /// [`Program::library_calls`].
@@ -263,8 +266,9 @@ struct Builder<'a> {
     enum_notes: BTreeSet<String>,
     /// What [`reached_from_main`] gives.
     reached: Option<BTreeSet<String>>,
-    /// Uses of [`PROCESS_OUTSIDE_V1`] in functions `main` does not reach,
-    /// as `function: call`: a note.
+    /// Uses of [`PROCESS_OUTSIDE_V1`] and, in a program that has something
+    /// for its end, of [`ENDS_WITHOUT_ATEXIT`] in functions `main` does not
+    /// reach, as `function: call`: a note.
     unreached_calls: BTreeSet<String>,
     /// Functions the project defines: a call of one is never a standard
     /// function outside v1, whatever its name. One it only declares
@@ -318,13 +322,18 @@ const STD_OUTSIDE_V1: &[&str] = &[
     "system",
     "popen",
     "pclose",
+    // Lists of functions the runtime's `exit` does not have (`atexit` is
+    // its own).
+    "on_exit",
+    "at_quick_exit",
 ];
 
-/// Functions that start or wait for another process, handle a signal or
-/// jump out of a function (issue #317): nothing in the runtime or in safe
-/// Rust without `std::process` does what they do. A call `main` reaches
-/// stops the conversion like one of [`STD_OUTSIDE_V1`]. `write`, `strtok`
-/// or `opendir` are not here: the model can write those with `std`.
+/// Functions that start or wait for another process, handle, send or wait
+/// for a signal or jump out of a function (issue #317): nothing in the
+/// runtime or in safe Rust without `std::process` does what they do. A call
+/// `main` reaches stops the conversion like one of [`STD_OUTSIDE_V1`].
+/// `write`, `strtok` or `opendir` are not here: the model can write those
+/// with `std`.
 ///
 /// The two that start a thread are here for the runtime's sake. Its streams
 /// are `thread_local!` and `exit` writes out those of its own thread only,
@@ -352,6 +361,9 @@ const PROCESS_OUTSIDE_V1: &[&str] = &[
     "thrd_create",
     "signal",
     "sigaction",
+    "kill",
+    "alarm",
+    "pause",
     "setjmp",
     "sigsetjmp",
     "longjmp",
@@ -360,6 +372,14 @@ const PROCESS_OUTSIDE_V1: &[&str] = &[
     "_setjmp",
     "__sigsetjmp",
 ];
+
+/// Functions that end a program without what `atexit` was given and without
+/// its `destructor`s (`raise` unless the signal does nothing). The runtime's
+/// only end, `exit`, calls both, so in a program that has either
+/// ([`Builder::runs_at_exit`]) a use `main` reaches is outside v1 (issue
+/// #316). In any other the model writes the end: 40 of 2,613 public programs
+/// call `abort`, one of them with `atexit`.
+const ENDS_WITHOUT_ATEXIT: &[&str] = &["_exit", "_Exit", "quick_exit", "abort", "raise"];
 
 /// Functions whose result changes from run to run, besides those of
 /// [`STD_OUTSIDE_V1`]: in a program that calls `srand` they are where its
@@ -1265,6 +1285,16 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         })
         .filter_map(|d| clang::name(d.node).map(str::to_string))
         .collect();
+    let reached = reached_from_main(&decls, sources);
+    let runs_at_exit = decls.iter().any(|d| {
+        let own = clang::children(d.node);
+        let reached = |name| reached.as_ref().is_none_or(|all| all.contains(name));
+        clang::kind(d.node) == "FunctionDecl"
+            && (own.iter().any(|c| clang::kind(c) == "DestructorAttr")
+                || !project_functions.contains("atexit")
+                    && clang::name(d.node).is_some_and(reached)
+                    && calls(d.node, "atexit"))
+    });
     let mut b = Builder {
         sources,
         c_files,
@@ -1296,7 +1326,8 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         uses_srand: !project_functions.contains("srand")
             && decls.iter().any(|d| calls(d.node, "srand")),
         scanf_no_width: false,
-        reached: reached_from_main(&decls, sources),
+        runs_at_exit,
+        reached,
         unreached_calls: BTreeSet::new(),
         library_calls: BTreeSet::new(),
         project_functions,
@@ -2541,7 +2572,8 @@ impl Builder<'_> {
         }
         let process = PROCESS_OUTSIDE_V1.contains(&name);
         let seed = self.uses_srand && SEED_SOURCES.contains(&name);
-        if !process && !seed && !STD_OUTSIDE_V1.contains(&name) {
+        let ends = self.runs_at_exit && ENDS_WITHOUT_ATEXIT.contains(&name);
+        if !process && !seed && !ends && !STD_OUTSIDE_V1.contains(&name) {
             return;
         }
         let shown = if process {
@@ -2549,14 +2581,20 @@ impl Builder<'_> {
         } else {
             name
         };
-        if process
+        if (process || ends)
             && let (Some(function), Some(reached)) = (function, &self.reached)
             && !reached.contains(function)
         {
             self.unreached_calls.insert(format!("{function}: {shown}"));
             return;
         }
-        self.mark(file, node, format!("{STD_FUNCTION_OUTSIDE_V1} ({shown})"));
+        let why = if ends {
+            ", which skips atexit functions and destructors"
+        } else {
+            ""
+        };
+        let construct = format!("{STD_FUNCTION_OUTSIDE_V1} ({shown}{why})");
+        self.mark(file, node, construct);
     }
 
     /// What a function body (or a global variable's first value, `function`

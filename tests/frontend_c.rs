@@ -715,6 +715,109 @@ fn a_function_c_runs_by_itself_is_reached() {
     }
 }
 
+/// Issue #316: the runtime's `exit` calls what `atexit` was given and every
+/// `destructor`, and these functions end a C program without either. Only a
+/// program that has one of the two is told apart by it, so `abort` alone
+/// goes on to the model.
+#[test]
+fn an_end_that_skips_what_runs_at_exit_is_outside_v1() {
+    const HEAD: &str = "#include <signal.h>\n#include <stdlib.h>\n#include <unistd.h>\nstatic void bye(void) { }\n";
+    const LAST: &str = "__attribute__((destructor)) static void last(void) { }\n";
+    const ENDS: [&str; 5] = [
+        "_exit(3)",
+        "_Exit(3)",
+        "quick_exit(3)",
+        "abort()",
+        "raise(SIGTERM)",
+    ];
+    let skips = |line: u32, name: &str| {
+        let what = format!("{name}, which skips atexit functions and destructors");
+        vec![(line, what)]
+    };
+    let listed = |functions: &str, body: &str| {
+        outside_calls(&format!(
+            "{HEAD}{functions}int main(void)\n{{\n    {body}\n    return 0;\n}}\n"
+        ))
+    };
+    for end in ENDS {
+        let name = end.split('(').next().unwrap();
+        let (_, calls) = listed("", &format!("atexit(bye); {end};"));
+        assert_eq!(calls, skips(7, name), "atexit");
+        let (_, calls) = listed(LAST, &format!("{end};"));
+        assert_eq!(calls, skips(8, name), "destructor");
+        // Far from `main`, and only named.
+        let die = format!("static void die(void) {{ {end}; }}\n");
+        let (_, calls) = listed(&die, "atexit(bye); die();");
+        assert_eq!(calls, skips(5, name), "die");
+        let (_, calls) = listed("", &format!("atexit(bye); (void)&{name};"));
+        assert_eq!(calls, skips(7, name), "&{name}");
+
+        // Nothing runs at the end, or it is not known to.
+        for (functions, body) in [
+            ("", format!("(void)bye; {end};")),
+            (
+                "static void unused(void) { atexit(bye); }\n",
+                format!("{end};"),
+            ),
+            (
+                "static int own(void (*f)(void)) { return f != 0; }\n",
+                format!("own(bye); {end};"),
+            ),
+        ] {
+            assert_eq!(listed(functions, &body).1, [], "{functions}{body}");
+        }
+        // A function `main` does not reach is noted.
+        let (program, calls) = listed(&die, "atexit(bye);");
+        assert_eq!(calls, [], "{die}");
+        let noted = format!("(die: {name})");
+        let noted = program.notes.iter().filter(|n| n.contains(&noted)).count();
+        assert_eq!(noted, 1, "{:?}", program.notes);
+    }
+    // The program's own `abort`, and its own `atexit`.
+    let own = |own: &str, body: &str| {
+        outside_calls(&format!(
+            "static void bye(void) {{ }}\n{own}int main(void) {{ {body} return 0; }}\n"
+        ))
+        .1
+    };
+    let abort = "int atexit(void (*f)(void));\nstatic void abort(void) { }\n";
+    assert_eq!(own(abort, "atexit(bye); abort();"), []);
+    let atexit = "void abort(void);\nstatic int atexit(void (*f)(void)) { return f != 0; }\n";
+    assert_eq!(own(atexit, "atexit(bye); abort();"), []);
+}
+
+/// Issue #316: the runtime has no list for `on_exit` and `at_quick_exit`,
+/// and nothing sends or waits for a signal, whatever else the program has.
+#[test]
+fn other_ways_to_run_at_exit_and_signals_sent_are_outside_v1() {
+    let (_, calls) = outside_calls(
+        "#define _GNU_SOURCE
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
+static void bye(void) { }
+static void left(int status, void *all) { (void)status; (void)all; }
+static void unused(void) { pause(); }
+int main(void)
+{
+    on_exit(left, 0);
+    at_quick_exit(bye);
+    alarm(5);
+    if (kill(1, 0)) pause();
+    return 0;
+}
+",
+    );
+    let wanted = [
+        (10, "on_exit"),
+        (11, "at_quick_exit"),
+        (12, "alarm"),
+        (13, "kill"),
+        (13, "pause"),
+    ];
+    assert_eq!(calls, wanted.map(|(line, name)| (line, name.to_string())));
+}
+
 /// Issue #316: a function outside v1 was found only as the callee of a
 /// call. Code that names one to call it later went to the model, or left a
 /// signal out without a word.
