@@ -799,7 +799,7 @@ export function functionValues({
       if (ts.isDeleteExpression(node)) assigned.add(bare(node.expression));
       for (const member of assigned) {
         if (!ts.isPropertyAccessExpression(member) && !ts.isElementAccessExpression(member)) continue;
-        changedAt(member.expression, member.expression, constructing, [changeAt([stepOf(member, accessors())], { anew: true })]);
+        changedAt(member.expression, member.expression, constructing, [isSlot(member) ? ITS_MEMBERS : changeAt([stepOf(member, accessors())], { anew: true })]);
         typesOf(member.expression);
         const own = member.expression.kind === ts.SyntaxKind.ThisKeyword;
         if (own) seen = true;
@@ -1063,6 +1063,13 @@ export function functionValues({
    * `cfg["rows"]`; undefined for an element. */
   const memberAt = (e) => (ts.isPropertyAccessExpression(e) ? e.name
     : ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression) ? e.argumentExpression : undefined);
+  /** Whether an expression is a place in a list or a table (`rows[0]`,
+   * `table[key]`): another value there leaves the one that was there alone. */
+  function isSlot(e) {
+    const type = checker.getTypeAtLocation(e.expression);
+    if (checker.isArrayType(type) || checker.isTupleType(type)) return memberAt(e) === undefined;
+    return checker.getIndexInfosOfType(type).length > 0 && checker.getPropertiesOfType(type).length === 0;
+  }
   /** What a member or an element adds to a path: the member's name, or `*`,
    * any part: an element, or a member that may be code named in `whole`,
    * which may use all of the object. */
@@ -1351,10 +1358,10 @@ export function functionValues({
         const { origin, path, by } = sourceAt(at, node);
         const { unit, index, name } = parameterOf(origin, node, owner) ?? {};
         const param = unit?.fn.params[index];
-        if (param === undefined && origin !== undefined && isOfModule(origin) && !isOfModule(targetSymbol(symbolOf(at))) && !unchangeable(type) && !isObject(type)) {
+        if (param === undefined && origin !== undefined && isOfModule(origin) && !isOfModule(targetSymbol(symbolOf(at))) && !isAsItWas(type)) {
           const uses = usesOf(at).map((use) => usesIn(type, use));
           if (uses.some((use) => changesAfter(origin, node, false, path, anyCode(use), by))) refused ??= `it uses a part of ${excerptOf(origin.valueDeclaration.name)}, which changes`;
-        } else if (param !== undefined && !unchangeable(type) && signatureOf(type) === undefined && !isObject(type)) {
+        } else if (param !== undefined && !isAsItWas(type)) {
           const uses = usesOf(at).map((use) => usesIn(type, use));
           if (uses.some((use) => changesAfter(origin, node, param.mutated, path, anyCode(use), by))) refused ??= `it uses the parameter ${name}, which ${unit.fn.name ?? "its function"} changes`;
           else for (const use of uses) holding.push({ unit, index, uses: cut([...declared(origin).steps, ...path, ...use]) });
@@ -1368,6 +1375,10 @@ export function functionValues({
     if (refused !== undefined) markUnsupported(node, `${CALLBACK_OUTSIDE_V1} (${refused})`);
     else for (const name of copies) note(node, name);
   }
+
+  /** Whether a name for a value of the type holds what it did, whatever
+   * changes: a string, a function, or the same object there (`isObject`). */
+  const isAsItWas = (type) => unchangeable(type) || signatureOf(type) !== undefined || isObject(type);
 
   /** `sourceOf` the name `at` in the kept function `node`, one of its own by
    * what the code there binds it to alone. */
@@ -1384,7 +1395,7 @@ export function functionValues({
    * the name what it was. */
   function partOfThisChanges(name, cls, { origin, path }) {
     const type = checker.getTypeAtLocation(name);
-    if (cls === undefined || unchangeable(type) || isObject(type)) return false;
+    if (cls === undefined || isAsItWas(type)) return false;
     return usesOf(name).some((use) => {
       const [step, ...rest] = [...path, ...usesIn(type, use)];
       const field = step === undefined ? undefined : checker.getPropertyOfType(checker.getTypeAtLocation(origin), step);

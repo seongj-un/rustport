@@ -8310,6 +8310,19 @@ function use(store: Store): void { jobs.push(() => store.rows.length); }
 function moved(): void { const store: Store = { rows: [] }; current = store; use(store); current.rows.push(1); } // refused
 function apart(store: Store): void { use(store); let rows: number[]; [rows] = [store.rows]; rows.push(1); } // refused
 
+// Another value in the place of one, a function or a string: the variable
+// holds what it did.
+class Slots {
+  rows: Row[] = [{ n: 1 }];
+  table: Record<string, Row> = { a: { n: 1 } };
+  runs: Record<string, () => number> = { a: () => 1 };
+  names: string[] = ["a"];
+  replaced(): void { for (const row of this.rows) jobs.push(() => row.n); for (const row of Object.values(this.table)) jobs.push(() => row.n); }
+  functions(): void { for (const run of Object.values(this.runs)) jobs.push(() => run()); for (const name of this.names) jobs.push(() => name); }
+  list(): void { const rows = this.rows; jobs.push(() => rows[0].n); } // refused
+  up(): void { this.rows[0] = { n: 5 }; this.table["a"] = { n: 5 }; this.runs.a = () => 5; this.names[0] = "b"; }
+}
+
 // The list of the function itself, as any local variable.
 function own(names: string[]): void { const rows = names.map((name) => ({ n: name.length })); for (const row of rows) jobs.push(() => row.n); rows[0].n = 5; }
 
@@ -8318,13 +8331,15 @@ shop.loop(); shop.found(); shop.each(); jobs.push(...shop.mapped()); shop.assign
 shop.itself(); shop.given(); shop.fixed(); shop.keys(); shop.up(); shop.taken();
 before([{ n: 1 }]); beforeEach([{ n: 1 }]); loopBefore([{ n: 1 }]); after([{ n: 1 }]); loopAfter([{ n: 1 }]);
 ofModule(); whole(); byName(); change(); moved(); apart({ rows: [] }); own(["a"]);
+const slots = new Slots();
+slots.replaced(); slots.functions(); slots.list(); slots.up();
 console.log(jobs.map((job) => job()).join());
 "#;
 
 #[test]
 fn a_kept_function_over_one_of_a_list_is_refused_where_that_changes() {
     let (found, expected) = refused_lines(OVER_ONE_OF_A_LIST);
-    assert_eq!(expected.len(), 17);
+    assert_eq!(expected.len(), 18);
     assert_eq!(found, expected);
 }
 
