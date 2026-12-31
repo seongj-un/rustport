@@ -38,6 +38,10 @@ pub const CASE_UMASK: u32 = 0o022;
 
 impl Limits {
     /// Case runs: files up to the 64 MiB work folder limit, umask 0o022.
+    /// The `node` of a TypeScript original has the region V8 maps for
+    /// compiled code inside `data`, not on top as a frontend does: what a
+    /// program nobody checked may fill is not raised for it (issue #385,
+    /// `docs/sandbox.md`).
     pub const CASE: Limits = Limits {
         file_size: 64 * MIB,
         data: 2 * GIB,
