@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::exceptions::illegal_argument;
-use super::object::asks_within;
+use super::object::told_apart;
 use super::pipeline::{
     Closing, Facts, How, LONGEST, Link, Order, Pipe, Rules, Sink, Size, Step, Varied, check_length,
 };
@@ -601,12 +601,11 @@ impl<T: Object> SortSink<'_, T> {
     }
 }
 
-/// Whether a comparator takes two elements for equal and `equals` does not:
-/// in a source without a fixed order it changes from run to run which of
-/// them is the first. An `equals` of the program is not asked: the JDK does
-/// not, and it can say so of two that the program tells apart.
+/// Whether a comparator takes two elements for equal that the program can
+/// tell apart: in a source without a fixed order it changes from run to run
+/// which of them is the first.
 fn is_tie<T: Object>(order: i32, a: &T, b: &T) -> bool {
-    order == 0 && !a.same(b) && (asks_within(&a.to_v()) || !a.equals(b))
+    order == 0 && told_apart(&a.to_v(), &b.to_v())
 }
 
 const TIE: &str = "the order of equal elements of a Set or Map without a fixed order";

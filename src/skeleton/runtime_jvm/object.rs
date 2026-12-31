@@ -2,10 +2,11 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
 
-use super::erased::Erased;
+use super::erased::{Erased, Family};
 use super::{JString, array, character, double, float, hash};
 
 /// What Java asks of an object: a class of the program, an element of a
@@ -116,6 +117,12 @@ pub trait Object: Clone + 'static {
     #[doc(hidden)]
     fn compared_to_null(&self) -> &'static str {
         ""
+    }
+
+    /// What an `Optional` holds.
+    #[doc(hidden)]
+    fn in_optional(&self) -> Option<V> {
+        None
     }
 
     /// The text in `Arrays.deepToString`.
@@ -296,6 +303,14 @@ impl<T: Object> Object for Option<T> {
         self.as_ref().is_none_or(Object::is_null)
     }
 
+    fn erased(&self) -> Option<Erased> {
+        self.as_ref()?.erased()
+    }
+
+    fn in_optional(&self) -> Option<V> {
+        self.as_ref()?.in_optional()
+    }
+
     fn null() -> Option<Self> {
         Some(None)
     }
@@ -352,6 +367,7 @@ pub trait AnyObject {
     fn compared_to_none(&self) -> &'static str;
     fn as_any(&self) -> &dyn Any;
     fn erased_any(&self) -> Option<Erased>;
+    fn in_optional_any(&self) -> Option<V>;
 }
 
 impl<T: Object> AnyObject for T {
@@ -409,17 +425,81 @@ impl<T: Object> AnyObject for T {
     fn erased_any(&self) -> Option<Erased> {
         self.erased()
     }
+
+    fn in_optional_any(&self) -> Option<V> {
+        self.in_optional()
+    }
 }
 
 /// Whether the `equals` of `x` is code of the program, or comes to such code
 /// in what a collection, a map, an entry or an `Optional` holds.
 pub(super) fn asks_within(x: &V) -> bool {
-    let holds = || x.object()?.erased_any();
-    x.asks() || holds().is_some_and(|held| held.any(asks_within))
+    // What is found stays here: a new object could have the address of one
+    // that is gone. A collection can hold itself, or one of them many times.
+    let (mut found, mut seen) = (vec![x.clone()], HashSet::new());
+    let mut at = 0;
+    while let Some(x) = found.get(at).cloned() {
+        at += 1;
+        if let Some(x) = x.in_optional() {
+            found.push(x);
+        } else if x.asks() {
+            return true;
+        } else if let Some(held) = x.erased() {
+            if seen.insert(held.address()) {
+                let items = held.items().into_iter();
+                let objects = items.flat_map(|(x, value)| [x, value]);
+                found.extend(objects.filter(|x| matches!(x, V::Object(_))));
+            }
+        }
+    }
+    false
+}
+
+/// Whether the program can see which of two elements it has, where the order
+/// of a comparator takes them for equal: they are two objects, and `equals`
+/// says that they differ or is code of the program. The JDK asks neither of
+/// them, so that code is not called.
+pub(super) fn told_apart(a: &V, b: &V) -> bool {
+    let (mut pairs, mut seen) = (vec![(a.clone(), b.clone())], HashSet::new());
+    let mut at = 0;
+    while let Some((x, y)) = pairs.get(at).cloned() {
+        at += 1;
+        if x.same(&y) {
+            continue;
+        }
+        if let (Some(x), Some(y)) = (x.in_optional(), y.in_optional()) {
+            pairs.push((x, y));
+            continue;
+        }
+        let (held, other) = match (x.erased(), y.erased()) {
+            _ if x.asks() => return true,
+            (Some(held), Some(other)) => (held, other),
+            _ if x.equals(&y) => continue,
+            _ => return true,
+        };
+        if !seen.insert((held.address(), other.address())) {
+            continue;
+        }
+        let family = held.family();
+        if family != other.family() || held.size() != other.size() {
+            return true;
+        }
+        let both = || held.items().into_iter().zip(other.items());
+        match family {
+            Family::Other => return true,
+            Family::List | Family::Entry => {}
+            // The same keys in another order are the same set or map.
+            Family::Set | Family::Map if both().all(|(x, y)| x.0.same(&y.0)) => {}
+            _ if asks_within(&x) || !x.equals(&y) => return true,
+            _ => continue,
+        }
+        pairs.extend(both().flat_map(|(x, y)| [(x.0, y.0), (x.1, y.1)]));
+    }
+    false
 }
 
 fn both_erased(a: &impl Object, b: &V) -> Option<(Erased, Erased)> {
-    Some((a.erased()?, b.object()?.erased_any()?))
+    Some((a.erased()?, b.erased()?))
 }
 
 impl V {
@@ -532,6 +612,14 @@ impl Object for V {
 
     fn is_null(&self) -> bool {
         matches!(self, V::Null)
+    }
+
+    fn erased(&self) -> Option<Erased> {
+        self.object()?.erased_any()
+    }
+
+    fn in_optional(&self) -> Option<V> {
+        self.object()?.in_optional_any()
     }
 
     fn null() -> Option<V> {

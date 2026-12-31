@@ -2,7 +2,7 @@
 
 use super::exceptions::null_pointer;
 use super::map::not_null;
-use super::{JString, Object, Stream, Throwable};
+use super::{JString, Object, Stream, Throwable, V};
 
 /// An `Optional<T>`: a value that never changes.
 #[derive(Debug, Clone)]
@@ -163,6 +163,10 @@ impl<T: Object> Object for Optional<T> {
 
     fn asks(&self) -> bool {
         super::object::asks_within(&self.0.to_v())
+    }
+
+    fn in_optional(&self) -> Option<V> {
+        Some(self.0.to_v())
     }
 
     /// Of the same value: an `equals` of the program can take others for it.

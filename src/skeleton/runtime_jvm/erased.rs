@@ -40,6 +40,8 @@ trait Held {
     fn equals(&self, other: &dyn Any) -> Option<bool>;
     fn same(&self, other: &dyn Any) -> Option<bool>;
     fn as_any(&self) -> &dyn Any;
+    /// Where the object is.
+    fn address(&self) -> *const ();
 }
 
 /// A collection, a map or an entry with elements of any type.
@@ -86,10 +88,17 @@ impl Erased {
         ))
     }
 
-    /// Whether one of the elements, keys or values is so.
-    pub(super) fn any(&self, is_so: fn(&V) -> bool) -> bool {
-        let items = self.0.items();
-        items.iter().any(|(x, value)| is_so(x) || is_so(value))
+    pub(super) fn address(&self) -> *const () {
+        self.0.address()
+    }
+
+    pub(super) fn size(&self) -> i32 {
+        self.0.size()
+    }
+
+    /// The elements, or the keys and the values.
+    pub(super) fn items(&self) -> Vec<(V, V)> {
+        self.0.items()
     }
 
     /// `a == b`.
@@ -193,6 +202,10 @@ impl<T: Object> Held for Collection<T> {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn address(&self) -> *const () {
+        Rc::as_ptr(&self.0).cast()
+    }
 }
 
 impl<K: Object, W: Object> Held for Map<K, W> {
@@ -229,6 +242,10 @@ impl<K: Object, W: Object> Held for Map<K, W> {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn address(&self) -> *const () {
+        Rc::as_ptr(&self.0).cast()
     }
 }
 
@@ -267,5 +284,9 @@ impl<K: Object, W: Object> Held for Entry<K, W> {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn address(&self) -> *const () {
+        self.data_address()
     }
 }

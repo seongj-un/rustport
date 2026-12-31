@@ -174,6 +174,11 @@ impl<K: Object, V: Object> Entry<K, V> {
         }
     }
 
+    /// Where its key and value are.
+    pub(super) fn data_address(&self) -> *const () {
+        Rc::as_ptr(&self.data).cast()
+    }
+
     /// `e == other`: the same entry.
     pub fn same(&self, other: &Entry<K, V>) -> bool {
         let itself = |entry: &Entry<K, V>| entry.itself.as_ref().map(Rc::as_ptr);

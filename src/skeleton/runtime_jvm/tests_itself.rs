@@ -3,14 +3,15 @@
 //! the same calls.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use super::super::jvm;
 use super::held::stopped;
 use super::illegal_state;
 use jvm::{
-    ArrayList, Collection, DoubleStream, Entry, IntStream, Iterator, JString, List, LongStream,
-    Map, Object, Optional, OrThrow, Stream, Throwable, V, arrays, attempt, collections, collectors,
-    objects,
+    ArrayList, Collection, Comparator, DoubleStream, Entry, HashMap, HashSet, IntStream, Iterator,
+    JString, LinkedHashMap, LinkedHashSet, List, LongStream, Map, Object, Optional, OrThrow, Set,
+    Stream, Throwable, V, arrays, attempt, collections, collectors, objects, v,
 };
 
 /// The first of the elements, of a new walk.
@@ -157,4 +158,121 @@ fn an_iterate_goes_on_after_an_exception() {
     assert!(jvm::attempt(|| Ok(numbers.has_next())).is_err());
     let why = "a Stream.iterate that goes on after its first hasNext threw";
     assert_eq!(stopped(|| numbers.has_next()).as_deref(), Some(why));
+}
+
+/// Equal to every other with its name, whatever its number is.
+#[derive(Clone)]
+struct Named(Rc<(&'static str, i32)>);
+
+fn named(name: &'static str, number: i32) -> Named {
+    Named(Rc::new((name, number)))
+}
+
+impl Object for Named {
+    fn class_name(&self) -> &str {
+        "Named"
+    }
+
+    fn equals(&self, other: &Named) -> bool {
+        self.0.0 == other.0.0
+    }
+
+    fn hash_code(&self) -> i32 {
+        JString::new(self.0.0).hash_code()
+    }
+
+    fn to_jstring(&self) -> JString {
+        format!("{}{}", self.0.0, self.0.1).into()
+    }
+
+    fn same(&self, other: &Named) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn asks(&self) -> bool {
+        true
+    }
+}
+
+/// Two elements that come in an order that changes from run to run, and
+/// that a comparator takes for equal.
+fn tied<T: Object>(make: impl Fn(i32) -> T + 'static) -> String {
+    let made = Set::of([0, 1]).stream().map(move |i| Ok(make(i)));
+    let sorted = made.sorted_by(&Comparator::new(|_, _| Ok(0)));
+    sorted.to_list().or_throw().to_jstring().to_string()
+}
+
+const TIE: &str = "the order of equal elements of a Set or Map without a fixed order";
+
+/// Which of the two comes first shows only when the program can tell them
+/// apart.
+#[test]
+fn equal_elements_that_hold_the_same_objects_have_no_order() {
+    let a = named("a", 1);
+    let with = |make: fn(&Named, i32) -> V| {
+        let a = a.clone();
+        move |i| make(&a, i)
+    };
+    let list = with(|a, _| v(&List::of([v(a), v(&2)])));
+    assert_eq!(tied(list), "[[a1, 2], [a1, 2]]");
+    let entry = with(|a, _| v(&Map::entry(1, a.clone())));
+    assert_eq!(tied(entry), "[1=a1, 1=a1]");
+    let optional = with(|a, _| v(&Optional::of(List::of([a.clone()]))));
+    assert_eq!(tied(optional), "[Optional[[a1]], Optional[[a1]]]");
+    let set = with(|a, _| v(&HashSet::from(&List::of([a.clone()]))));
+    assert_eq!(tied(set), "[[a1], [a1]]");
+    let map = with(|a, _| {
+        v(&LinkedHashMap::from(&Map::of([
+            ("k".into(), v(&List::of([a.clone()]))) as (JString, V),
+        ])))
+    });
+    assert_eq!(tied(map), "[{k=[a1]}, {k=[a1]}]");
+    let sets = |i| match i {
+        0 => LinkedHashSet::from(&List::of([1, 2])),
+        _ => HashSet::from(&List::of([2, 1])),
+    };
+    assert_eq!(tied(sets), "[[1, 2], [1, 2]]");
+
+    let told_apart: [fn(&Named, i32) -> V; 7] = [
+        |_, i| v(&named("a", i)),
+        |a, i| v(&List::of([v(a), v(&i)])),
+        |_, i| v(&List::of([named("a", i)])),
+        |_, i| v(&Map::entry(named("a", i), 1)),
+        |_, i| v(&Optional::of(named("a", i))),
+        |_, i| v(&HashSet::from(&List::of([named("a", i)]))),
+        |a, i| match i {
+            0 => v(&List::of([a.clone()])),
+            _ => v(&Set::of([a.clone()])),
+        },
+    ];
+    for make in told_apart {
+        assert_eq!(stopped(|| tied(with(make))).as_deref(), Some(TIE));
+    }
+}
+
+/// A collection that holds itself is gone through once, also by way of
+/// another one.
+#[test]
+fn elements_that_hold_themselves_can_be_equal_for_a_comparator() {
+    let list = |_| {
+        let list = ArrayList::new::<V>();
+        list.add(v(&list));
+        v(&list)
+    };
+    assert_eq!(tied(list), "[[(this Collection)], [(this Collection)]]");
+    let map = |_| {
+        let map = HashMap::new::<i32, V>();
+        map.put(1, v(&map));
+        v(&map)
+    };
+    assert_eq!(tied(map), "[{1=(this Map)}, {1=(this Map)}]");
+    let sizes = Set::of([0, 1]).stream().map(|_: i32| {
+        let list = ArrayList::new::<V>();
+        list.add(v(&Optional::of(list.clone())));
+        list.add(v(&List::of([list.clone()])));
+        Ok(Optional::of(list))
+    });
+    let sizes = sizes.sorted_by(&Comparator::new(|_, _| Ok(0)));
+    let sizes = sizes.map(|list| Ok(list.get().or_throw().size())).to_list();
+    assert_eq!(sizes.or_throw().to_jstring().to_string(), "[2, 2]");
 }
