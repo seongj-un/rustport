@@ -39,9 +39,13 @@ impl<T> Later<T> {
         }
     }
 
-    /// `x`, when nothing keeps it from being added now.
-    fn now(&mut self, x: T) -> Option<T> {
+    /// `x`, when nothing keeps it from being added now. `wait` is called for
+    /// the first that has to.
+    fn now(&mut self, x: T, wait: impl FnOnce()) -> Option<T> {
         if self.varied.get() {
+            if self.kept.is_empty() {
+                wait();
+            }
             self.kept.push(x);
             return None;
         }
@@ -119,13 +123,14 @@ pub fn to_collection<'a, T: Object, C: ToCollection<T> + 'a>(
             Ok((made, to, Later::new(varied)))
         },
         |(_, to, later), x| {
-            if let Some(x) = later.now(x) {
+            if let Some(x) = later.now(x, || to.0.wait(true)) {
                 to.add(x);
             }
             Ok(())
         },
         |(made, to, later)| {
             if !later.kept.is_empty() {
+                to.0.wait(false);
                 to.add_all(&Collection(Rc::new(AnyOrder(later.kept))));
             }
             Ok(made)
@@ -220,7 +225,7 @@ fn into_map<'a, T: Object, K: Object, V: Object, M: ToMap<K, V> + 'a>(
             if value.is_null() {
                 to.0.refuse_null(&key);
             }
-            match later.now((key, value)) {
+            match later.now((key, value), || to.0.wait(true)) {
                 Some((key, value)) => put(to, key, value),
                 None => Ok(()),
             }
@@ -238,6 +243,7 @@ fn put_later<K: Object, V: Object>(map: &Map<K, V>, entries: Vec<(K, V)>, by: By
     if entries.is_empty() {
         return;
     }
+    map.0.wait(false);
     let size = map.size() + entries.len() as i32;
     if !map.0.put_in_any_order(entries, by) || map.size() != size {
         stop_for_order();

@@ -11,8 +11,8 @@ use super::illegal_state;
 use jvm::{
     Array, ArrayDeque, ArrayList, Collection, Comparator, DoubleStream, Entry, HashMap, HashSet,
     IntStream, Iterator, JString, LinkedHashMap, LinkedHashSet, LinkedList, List, LongStream, Map,
-    Object, Optional, OrThrow, Set, Stack, Stream, StringBuilder, Throwable, TreeMap, V, arrays,
-    attempt, collections, collectors, objects, v,
+    Object, Optional, OrThrow, Set, Stack, Stream, StringBuilder, Throwable, TreeMap, TreeSet, V,
+    arrays, attempt, collections, collectors, objects, v,
 };
 
 /// The first of the elements, of a new walk.
@@ -374,4 +374,114 @@ fn elements_that_hold_themselves_can_be_equal_for_a_comparator() {
     let sizes = sizes.sorted_by(&Comparator::new(|_, _| Ok(0)));
     let sizes = sizes.map(|list| Ok(list.get().or_throw().size())).to_list();
     assert_eq!(sizes.or_throw().to_jstring().to_string(), "[2, 2]");
+}
+
+/// `distinct()` keeps the first of the elements that are equal, and an
+/// `equals` can leave out what they differ in.
+#[test]
+fn distinct_stops_where_the_first_of_equal_elements_changes() {
+    let mapped = |make: fn(i32) -> V| {
+        let source = Set::of([0, 1, 2]).stream();
+        source
+            .map(move |i| Ok(make(i)))
+            .distinct()
+            .count()
+            .or_throw()
+    };
+    assert_eq!(mapped(|i| v(&(i / 2))), 2);
+    assert_eq!(mapped(|i| if i < 2 { V::Null } else { v(&i) }), 2);
+    assert_eq!(mapped(|i| v(&List::of([i / 2]))), 2);
+    let a = named("a", 1);
+    let source = Set::of([0, 1, 2]).stream();
+    let same = source.map(move |i| Ok(List::of([v(&a), v(&(i / 2))])));
+    assert_eq!(same.distinct().count().or_throw(), 2);
+    let other = stopped(|| mapped(|i| v(&named("a", i))));
+    assert_eq!(other.as_deref(), Some(TIE));
+    let other = stopped(|| mapped(|i| v(&List::of([named("a", i)]))));
+    assert_eq!(other.as_deref(), Some(TIE));
+    let fixed = Stream::of([0, 1, 2]).map(|i| Ok(named("a", i))).distinct();
+    assert_eq!(fixed.to_list().or_throw().to_jstring().to_string(), "[a0]");
+}
+
+/// A map or a set that a collector fills shows what has come so far, which
+/// is not the same in every run.
+#[test]
+fn a_collection_is_not_read_before_its_elements_have_come() {
+    let why = "a map that is used before a collect in an order that changes from run to run has filled it";
+    let numbers = |of: Set<i32>| of.stream();
+    let into_set = |of: Set<i32>, set: Set<i32>| {
+        let (seen, make) = (set.clone(), set.clone());
+        let seen = numbers(of).filter(move |x| Ok(!seen.contains(&x)));
+        let made = seen.collect(&collectors::to_collection(move || Ok(make.clone())));
+        made.or_throw().size()
+    };
+    let into_map = |of: Set<i32>, map: Map<i32, i32>| {
+        let (seen, make) = (map.clone(), map.clone());
+        let to = collectors::to_map_in(
+            Ok,
+            move |_| Ok(seen.size()),
+            |a: i32, _| Ok(a),
+            move || Ok(make.clone()),
+        );
+        numbers(of).collect(&to).or_throw().size()
+    };
+    let (one, two) = (|| Set::of([1]), || Set::of([1, 2]));
+    let sets: [fn() -> Set<i32>; 3] = [HashSet::new, LinkedHashSet::new, || {
+        jvm::TreeSet::new().into()
+    }];
+    for set in sets {
+        assert_eq!(into_set(one(), set()), 1);
+        let kept = set();
+        assert_eq!(
+            stopped(|| into_set(two(), kept.clone())).as_deref(),
+            Some(why)
+        );
+        assert_eq!(stopped(|| kept.size()).as_deref(), Some(why));
+    }
+    let maps: [fn() -> Map<i32, i32>; 2] = [HashMap::new, || TreeMap::new().into()];
+    for map in maps {
+        assert_eq!(into_map(one(), map()), 1);
+        assert_eq!(stopped(|| into_map(two(), map())).as_deref(), Some(why));
+    }
+    let later = HashSet::new();
+    let make = later.clone();
+    let filled = numbers(two()).collect(&collectors::to_collection(move || Ok(make.clone())));
+    assert!(filled.or_throw().same(&later) && later.size() == 2);
+}
+
+/// Every use of an entry moves it to the end of such a map.
+#[test]
+fn a_map_in_the_order_of_use_is_not_used_in_no_order() {
+    let used = LinkedHashMap::with_access_order(16, 0.75, true).or_throw();
+    (1..4).for_each(|i| _ = used.put(i, i));
+    let get = |used: &Map<i32, i32>| {
+        let used = used.clone();
+        move |i| Ok(used.get(&i))
+    };
+    Stream::of([1, 2]).map(get(&used)).to_list().or_throw();
+    assert_eq!(used.to_jstring().to_string(), "{3=3, 1=1, 2=2}");
+    Set::of([3]).stream().map(get(&used)).to_list().or_throw();
+    assert_eq!(used.to_jstring().to_string(), "{1=1, 2=2, 3=3}");
+    let looks = used.clone();
+    let looked = Set::of([1, 5])
+        .stream()
+        .map(move |i| Ok(looks.contains_key(&i)));
+    assert_eq!(looked.collect(&collectors::to_set()).or_throw().size(), 2);
+    let both = || {
+        Set::of([1, 2])
+            .stream()
+            .map(get(&used))
+            .collect(&collectors::to_set())
+    };
+    let why = "a use of a LinkedHashMap that keeps the order of use, in an order that changes from run to run,";
+    assert_eq!(stopped(both).as_deref(), Some(why));
+    // The stream is gone, and `sorted` gives an order.
+    assert_eq!(used.get(&1), Some(1));
+    let sorted = Set::of([1, 2]).stream().sorted().map(get(&used));
+    assert_eq!(sorted.to_list().or_throw().size(), 2);
+    assert_eq!(used.to_jstring().to_string(), "{3=3, 1=1, 2=2}");
+    let came = LinkedHashMap::from(&Map::of([(1, 1)]));
+    came.put(2, 2);
+    let both = Set::of([1, 2]).stream().map(get(&came));
+    assert_eq!(both.collect(&collectors::to_set()).or_throw().size(), 2);
 }

@@ -246,6 +246,10 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
         None
     }
 
+    /// Says that a collector keeps entries for this map, or that they come
+    /// now.
+    fn wait(&self, _waits: bool) {}
+
     /// Puts entries whose order changes from run to run. `false` when this
     /// map would show it.
     fn put_in_any_order(&self, _entries: Vec<(K, V)>, _by: By) -> bool {
@@ -337,26 +341,35 @@ pub(super) enum Came {
     },
 }
 
-/// Whether a `groupingBy` is at work on a map. The JDK's map shows the groups
-/// that there are so far, also after an exception, and this one has none. So
-/// the program stops when it asks.
+/// What is at work on a map: a `groupingBy`, or another collector that keeps
+/// what comes in no fixed order. The JDK's map shows what there is so far,
+/// also after an exception, and this one has none of it. So the program stops
+/// when it asks.
 #[derive(Debug, Default)]
-pub(super) struct Unfilled(Cell<bool>);
+pub(super) struct Unfilled(Cell<Option<&'static str>>);
 
 impl Unfilled {
-    pub(super) fn start(&self) {
+    pub(super) fn start(&self, by: &'static str) {
         self.check();
-        self.0.set(true);
+        self.0.set(Some(by));
     }
 
     pub(super) fn end(&self) {
-        self.0.set(false);
+        self.0.set(None);
     }
 
     /// For whatever looks at the map or changes it.
     pub(super) fn check(&self) {
-        if self.0.get() {
-            unsupported("a map that is used before a groupingBy has filled it");
+        if let Some(by) = self.0.get() {
+            unsupported(&format!("a map that is used before {by} has filled it"));
+        }
+    }
+
+    /// The same for a collector whose elements come in no fixed order.
+    pub(super) fn wait(&self, waits: bool) {
+        match waits {
+            true => self.start("a collect in an order that changes from run to run"),
+            false => self.end(),
         }
     }
 }

@@ -85,6 +85,10 @@ impl<T: Object> CollectionOps<T> for SetOf<T> {
         super::views::keys(self.map.clone()).in_any_order()
     }
 
+    fn wait(&self, waits: bool) {
+        self.map.wait(waits);
+    }
+
     fn contains(self: Rc<Self>, x: &T) -> bool {
         self.map.find(x).is_some()
     }

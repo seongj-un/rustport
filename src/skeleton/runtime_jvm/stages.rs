@@ -7,7 +7,7 @@ use super::object::told_apart;
 use super::pipeline::{
     Closing, Facts, How, LONGEST, Link, Order, Pipe, Rules, Sink, Size, Step, Varied, check_length,
 };
-use super::{Comparator, HashSet, Object, Set, Throwable, sorting, unsupported};
+use super::{Comparator, HashMap, Map, Object, Throwable, sorting, unsupported};
 
 /// An operation that looks at one element at a time. Its step hands on what
 /// becomes of the element, and says whether it takes more.
@@ -279,8 +279,10 @@ struct DistinctSink<'s, T: Object> {
     natural: bool,
     /// The one before, in natural order.
     last: Option<T>,
-    /// All so far, in any other.
-    seen: Option<Set<T>>,
+    /// All so far, in any other, and whether `null` was one.
+    seen: Option<Map<T, T>>,
+    null: bool,
+    varied: Varied,
 }
 
 impl<T: Object> Link<T, T> for Distinct {
@@ -289,7 +291,7 @@ impl<T: Object> Link<T, T> for Distinct {
         next: Box<dyn Sink<T> + 's>,
         _size: Size,
         _how: &How,
-        _varied: &Varied,
+        varied: &Varied,
     ) -> Box<dyn Sink<T> + 's>
     where
         Self: 's,
@@ -299,6 +301,8 @@ impl<T: Object> Link<T, T> for Distinct {
             natural: self.natural,
             last: None,
             seen: None,
+            null: false,
+            varied: varied.clone(),
         })
     }
 }
@@ -306,16 +310,29 @@ impl<T: Object> Link<T, T> for Distinct {
 impl<T: Object> Sink<T> for DistinctSink<'_, T> {
     fn begin(&mut self, _size: Option<i64>) -> Step {
         // A `sorted()` before it that goes on after an exception begins again.
-        (self.last, self.seen) = (None, None);
+        (self.last, self.seen, self.null) = (None, None, false);
         self.next.begin(None)
     }
 
     fn accept(&mut self, x: T) -> Step {
-        let is_new = match self.natural {
-            true => !self.last.as_ref().is_some_and(|last| is_again(&x, last)),
-            false => self.seen.get_or_insert_with(HashSet::new).add(x.clone()),
+        let there = match self.natural {
+            true => self
+                .last
+                .as_ref()
+                .filter(|last| is_again(&x, last))
+                .cloned(),
+            // As a value `null` would be none.
+            false if x.is_null() => std::mem::replace(&mut self.null, true).then(|| x.clone()),
+            false => {
+                let seen = self.seen.get_or_insert_with(HashMap::new);
+                seen.put_if_absent(x.clone(), x.clone())
+            }
         };
-        if !is_new {
+        if let Some(there) = there {
+            // The first of them stays, and the program sees which one it is.
+            if self.varied.get() && told_apart(&x.to_v(), &there.to_v()) {
+                unsupported(TIE);
+            }
             return Ok(());
         }
         if self.natural {

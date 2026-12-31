@@ -121,6 +121,10 @@ pub(super) trait CollectionOps<T: Object>: 'static {
         self.to_vec()
     }
 
+    /// Says that a collector keeps elements for this one, or that they come
+    /// now.
+    fn wait(&self, _waits: bool) {}
+
     fn contains(self: Rc<Self>, x: &T) -> bool {
         self.iterator().into_iter().any(|y| x.equals(&y))
     }

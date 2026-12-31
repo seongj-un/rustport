@@ -218,7 +218,7 @@ impl<K: Enum, V: Object> MapOps<K, V> for EnumTable<K, V> {
 
     fn groups(self: Rc<Self>) -> Option<Groups<K, V>> {
         let numbers = EnumMap::new();
-        self.unfilled.start();
+        self.unfilled.start("a groupingBy");
         Some(Groups {
             numbers: numbers.clone(),
             fill: Box::new(move |_, value| {
@@ -232,6 +232,10 @@ impl<K: Enum, V: Object> MapOps<K, V> for EnumTable<K, V> {
                 Ok(())
             }),
         })
+    }
+
+    fn wait(&self, waits: bool) {
+        self.unfilled.wait(waits);
     }
 
     fn put_in_any_order(&self, entries: Vec<(K, V)>, _by: By) -> bool {

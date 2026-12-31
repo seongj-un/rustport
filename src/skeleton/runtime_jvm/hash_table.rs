@@ -20,7 +20,7 @@ use super::exceptions::{concurrent_modification, illegal_state, no_such_element}
 use super::hash_trees::{LIST_MAX, Trees};
 use super::map::{Came, Unfilled};
 use super::object::same_or_equal;
-use super::pipeline::{Source, Varied};
+use super::pipeline::{NoOrder, Source, Varied};
 use super::red_black::NONE;
 use super::{Iterate, JString, Object, Throwable, float, hash, unsupported};
 
@@ -179,8 +179,12 @@ impl<K: Object, V: Object> HashTable<K, V> {
             unsupported("a groupingBy into a map that a forEach goes over");
         }
         let like = self.like();
-        self.unfilled.start();
+        self.unfilled.start("a groupingBy");
         like
+    }
+
+    pub(super) fn wait_for_entries(&self, waits: bool) {
+        self.unfilled.wait(waits);
     }
 
     /// Takes the entries of `other`, which came from
@@ -602,6 +606,12 @@ impl<K: Object, V: Object> HashTable<K, V> {
     /// it goes to the end.
     pub(super) fn touch(&self, at: u32) {
         if self.order == Order::Used && self.ends.get()[1] != at {
+            if NoOrder::is_at_work() {
+                unsupported(
+                    "a use of a LinkedHashMap that keeps the order of use, in an order that \
+                     changes from run to run,",
+                );
+            }
             self.unlink_from_order(at);
             self.link_last(at);
             self.changed();
