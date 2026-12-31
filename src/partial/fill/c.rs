@@ -2,12 +2,12 @@
 //! prompt's C part, how the boundary calls the core, and what the
 //! functions' bodies name that is outside them (`#define`s, headers).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use crate::crate_check::CoreRuntime;
-use crate::ir::Program;
+use crate::ir::{Item, Program};
 use crate::partial::c::{CBoundFn, CPass, CRet, CStruct};
 
 /// The sentence before the runtime's outline, as a whole conversion
@@ -160,11 +160,15 @@ pub fn boundary(functions: &[CBoundFn], structs: &[CStruct]) -> String {
 }
 
 /// The most the prompts show of the project's headers, all of them
-/// together, in bytes. Every request of a fill carries them, and a header
+/// together, in bytes; and, up to as much each, of the `#define`s the
+/// functions name in what is cut away and of the constants of other files
+/// ([`constants`]). Every request of a fill carries them, and a header
 /// with a large table would cost its size each time (security review of
 /// PR #180). A function that needs a part that is cut away is found by
 /// the comparison: it is asked again, not accepted.
 const HEADER_BYTES: usize = 32 * 1024;
+/// What the title of a header says that is not shown whole.
+const CUT: &str = "the headers are shown up to 32768 bytes in all";
 
 /// The whole lines at the start of `text` that fit in `limit` bytes: all
 /// of it when it fits, nothing when its first line does not.
@@ -179,17 +183,121 @@ fn first_lines(text: &str, limit: usize) -> &str {
     }
 }
 
+/// The `#define`s of `text`: name, whole text with the lines it goes on
+/// over, and where that ends.
+fn defines(text: &str) -> Vec<(&str, &str, usize)> {
+    let mut out = Vec::new();
+    let (mut start, mut end) = (0, 0);
+    for line in text.split_inclusive('\n') {
+        end += line.len();
+        if line.trim_end_matches(['\n', '\r']).ends_with('\\') {
+            continue;
+        }
+        let whole = &text[start..end];
+        start = end;
+        let name = whole.trim_start().strip_prefix('#').and_then(|rest| {
+            let rest = rest.trim_start().strip_prefix("define")?;
+            words(rest.strip_prefix([' ', '\t'])?.trim_start()).next()
+        });
+        out.extend(name.map(|name| (name, whole, end)));
+    }
+    out
+}
+
+/// The names in C `text`, and what else is between two marks.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+}
+
+/// Those of the definitions `all` (name, text and whether it is one to show)
+/// that `texts` name, also by way of one another, in the order they stand, a
+/// line break after each.
+fn named<'a>(mut texts: Vec<&'a str>, all: &[(&'a str, &'a str, bool)]) -> String {
+    let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (at, (name, ..)) in all.iter().enumerate() {
+        by_name.entry(name).or_default().push(at);
+    }
+    let mut found: BTreeSet<usize> = BTreeSet::new();
+    while let Some(text) = texts.pop() {
+        for at in words(text).flat_map(|word| by_name.remove(word).unwrap_or_default()) {
+            found.insert(at);
+            texts.push(all[at].1);
+        }
+    }
+    let shown = found.iter().map(|at| all[*at]).filter(|one| one.2);
+    shown.map(|one| format!("{}\n", one.1.trim_end())).collect()
+}
+
+/// The constants `read` names that a file outside the core defines, title
+/// and text: the header the functions' files include only declares them
+/// (`extern const int TABLE[];`), and [`context`] shows that alone (issue
+/// #246). With what their values name in their own file, and up to
+/// [`HEADER_BYTES`] in all. `whole` is the program `core` was cut from.
+pub fn constants(
+    core: &Program,
+    whole: &Program,
+    read: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut left = HEADER_BYTES;
+    for module in &whole.modules {
+        if core.module(&module.file).is_some() {
+            continue;
+        }
+        let items = module.items.iter().filter_map(|item| match item {
+            Item::Const(one) => Some((one, one.snippet.source.as_str())),
+            _ => None,
+        });
+        let macros = module.macros.iter().flat_map(|one| defines(&one.source));
+        let mut all: Vec<(&str, &str, bool)> = macros.map(|d| (d.0, d.1, true)).collect();
+        all.extend(items.clone().map(|(c, s)| (&*c.name, s, true)));
+        // A `#define` or a `static` is not what another file reads.
+        let values = items
+            .filter(|(c, source)| c.exported && !source.starts_with('#') && read.contains(&c.name));
+        let values: Vec<&str> = values.map(|(c, _)| c.name.as_str()).collect();
+        let text = named(values, &all);
+        let shown = first_lines(&text, left);
+        left -= shown.len();
+        if !text.is_empty() {
+            let cut = match shown.len() == text.len() {
+                true => String::new(),
+                false => format!(", its first {} of {} bytes", shown.len(), text.len()),
+            };
+            out.push((
+                format!(
+                    "Constants of C `{}`, which is not in the core, that the functions read (write the ones you need as consts of your own){cut}",
+                    module.file
+                ),
+                shown.to_string(),
+            ));
+        }
+    }
+    out
+}
+
+/// Whether a header is not whole in what [`context`] made.
+pub fn cuts_headers(context: &[(String, String)]) -> bool {
+    context.iter().any(|(title, _)| title.contains(CUT))
+}
+
 /// What the prompts show of the original besides the functions, title
 /// and text: per module of the core the `#define`s of its files (the `.c`
 /// and its own header, as the frontend read them), then the project
 /// headers those files include, in the order they are included and up to
 /// [`HEADER_BYTES`] in all. A header that does not fit is cut after its
 /// last whole line that does, and its title says so; one of which no line
-/// fits is only named, in a last block. The functions' bodies name them
-/// (`PACK_FAILED`) and no slot of the skeleton holds them. `program` is
-/// the program cut down to the core's functions.
+/// fits is only named, in a last block. The `#define`s of what is cut away
+/// that the functions name are shown all the same. The functions' bodies
+/// name them (`PACK_FAILED`) and no slot of the skeleton holds them.
+/// `program` is the program cut down to the core's functions.
 pub fn context(program: &Program, sources: &BTreeMap<String, String>) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    let bodies = program.modules.iter().flat_map(|m| &m.items);
+    let bodies = bodies.filter_map(|item| match item {
+        Item::Function(f) => Some(f.snippet.source.as_str()),
+        _ => None,
+    });
+    let bodies: Vec<&str> = bodies.collect();
     let mut headers: Vec<&str> = Vec::new();
     for module in &program.modules {
         if !module.macros.is_empty() {
@@ -200,10 +308,14 @@ pub fn context(program: &Program, sources: &BTreeMap<String, String>) -> Vec<(St
                     text.push('\n');
                 }
             }
-            out.push((
-                format!("The `#define`s of C `{}` and its own header", module.file),
-                text,
-            ));
+            let mut title = format!("The `#define`s of C `{}` and its own header", module.file);
+            if text.len() > HEADER_BYTES {
+                let all = defines(&text).into_iter().map(|d| (d.0, d.1, true));
+                let read = named(bodies.clone(), &all.collect::<Vec<_>>());
+                title += " that the functions name";
+                text = first_lines(&read, HEADER_BYTES).to_string();
+            }
+            out.push((title, text));
         }
         for header in &module.includes {
             if !headers.contains(&header.as_str()) {
@@ -211,15 +323,18 @@ pub fn context(program: &Program, sources: &BTreeMap<String, String>) -> Vec<(St
             }
         }
     }
-    let cut = format!("the headers are shown up to {HEADER_BYTES} bytes in all");
     let mut left = HEADER_BYTES;
     let mut hidden = String::new();
+    // The headers' `#define`s, and whether each is in what is cut away.
+    let mut lost: Vec<(&str, &str, bool)> = Vec::new();
     for header in headers {
         let Some(text) = sources.get(header) else {
             continue;
         };
         let shown = first_lines(text, left);
         left -= shown.len();
+        let all = defines(text).into_iter();
+        lost.extend(all.map(|d| (d.0, d.1, d.2 > shown.len())));
         if shown.len() == text.len() {
             out.push((
                 format!("C `{header}`, a header the functions' files include, whole"),
@@ -230,7 +345,7 @@ pub fn context(program: &Program, sources: &BTreeMap<String, String>) -> Vec<(St
         } else {
             out.push((
                 format!(
-                    "C `{header}`, a header the functions' files include, its first {} of {} bytes ({cut})",
+                    "C `{header}`, a header the functions' files include, its first {} of {} bytes ({CUT})",
                     shown.len(),
                     text.len()
                 ),
@@ -240,8 +355,17 @@ pub fn context(program: &Program, sources: &BTreeMap<String, String>) -> Vec<(St
     }
     if !hidden.is_empty() {
         out.push((
-            format!("Headers the functions' files include that are not shown ({cut})"),
+            format!("Headers the functions' files include that are not shown ({CUT})"),
             hidden,
+        ));
+    }
+    let lost = named(bodies, &lost);
+    let shown = first_lines(&lost, HEADER_BYTES);
+    if !shown.is_empty() {
+        out.push((
+            "The `#define`s the functions name in the headers' parts that are not shown"
+                .to_string(),
+            shown.to_string(),
         ));
     }
     out
@@ -438,7 +562,7 @@ How the C program calls the core (through the boundary crate rustport wrote):
     fn the_headers_are_cut_at_a_whole_line_once_they_pass_the_cap() {
         let whole = "C `{}`, a header the functions' files include, whole";
         let title = |name: &str| whole.replace("{}", name);
-        const CUT: &str = "the headers are shown up to 32768 bytes in all";
+        assert!(CUT.contains(&format!(" {HEADER_BYTES} ")));
         // 64 bytes a line: 512 lines are the cap exactly.
         let line = format!("{}\n", "x".repeat(63));
         let sources = |texts: &[(&str, &str)]| -> BTreeMap<String, String> {
@@ -516,6 +640,141 @@ How the C program calls the core (through the boundary crate rustport wrote):
         );
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].1, line.repeat(511));
+        assert!(cuts_headers(&shown));
+        let whole = context(
+            &including(&["exact.h"]),
+            &sources(&[("exact.h", exact.as_str())]),
+        );
+        assert!(!cuts_headers(&whole));
+    }
+
+    /// Issue #246: what the functions name is shown wherever it stands, up
+    /// to a cap of its own.
+    #[test]
+    fn the_defines_the_functions_name_are_shown_past_the_cap() {
+        let program = |macros: &[&str]| -> Program {
+            let macros: Vec<_> = macros
+                .iter()
+                .map(|source| serde_json::json!({"span": {"line": 1, "column": 1, "end_line": 1}, "source": source}))
+                .collect();
+            let mut program = including(&["big.h", "last.h"]);
+            program.modules[0] = serde_json::from_value(serde_json::json!({
+                "file": "a.c", "statements": [], "imports": [], "macros": macros,
+                "includes": ["big.h", "last.h"],
+                "items": [{"item": "function", "name": "f", "exported": true, "type_params": [],
+                    "params": [], "returns": {"kind": "int"}, "generator": false,
+                    "is_async": false, "arrow": false, "throws": false,
+                    "snippet": {"span": {"line": 1, "column": 1, "end_line": 1},
+                                "source": "int f(void) { return WIDE + NEAR; }"}}]
+            }))
+            .unwrap();
+            program
+        };
+        let filler = "x".repeat(63) + "\n";
+        // `WIDE` starts in the part shown and ends after it; the 27 bytes
+        // left hold `FAR`, which is shown with its header alone.
+        let big = format!(
+            "{}#define NEAR (BEHIND)\n#define WIDE \\\n    {} \\\r\n    (FAR + 1)\r\n#define NEARER 2\n",
+            filler.repeat(511),
+            "0 + ".repeat(20)
+        );
+        let sources = BTreeMap::from([
+            ("big.h".to_string(), big.clone()),
+            (
+                "last.h".to_string(),
+                "#  define FAR 5\n#undef WIDE\n#define\tBEHIND 7\n#define WIDE 6".to_string(),
+            ),
+        ]);
+        let shown = context(&program(&[]), &sources);
+        assert_eq!(shown[1].1, "#  define FAR 5\n");
+        let (title, text) = shown.last().unwrap();
+        assert_eq!(
+            title,
+            "The `#define`s the functions name in the headers' parts that are not shown"
+        );
+        let wide = &big[big.find("#define WIDE").unwrap()..big.find("\r\n#define NEARER").unwrap()];
+        assert_eq!(
+            *text,
+            format!("{wide}\n#define\tBEHIND 7\n#define WIDE 6\n")
+        );
+
+        // The files' own `#define`s: all of them, or past the cap the named.
+        let own = format!("#define WIDE {}", "1 + ".repeat(5000) + "1");
+        let rest = format!("#define REST {}", "2 + ".repeat(5000) + "2");
+        let first = |macros: &[&str]| context(&program(macros), &BTreeMap::new()).remove(0);
+        assert_eq!(
+            first(&[&own]),
+            (
+                "The `#define`s of C `a.c` and its own header".to_string(),
+                format!("{own}\n")
+            )
+        );
+        assert_eq!(
+            first(&[&own, &rest]),
+            (
+                "The `#define`s of C `a.c` and its own header that the functions name".to_string(),
+                format!("{own}\n")
+            )
+        );
+    }
+
+    /// Issue #246: only a constant with a name for other files is one of
+    /// theirs, with what its value names; what does not fit is cut.
+    #[test]
+    fn the_constants_shown_are_the_ones_read_from_another_file() {
+        let constant = |name: &str, exported: bool, source: &str| {
+            serde_json::json!({"item": "const", "name": name, "exported": exported,
+                "ty": {"kind": "unknown"}, "literal": null, "mutated": false,
+                "snippet": {"span": {"line": 1, "column": 1, "end_line": 1}, "source": source}})
+        };
+        let whole = |rows: &str| -> Program {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 2, "lang": "c", "frontend": "clang", "unsupported": [],
+                "modules": [
+                    {"file": "a.c", "statements": [], "imports": [],
+                     "items": [constant("OWN", true, "const int OWN = 1;")]},
+                    {"file": "b.c", "statements": [], "imports": [],
+                     "items": [
+                        constant("SIZE", true, "#define SIZE 2"),
+                        constant("ROW", false, "static const int ROW[SIZE] = {3, 4};"),
+                        constant("ROWS", true, rows),
+                        constant("OWN", false, "static const int OWN = 9;"),
+                        constant("UNREAD", true, "const int UNREAD = 5;")]}]
+            }))
+            .unwrap()
+        };
+        let read: BTreeSet<String> = ["OWN", "ROWS", "SIZE"].map(String::from).into();
+        let shown = |rows: &str| {
+            let whole = whole(rows);
+            let mut core = whole.clone();
+            core.modules.truncate(1);
+            constants(&core, &whole, &read)
+        };
+        const TITLE: &str = "Constants of C `b.c`, which is not in the core, that the functions read (write the ones you need as consts of your own)";
+        let rows = "const int *const ROWS[1] = {ROW};";
+        let before = "#define SIZE 2\nstatic const int ROW[SIZE] = {3, 4};\n";
+        assert_eq!(
+            shown(rows),
+            vec![(TITLE.to_string(), format!("{before}{rows}\n"))]
+        );
+        let long = format!("{rows}\n/*{}*/", "x".repeat(40_000));
+        assert_eq!(
+            shown(&long),
+            vec![(
+                format!(
+                    "{TITLE}, its first {} of {} bytes",
+                    before.len() + rows.len() + 1,
+                    before.len() + long.len() + 1
+                ),
+                format!("{before}{rows}\n")
+            )]
+        );
+        // Nothing read from it: not named at all.
+        let none = whole(rows);
+        let mut core = none.clone();
+        core.modules.truncate(1);
+        assert_eq!(constants(&core, &none, &BTreeSet::new()), vec![]);
+        assert_eq!(constants(&none, &none, &read), vec![]);
     }
 
     #[test]

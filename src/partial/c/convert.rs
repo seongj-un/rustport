@@ -35,8 +35,9 @@ pub struct Planned {
     pub sample: Option<crate::sample::Sample>,
     /// What the core's functions name outside their own text, for the
     /// prompts of a fill (stage 5B), title and text: the `#define`s of
-    /// their files and the project headers those include
-    /// ([`fill::c::context`]).
+    /// their files, the project headers those include
+    /// ([`fill::c::context`]) and the constants of the files left out
+    /// ([`fill::c::constants`]).
     pub context: Vec<(String, String)>,
 }
 
@@ -189,7 +190,16 @@ pub fn plan_for(
         structs,
     };
     plan.validate()?;
-    let context = fill::c::context(&pruned, &input.sources);
+    let read = plan.bundle.iter().filter_map(|id| by_id.get(id.as_str()));
+    // Without those of the functions' own files: the core has them.
+    let read = read.flat_map(|f| {
+        let own = pruned.module(&f.module).map_or(&[][..], |m| &m.items);
+        let outside = |c: &&String| !own.iter().any(|item| item.name() == c.as_str());
+        f.constants.iter().filter(outside).cloned()
+    });
+    let read = read.collect();
+    let mut context = fill::c::context(&pruned, &input.sources);
+    context.extend(fill::c::constants(&pruned, &input.program, &read));
     Ok(Planned {
         plan,
         core,
@@ -346,6 +356,11 @@ pub fn convert_partial(
     }
     say!("결과: {}", show_path(out));
     if !options.skeleton_only {
+        if fill::c::cuts_headers(&context) {
+            say!(
+                "헤더가 커서 요청마다 앞부분만 넣습니다(모두 합쳐 32768바이트까지). 함수가 쓰는 #define은 잘린 곳에 있어도 넣습니다"
+            );
+        }
         return fill::run(
             &fill::Job {
                 options,

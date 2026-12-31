@@ -70,6 +70,9 @@ pub struct CFunction {
     /// Mutable file-scope variables it names: (name, `project` or
     /// `system`).
     pub globals: BTreeSet<(String, String)>,
+    /// The project's `const` file-scope variables it names.
+    #[serde(skip)]
+    pub constants: BTreeSet<String>,
     /// Its mutable `static` (or `extern`) locals.
     pub statics: BTreeSet<String>,
     /// A `FILE` type appears in it.
@@ -293,6 +296,7 @@ impl CFunction {
         self.calls.dedup();
         self.std_calls.extend(other.std_calls);
         self.globals.extend(other.globals);
+        self.constants.extend(other.constants);
         self.statics.extend(other.statics);
         self.file_type |= other.file_type;
         self.errno_format |= other.errno_format;
@@ -1041,6 +1045,7 @@ fn function(
         calls: Vec::new(),
         std_calls: BTreeSet::new(),
         globals: BTreeSet::new(),
+        constants: BTreeSet::new(),
         statics: BTreeSet::new(),
         file_type: mentions_file(plain_type(node)) || mentions_file(type_text(node)),
         errno_format: false,
@@ -1114,7 +1119,9 @@ fn function(
                                 Some((name, true)) => {
                                     f.globals.insert((name.to_string(), "project".into()));
                                 }
-                                Some((_, false)) => {}
+                                Some((name, false)) => {
+                                    f.constants.insert(name.to_string());
+                                }
                                 None => {
                                     if STREAMS.contains(&target_name) {
                                         f.file_type = true;
