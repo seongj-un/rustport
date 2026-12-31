@@ -22,10 +22,10 @@ import (
 // shared interface may be called and keep itself.
 func (x *extractor) findShared() {
 	x.shared = map[*types.TypeName]bool{}
-	seen := map[types.Type]bool{}
+	seen, many := map[types.Type]bool{}, instances{}
 	var visit func(t types.Type)
 	visit = func(t types.Type) {
-		if t == nil || seen[t] {
+		if t == nil || seen[t] || many.beyond(t) {
 			return
 		}
 		seen[t] = true

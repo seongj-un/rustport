@@ -601,7 +601,9 @@ func (s *scan) goes(stack []ast.Node, as shape, res int) {
 			if len(p.Lhs) != len(p.Rhs) {
 				j = res
 			}
-			s.assign(p.Lhs[j], as, cur.Pos())
+			if j < len(p.Lhs) { // not in code that does not compile
+				s.assign(p.Lhs[j], as, cur.Pos())
+			}
 		}
 	case *ast.ValueSpec:
 		for j, r := range p.Values {
@@ -611,7 +613,9 @@ func (s *scan) goes(stack []ast.Node, as shape, res int) {
 			if len(p.Names) != len(p.Values) {
 				j = res
 			}
-			s.assign(p.Names[j], as, cur.Pos())
+			if j < len(p.Names) {
+				s.assign(p.Names[j], as, cur.Pos())
+			}
 		}
 	case *ast.ReturnStmt:
 		s.returned(stack[:i+1], p, as, res)
@@ -876,15 +880,20 @@ func (s *scan) returned(stack []ast.Node, ret *ast.ReturnStmt, as shape, res int
 		return
 	}
 	var results []types.Type
-	for _, f := range s.owner.d.Type.Results.List {
-		for range max(len(f.Names), 1) {
-			results = append(results, s.info.TypeOf(f.Type))
+	if list := s.owner.d.Type.Results; list != nil {
+		for _, f := range list.List {
+			for range max(len(f.Names), 1) {
+				results = append(results, s.info.TypeOf(f.Type))
+			}
 		}
 	}
 	for j, r := range ret.Results {
 		if r == stack[len(stack)-1] && len(ret.Results) == len(results) {
 			res = j
 		}
+	}
+	if res >= len(results) {
+		return // code that does not compile
 	}
 	as = as.at(s.x, results[res])
 	if s.made == nil {
@@ -1152,7 +1161,7 @@ func (s *scan) rootOf(e ast.Expr) (at origin) {
 			}
 		case *ast.CallExpr:
 			name := builtinName(t, s.info)
-			if tv, ok := s.info.Types[t.Fun]; ok && tv.IsType() || name == "append" {
+			if tv, ok := s.info.Types[t.Fun]; (ok && tv.IsType() || name == "append") && len(t.Args) > 0 {
 				e = t.Args[0]
 				continue
 			}

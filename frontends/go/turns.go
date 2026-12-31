@@ -83,8 +83,9 @@ func deletes(body ast.Node, info *types.Info) (found bool) {
 
 // localUses are the uses of the variables of one function's body, the names
 // that declare them, and what every node is in: one map for all the uses,
-// which may be deep in one long expression. loops, once and made hold what
-// loopOf, onceEach and madeInPlace found.
+// which may be deep in one long expression. loops, once, made, keys, given
+// and after hold what loopOf, onceEach, madeInPlace, partKey, changed and
+// late found.
 type localUses struct {
 	x        *extractor
 	info     *types.Info
@@ -93,10 +94,13 @@ type localUses struct {
 	loops    map[*types.Var]*ast.RangeStmt
 	once     map[*types.Var]bool
 	made     map[*types.Var]bool
+	keys     map[*types.Var]partKey
+	given    map[*types.Var][]token.Pos
+	after    map[*types.Var]bool
 }
 
 func (x *extractor) usesInBody(body ast.Node, info *types.Info) *localUses {
-	u := &localUses{x, info, map[ast.Node]ast.Node{}, map[*types.Var][]*ast.Ident{}, map[*types.Var][]*ast.Ident{}, map[*types.Var]*ast.RangeStmt{}, map[*types.Var]bool{}, map[*types.Var]bool{}}
+	u := &localUses{x, info, map[ast.Node]ast.Node{}, map[*types.Var][]*ast.Ident{}, map[*types.Var][]*ast.Ident{}, map[*types.Var]*ast.RangeStmt{}, map[*types.Var]bool{}, map[*types.Var]bool{}, map[*types.Var]partKey{}, map[*types.Var][]token.Pos{}, map[*types.Var]bool{}}
 	var stack []ast.Node
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil {
@@ -381,7 +385,7 @@ func (u *localUses) madeInPlace(g *types.Var) bool {
 				}
 				continue
 			}
-			if localOf(call.Args[0], info) != g || call.Ellipsis.IsValid() {
+			if len(call.Args) == 0 || localOf(call.Args[0], info) != g || call.Ellipsis.IsValid() {
 				return false
 			}
 			for _, arg := range call.Args[1:] {
@@ -427,6 +431,9 @@ func madeFor(at *ast.IndexExpr, e ast.Expr, info *types.Info) bool {
 	call, ok := e.(*ast.CallExpr)
 	if !ok || builtinName(call, info) != "append" {
 		return madeHere(e, info)
+	}
+	if len(call.Args) == 0 {
+		return false
 	}
 	old, ok := call.Args[0].(*ast.IndexExpr)
 	if !ok || !sameName(old.X, at.X, info) || !sameName(old.Index, at.Index, info) {

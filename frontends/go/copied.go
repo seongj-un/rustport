@@ -42,10 +42,12 @@ func (c *copies) read(d ast.Decl, info *types.Info, own *runs, does map[any]*run
 			}
 		}
 	}
+	var body ast.Node = d
 	if fd, ok := d.(*ast.FuncDecl); ok {
 		results(fd.Type, own)
+		body = fd.Body // a literal in its type never runs: `[len([1]func(){..})]int`
 	}
-	withStack(d, func(n ast.Node, stack []ast.Node) {
+	withStack(body, func(n ast.Node, stack []ast.Node) {
 		if lit, ok := n.(*ast.FuncLit); ok {
 			results(lit.Type, does[lit])
 		}
@@ -98,10 +100,25 @@ func (c *copies) pointers(t types.Type) bool {
 		return got
 	}
 	c.points[t] = false
-	if _, ok := t.(*types.Named); !ok {
+	if !namesParts(t) {
 		c.points[t] = isPointer(t) || slices.ContainsFunc(partsOf(t), c.pointers)
 	}
 	return c.points[t]
+}
+
+// namesParts: what a value of type t has is read by names of its own, the
+// fields of a struct with a name. The elements of a `type List []*Command`
+// are not. A generic type is not looked into.
+func namesParts(t types.Type) bool {
+	named, ok := t.(*types.Named)
+	if !ok {
+		return false
+	}
+	switch named.Underlying().(type) {
+	case *types.Slice, *types.Array, *types.Map, *types.Pointer:
+		return named.TypeArgs().Len() > 0
+	}
+	return true
 }
 
 // typeOf is the type of e, of its value for `sub, ok := c.subs[name]`.

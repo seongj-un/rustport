@@ -129,6 +129,7 @@ type extractor struct {
 	// partsIn holds what holdsParts found of a type, reachedAll reached, and
 	// touchedBy receiverTouches of a method.
 	partsIn    map[types.Type]bool
+	remembered map[*types.Var][]*types.Var // see findRemembered
 	touchedBy  map[*types.Func]*touched
 	reachedAll map[reachedBy]*touched
 	// litFlags is what the literals do with their parameters, for the

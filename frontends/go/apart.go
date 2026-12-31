@@ -198,6 +198,10 @@ func (a *apart) put(e, to ast.Expr, local bool, info *types.Info) {
 		}
 	case *ast.CallExpr:
 		if builtinName(v, info) == "append" {
+			if len(v.Args) == 0 { // code that does not compile
+				a.moves = true
+				return
+			}
 			a.put(v.Args[0], to, local, info)
 		}
 		return // what it was given or gives back was put somewhere itself
@@ -279,9 +283,9 @@ func (a *apart) made(t *types.TypeName, stack []ast.Node, info *types.Info) {
 // a value of a shared interface; nil when it is not known.
 func (a *apart) goesTo(stack []ast.Node, info *types.Info) *types.Var {
 	cur := stack[len(stack)-1].(ast.Expr)
-	seen := func(to types.Type) bool { // put reads what is done with it there
-		return to != nil && (!types.IsInterface(to) || a.x.isShared(to))
-	}
+	// put reads what is done with it there. From a place of its own type
+	// (`var help = &helpCmd{}`) it goes anywhere unseen.
+	seen := func(to types.Type) bool { return to != nil && a.has(to) }
 	for i := len(stack) - 2; i >= 0; i-- {
 		switch at := stack[i].(type) {
 		case *ast.ParenExpr:

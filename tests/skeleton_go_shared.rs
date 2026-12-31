@@ -1002,10 +1002,35 @@ fn in_place_stops(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Issue #231: a function literal in the length of an array type is part of
+/// the type and never runs. One in the signature of a function ended the
+/// frontend with a panic when it had a named result with a pointer.
+#[test]
+fn a_literal_in_the_type_of_a_function_is_no_use_of_a_registry() {
+    let registry = REGISTRY
+        .replace("HELP", "fmt.Println(size([1]int{}))")
+        .replace("REG", "reg")
+        + "var reg = Registry{cmds: map[string]Command{}}\n";
+    let text = |size: &str| format!("{registry}{size}\n");
+    for size in [
+        "func size(a [len([1]func() *Registry{func() (r *Registry) { r = &reg; r.calls++; return }})]int) int { return len(a) }",
+        "func size(a [1]int) (b [len([1]func() *Registry{func() (r *Registry) { r = &reg; r.calls++; return }})]int) { return a }",
+        "type box [1]int\nfunc (b box) all(a [len([1]func() (r *Registry){func() (r *Registry) { r = &reg; r.calls++; return }})]int) int { return len(a) }\nfunc size(a [1]int) int { return box{}.all(a) }",
+    ] {
+        assert_eq!(in_place_stops(&text(size)), [""; 0], "{size}");
+    }
+    // The same one in the body does run.
+    let found = in_place_stops(&text(
+        "func size(a [1]int) int { return func() (r *Registry) { r = &reg; r.calls++; return }().calls }",
+    ));
+    assert_eq!(found.len(), 2, "{found:?}");
+}
+
 /// Issue #231: to put a pointer to a registry in another place is no use of
 /// the registry. Something that goes through one is, for the value may be
 /// the one a method runs on. A tree of commands, for which Go prints
-/// `hello you [a]`, stopped at its `Add`.
+/// `hello you [a]`, stopped at its `Add`. It is the same for the fields of a
+/// type with a name (`type List []*Command`), which were not looked into.
 #[test]
 fn a_pointer_that_is_only_put_somewhere_is_no_use_of_a_registry() {
     const TREE: &str = "package main
@@ -1140,11 +1165,46 @@ func (c *Command) M(s *Command) ";
             "{ c.tick(); f := func() (p *Command) { p = c.parent; return }; f().runs++ }",
         ),
     ];
+    let named = TREE
+        .replace("subs    []*Command", "subs    List")
+        .replace("by      map[string]*Command", "by      Set")
+        .replace("parent  *Command", "parent  Up")
+        .replace(
+            "type undo ",
+            "type List []*Command\ntype Set map[string]*Command\ntype Up *Command\n\ntype undo ",
+        );
     for (stops, method) in cases {
-        let found = in_place_stops(&format!("{TREE}{method}\n"));
-        let want = usize::from(stops);
-        assert_eq!(found.len(), want, "{method}: {found:?}");
-        assert!(found.iter().all(|l| l.contains(") M(")), "{found:?}");
+        for tree in [TREE, &named] {
+            // An `any` with an `Up` in it has no `*Command`.
+            let method = match tree == TREE {
+                true => method.to_string(),
+                false => method.replace("p.(*Command).runs", "p.(Up).runs"),
+            };
+            let found = in_place_stops(&format!("{tree}{method}\n"));
+            let want = usize::from(stops);
+            assert_eq!(found.len(), want, "{method}: {found:?}");
+            assert!(found.iter().all(|l| l.contains(") M(")), "{found:?}");
+        }
+    }
+    // An array, a method of the named type, which is given the pointers
+    // whatever it does with them, and one name in another.
+    for (stops, fields, method) in [
+        (true, "two Pair", "{ c.tick(); c.two[0].runs++ }"),
+        (false, "two Pair", "{ c.runs++; c.two[0] = s }"),
+        (true, "kids List", "{ c.tick(); c.kids.each() }"),
+        (true, "kids List", "{ c.tick(); c.runs += c.kids.size() }"),
+        (false, "kids List", "{ c.tick(); c.runs += len(c.kids) }"),
+        (true, "all Lists", "{ c.tick(); show(c.all[0][0]) }"),
+        (
+            false,
+            "all Lists",
+            "{ c.tick(); c.all = append(c.all, List{s}) }",
+        ),
+    ] {
+        let text = TREE.replace("runs    int\n", &format!("runs    int\n\t{fields}\n"));
+        let types = "type List []*Command\ntype Lists []List\ntype Pair [2]*Command\n\nfunc (l List) each() {\n\tfor _, c := range l {\n\t\tshow(c)\n\t}\n}\nfunc (l List) size() int { return len(l) }\n";
+        let found = in_place_stops(&format!("{text}{method}\n\n{types}"));
+        assert_eq!(found.len(), usize::from(stops), "{method}: {found:?}");
     }
 }
 
@@ -1264,8 +1324,37 @@ var _ Command = (*addCmd)(nil)
             PRINT,
             "c := remoteCmd{}; root.Add(\"remote\", c); remote.Add(\"add\", addCmd{})".to_string(),
         ),
+        // Nor one that a package variable or a field of its own type has.
+        (
+            true,
+            "ONE",
+            PRINT,
+            "root.Add(\"remote\", one); remote.Add(\"add\", addCmd{}); remote.Add(\"self\", one)"
+                .to_string(),
+        ),
+        (
+            true,
+            "FIELD",
+            PRINT,
+            "root.Add(\"remote\", app.one); remote.Add(\"add\", addCmd{}); remote.Add(\"self\", app.one)"
+                .to_string(),
+        ),
+        // One of the shared interface is put somewhere where it is read.
+        (
+            true,
+            "SHARED",
+            PRINT,
+            "root.Add(\"remote\", one); remote.Add(\"add\", addCmd{}); remote.Add(\"self\", one)"
+                .to_string(),
+        ),
     ];
     for (stops, vars, add, setup) in cases {
+        let vars = match vars {
+            "ONE" => format!("{EMPTY}var one = &remoteCmd{{}}\n"),
+            "FIELD" => format!("{EMPTY}var app = struct{{ one *remoteCmd }}{{&remoteCmd{{}}}}\n"),
+            "SHARED" => format!("{EMPTY}var one Command = &remoteCmd{{}}\n"),
+            vars => vars.to_string(),
+        };
         let text = format!(
             "{}{vars}\nfunc main() {{\n\t{setup}\n\troot.Dispatch(os.Args[1:])\n}}\n",
             GROUPS.replace("ADD", add)
@@ -2100,6 +2189,302 @@ fn elements_that_got_the_same_map_later_stop() {
         ),
     ] {
         kept_stops_at(stops, DECLS, &body.replace("GROUPS ", GROUPS));
+    }
+}
+
+/// Issue #231: `for n, m := range groups` gives another element in every
+/// turn, but the function may have put one map in two of them: Go prints
+/// `map[k:1]` and `map[k:2]` for what the two commands do with it.
+#[test]
+fn two_elements_that_are_one_map_stop() {
+    const DECLS: &str = "type group struct { name string; items map[string]int; n int }";
+    const EACH: &str = "for n, m := range groups { register(n, add{m}) }";
+    const LIST: &str = "for _, g := range all { register(g.name, add{g.items}) }";
+    const ROWS: &str = "for i, m := range rows { register(fmt.Sprint(i), add{m}) }";
+    const MAPS: &str = "one := map[string]int{}; groups := map[string]map[string]int{}; ";
+    // (the line that stops, body of `main`)
+    for (stops, body) in [
+        // One map in two places, by its name or another one.
+        (
+            Some(EACH),
+            "one := map[string]int{}; groups := map[string]map[string]int{\"x\": one, \"y\": one}; EACH",
+        ),
+        (
+            Some(EACH),
+            "one := map[string]int{}; two := one; groups := map[string]map[string]int{\"x\": one, \"y\": two}; EACH",
+        ),
+        (
+            Some(EACH),
+            "MAPS groups[\"x\"] = one; groups[\"y\"] = one; EACH",
+        ),
+        (
+            Some(EACH),
+            "MAPS p := &groups; (*p)[\"x\"], (*p)[\"y\"] = one, one; EACH",
+        ),
+        // In every turn of a loop.
+        (
+            Some(EACH),
+            "MAPS for _, n := range []string{\"x\", \"y\"} { groups[n] = one }; EACH",
+        ),
+        (
+            Some(EACH),
+            "MAPS for _, n := range []string{\"x\", \"y\"} { m := one; if n == \"z\" { m = map[string]int{} }; groups[n] = m }; EACH",
+        ),
+        // Of another element.
+        (
+            Some(EACH),
+            "MAPS groups[\"x\"] = one; groups[\"y\"] = groups[\"x\"]; EACH",
+        ),
+        (
+            Some(ROWS),
+            "rows := []map[string]int{{}, {}}; rows = append(rows, rows[0]); ROWS",
+        ),
+        (
+            Some(ROWS),
+            "old := []map[string]int{{}, {}}; rows := append([]map[string]int{}, old...); rows = append(rows, old...); ROWS",
+        ),
+        // In what is put in the elements, or in what they point at.
+        (
+            Some(LIST),
+            "one := map[string]int{}; all := []group{{\"x\", one, 0}, {\"y\", one, 0}}; LIST",
+        ),
+        (
+            Some(LIST),
+            "one := map[string]int{}; a, b := group{\"x\", one, 0}, group{\"y\", one, 0}; all := []group{a, b}; LIST",
+        ),
+        (
+            Some(LIST),
+            "one := map[string]int{}; all := []*group{{name: \"x\"}, {name: \"y\"}}; for _, g := range all { g.items = one }; LIST",
+        ),
+        // The loop changes it, the commands only read it.
+        (
+            Some("register(n, &count{m}) }"),
+            "MAPS groups[\"x\"], groups[\"y\"] = one, one; for n, m := range groups { m[n] = 1; register(n, &count{m}) }",
+        ),
+        (
+            None,
+            "MAPS groups[\"x\"], groups[\"y\"] = one, one; for n, m := range groups { register(n, &count{m}) }",
+        ),
+        // Each has its own.
+        (
+            None,
+            "one, two := map[string]int{}, map[string]int{}; groups := map[string]map[string]int{\"x\": one, \"y\": two}; EACH",
+        ),
+        (
+            None,
+            "groups := map[string]map[string]int{}; for _, n := range []string{\"x\", \"y\"} { m := map[string]int{}; groups[n] = m }; EACH",
+        ),
+        (None, "MAPS for range 2 { groups[\"x\"] = one }; EACH"),
+        (None, "for range 2 { MAPS groups[\"x\"] = one; EACH }"),
+        // The usual ways to fill a list.
+        (
+            None,
+            "by := map[string]*group{}; all := []*group{}; for _, n := range []string{\"x\", \"y\", \"x\"} { g := by[n]; if g == nil { g = &group{name: n, items: map[string]int{}}; by[n] = g; all = append(all, g) }; g.items[n]++ }; LIST",
+        ),
+        (
+            None,
+            "all := map[string]group{\"x\": {items: map[string]int{}}, \"y\": {items: map[string]int{}}}; for _, n := range []string{\"x\", \"y\"} { g := all[n]; g.n++; all[n] = g }; LIST",
+        ),
+        (
+            None,
+            "var last *group; all := []*group{}; for _, l := range []string{\"[x]\", \"a\", \"[y]\"} { if l[0] == '[' { last = &group{name: l, items: map[string]int{}}; all = append(all, last) } else { last.items[l]++ } }; LIST",
+        ),
+        (
+            None,
+            "old := []map[string]int{{}, {}}; rows := []map[string]int{}; for i := range old { m := old[i]; if m != nil { rows = append(rows, m) } }; ROWS",
+        ),
+        (
+            None,
+            "rows := []map[string]int{{}, {}}; for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 { rows[i], rows[j] = rows[j], rows[i] }; ROWS",
+        ),
+    ] {
+        let body = body
+            .replace("MAPS ", MAPS)
+            .replace("EACH", EACH)
+            .replace("LIST", LIST)
+            .replace("ROWS", ROWS);
+        kept_stops_at(stops, DECLS, &body);
+    }
+}
+
+/// Issue #231: the `else` of an `if` and the later cases of a `switch` do not
+/// run in the turn that gave the map away, but in the next one. What they do
+/// counts when it may be done with that map: by a name from outside of the
+/// loop, not with the map that the next turn has itself.
+#[test]
+fn the_branch_that_the_next_turn_runs_counts() {
+    const DECLS: &str = "func show(m map[string]int) { fmt.Println(m) }";
+    const MAPS: &str = "groups := []map[string]int{{}, {}}; ";
+    const LAST: &str = "var last map[string]int; ";
+    // (the line that stops, body of `main`)
+    for (stops, body) in [
+        (
+            Some("register(\"a\", add{g})"),
+            "MAPS for i, g := range groups { if i == 0 {; register(\"a\", add{g}); } else {; show(groups[0]); } }",
+        ),
+        (
+            Some("register(\"c\", &count{g})"),
+            "MAPS for i, g := range groups { if i == 0 {; register(\"c\", &count{g}); } else {; groups[0][\"q\"] = 1; } }",
+        ),
+        (
+            Some("register(\"a\", add{g})"),
+            "MAPS for i, g := range groups { if i == 0 {; register(\"a\", add{g}); } else if i == 1 {; fmt.Println(i); } else {; show(groups[0]); } }",
+        ),
+        (
+            Some("register(\"a\", add{g})"),
+            "MAPS for i, g := range groups { switch i {; case 0:; register(\"a\", add{g}); case 1:; show(groups[0]); } }",
+        ),
+        (
+            Some("register(\"a\", add{m})"),
+            "LAST for i := range 2 { m := map[string]int{}; if i == 0 {; last = m; register(\"a\", add{m}); } else {; show(last); } }",
+        ),
+        // Before it, in the turn of a loop around the one it is in.
+        (
+            Some("register(fmt.Sprint(i), &count{m})"),
+            "LAST for i := range 2 { if last != nil { last[\"q\"] = 1 }; m := map[string]int{}; last = m; for range 1 {; register(fmt.Sprint(i), &count{m}); } }",
+        ),
+        // The `else` has the map of its own turn, or no turn comes after.
+        (
+            None,
+            "MAPS for i, g := range groups { if i == 0 {; register(\"a\", add{g}); } else {; show(g); } }",
+        ),
+        (
+            None,
+            "MAPS for i, g := range groups { switch i {; case 0:; register(\"a\", add{g}); default:; g[\"q\"] = 1; } }",
+        ),
+        (
+            None,
+            "for i := range 2 { m := map[string]int{}; if i == 0 {; register(\"a\", add{m}); } else {; show(m); } }",
+        ),
+        (
+            None,
+            "MAPS if len(groups) > 1 { for i, g := range groups {; register(fmt.Sprint(i), add{g}); } } else {; show(groups[0]); }",
+        ),
+    ] {
+        kept_stops_at(
+            stops,
+            DECLS,
+            &body.replace("MAPS ", MAPS).replace("LAST ", LAST),
+        );
+    }
+}
+
+/// Issue #231: a `defer` changes a named result after `return n`, a literal
+/// takes the map into the function it is given to, and a function puts what it
+/// is given in a package variable.
+#[test]
+fn a_map_in_a_late_result_a_given_literal_or_a_function_that_keeps_it_stops() {
+    const CONF: &str = "type conf struct{ name string; items map[string]int }\nfunc setup(c conf) { register(\"a\", add{c.items}) }\nfunc read(c conf) { register(\"c\", &count{c.items}) }\nfunc size(c conf) int { return len(c.items) }";
+    const LAST: &str = "var last map[string]int\nfunc remember(m map[string]int) { last = m }";
+    const GIVE: &str = "m := map[string]int{}; ";
+    for (stops, decls, body) in [
+        // `return n` puts n in the named result first.
+        (
+            true,
+            "func build() (m map[string]int) { defer func() { m[\"q\"]++ }(); n := map[string]int{}; register(\"c\", &count{n}); return n }",
+            "build()",
+        ),
+        (
+            true,
+            "",
+            "build := func() (m map[string]int, err error) { defer func() { m[\"q\"]++ }(); n := map[string]int{}; register(\"c\", &count{n}); return n, nil }; build()",
+        ),
+        (
+            true,
+            "func build() (c conf) { defer func() { c.items[\"q\"]++ }(); n := map[string]int{}; register(\"c\", &count{n}); return conf{items: n} }\nCONF",
+            "build()",
+        ),
+        (
+            true,
+            "func late(m *map[string]int) { (*m)[\"q\"]++ }\nfunc build() (m map[string]int) { defer late(&m); n := map[string]int{}; register(\"c\", &count{n}); return n }",
+            "build()",
+        ),
+        // Nothing reads or changes that result then.
+        (
+            false,
+            "func build(b bool) (m map[string]int, err error) { if b { n := map[string]int{}; register(\"c\", &count{n}); return n, nil }; m = map[string]int{}; m[\"q\"]++; return m, nil }",
+            "build(true)",
+        ),
+        (
+            false,
+            "func build() (m map[string]int, err error) { defer func() { if err != nil { m = nil } }(); n := map[string]int{}; register(\"c\", &count{n}); return n, nil }",
+            "build()",
+        ),
+        // A literal that is given to a function, a method or a function value.
+        (true, CONF, "GIVE setup(conf{items: m}); show(m)"),
+        (true, CONF, "GIVE read(conf{\"x\", m}); m[\"q\"] = 1"),
+        (
+            true,
+            "CONF\nfunc (c *conf) use(n int, o *conf) { setup(*o) }",
+            "GIVE c := &conf{}; c.use(1, &conf{items: m}); show(m)",
+        ),
+        (
+            true,
+            "func all(ms []map[string]int) { for i, m := range ms { register(fmt.Sprint(i), add{m}) } }",
+            "GIVE all([]map[string]int{m}); show(m)",
+        ),
+        (
+            true,
+            "func all(ms []map[string]int) { for i, m := range ms { register(fmt.Sprint(i), add{m}) } }",
+            "GIVE all([]map[string]int{m, m})",
+        ),
+        (
+            true,
+            "CONF\nfunc outer(m map[string]int) { setup(conf{items: m}) }",
+            "GIVE outer(m); show(m)",
+        ),
+        (
+            true,
+            CONF,
+            "GIVE f := func(c conf) { register(\"a\", add{c.items}) }; f(conf{items: m}); show(m)",
+        ),
+        (
+            true,
+            "CONF\nvar items = map[string]int{}",
+            "setup(conf{items: items}); show(items)",
+        ),
+        (false, CONF, "GIVE m[\"q\"]++; setup(conf{items: m})"),
+        (
+            false,
+            CONF,
+            "GIVE fmt.Println(size(conf{items: m})); register(\"a\", add{m})",
+        ),
+        (false, CONF, "GIVE read(conf{items: m}); show(m)"),
+        // A function that puts it in a package variable.
+        (true, LAST, "GIVE remember(m); register(\"a\", add{m})"),
+        (
+            true,
+            LAST,
+            "GIVE register(\"c\", &count{m}); remember(m); last[\"q\"] = 1",
+        ),
+        (
+            true,
+            "LAST\nfunc note(n int, m map[string]int) { one := m; remember(one) }",
+            "GIVE note(1, m); register(\"a\", add{m}); show(last)",
+        ),
+        (
+            true,
+            "var all = map[string]map[string]int{}\nfunc remember(ms ...map[string]int) { for i, m := range ms { all[fmt.Sprint(i)] = m } }",
+            "GIVE remember(nil, m); register(\"a\", add{m}); show(all[\"1\"])",
+        ),
+        (
+            false,
+            LAST,
+            "GIVE n := map[string]int{}; remember(n); register(\"a\", add{m}); show(last)",
+        ),
+        (
+            false,
+            "var last int\nfunc remember(m map[string]int) { last = len(m) }",
+            "GIVE remember(m); register(\"a\", add{m}); fmt.Println(last)",
+        ),
+    ] {
+        let decls = format!(
+            "func show(m map[string]int) {{ fmt.Println(m) }}\n{}",
+            decls.replace("CONF", CONF).replace("LAST", LAST)
+        );
+        let body = body.replace("GIVE ", GIVE);
+        let found = kept_stops(&decls, &body);
+        assert_eq!(!found.is_empty(), stops, "{decls}\n{body}\n{found:?}");
     }
 }
 

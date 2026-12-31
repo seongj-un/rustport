@@ -66,11 +66,11 @@ func (t *touched) arrays(of types.Type) {
 // in the memory of a t.
 func inline(t types.Type, visit func(types.Type)) {
 	todo := []types.Type{t}
-	seen := map[types.Type]bool{}
+	seen, many := map[types.Type]bool{}, instances{}
 	for len(todo) > 0 {
 		t := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
-		if seen[t] {
+		if seen[t] || many.beyond(t) {
 			continue
 		}
 		seen[t] = true
@@ -84,6 +84,24 @@ func inline(t types.Type, visit func(types.Type)) {
 			todo = append(todo, u.Elem())
 		}
 	}
+}
+
+// manyInstances is how many instances of one generic type are looked at in
+// another type. `type t[P any] struct{ next *t[*P] }` has no end: an error,
+// which is passed over in a module with cgo.
+const manyInstances = 256
+
+// instances counts the ones of each generic type.
+type instances map[*types.TypeName]int
+
+// beyond: t is one instance more than are looked at.
+func (n instances) beyond(t types.Type) bool {
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok || named.TypeArgs().Len() == 0 {
+		return false
+	}
+	n[named.Obj()]++
+	return n[named.Obj()] > manyInstances
 }
 
 // reached is what can be reached from a value of type t. With whole, every
@@ -106,7 +124,7 @@ func (x *extractor) reached(t types.Type, whole bool) *touched {
 		}
 	}
 	todo := []types.Type{t}
-	seen := map[types.Type]bool{}
+	seen, many := map[types.Type]bool{}, instances{}
 	for len(todo) > 0 && !got.any {
 		t := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
@@ -114,7 +132,7 @@ func (x *extractor) reached(t types.Type, whole bool) *touched {
 			got.any = true
 			break
 		}
-		if seen[t] {
+		if seen[t] || many.beyond(t) {
 			continue
 		}
 		seen[t] = true

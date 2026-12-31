@@ -6,6 +6,7 @@ import (
 	"go/types"
 	"slices"
 	"sort"
+	"sync"
 )
 
 // keptShared: Go shares a slice or map between a value a package variable
@@ -127,6 +128,30 @@ func (x *extractor) keptInLiteral(stack []ast.Node, i int, e ast.Expr, info *typ
 	}
 }
 
+// keptInCall: e is an element of the literal at stack[i], or of one in it,
+// which may be given to a function: `setup(conf{items: m})` does with m what
+// setup does with its parameter.
+func (x *extractor) keptInCall(stack []ast.Node, i int, e ast.Expr, info *types.Info, f *useFlags) {
+	if len(x.keepers) == 0 || !x.mayShare(info.TypeOf(e)) {
+		return
+	}
+	for ; i >= 0; i-- {
+		switch p := stack[i].(type) {
+		case *ast.CompositeLit, *ast.KeyValueExpr, *ast.ParenExpr, *ast.UnaryExpr:
+			continue
+		case *ast.CallExpr:
+			for k, arg := range p.Args {
+				if arg == stack[i+1] {
+					var given useFlags
+					x.argUse(p, k, false, info, &given)
+					f.mergeKept(given)
+				}
+			}
+		}
+		return
+	}
+}
+
 // keptInPlace: e is assigned to lhs, a field, an element or a package
 // variable. A local variable is followed instead (aliasedInto).
 func (x *extractor) keptInPlace(lhs, e ast.Expr, info *types.Info, f *useFlags) {
@@ -165,11 +190,11 @@ func (x *extractor) holdsParts(t types.Type) bool {
 		return got
 	}
 	found := false
-	seen := map[types.Type]bool{}
+	seen, many := map[types.Type]bool{}, instances{}
 	for todo := []types.Type{t}; len(todo) > 0 && !found; {
 		t := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
-		if seen[t] {
+		if seen[t] || many.beyond(t) {
 			continue
 		}
 		seen[t] = true
@@ -259,6 +284,12 @@ type flow struct {
 	in *ast.RangeStmt
 	// behind are the ones of to that have it where others may see it.
 	behind []*types.Var
+	// part: it is put in a part of them, or in a new value that they get;
+	// place is that part, when it is all that is put there.
+	part  bool
+	place ast.Expr
+	// result: a `return` gives it back as the first, second .. result.
+	result int
 }
 
 // goesInto are the variables that get what the use of a variable in stack
@@ -274,6 +305,7 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 	// one. A pointer that is taken out of a slice or a map is none: what that
 	// is in Rust is for the model to say.
 	pointer := isPointer(info.TypeOf(cur))
+	wrapped := false // cur is a new value with it in it
 	shares := func(t types.Type) bool {
 		return x.mayShare(t) || pointer && t != nil && !x.isShared(t)
 	}
@@ -285,6 +317,9 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 		f.to = append(f.to, v)
 		if behind {
 			f.behind = append(f.behind, v)
+		}
+		if f.part = wrapped || isElement(place); !wrapped {
+			f.place = place
 		}
 	}
 	inLiteral := func(lit *ast.CompositeLit, e ast.Expr) bool {
@@ -364,12 +399,12 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 			if !ok || !inLiteral(lit, p) {
 				return
 			}
-			cur = lit
+			cur, wrapped = lit, true
 		case *ast.CompositeLit:
 			if !inLiteral(p, cur) {
 				return
 			}
-			cur = p
+			cur, wrapped = p, true
 		case *ast.CallExpr:
 			if p.Fun == cur {
 				return
@@ -382,9 +417,13 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 				break
 			}
 			name := builtinName(p, info)
+			if name == "" {
+				f.to = x.rememberedBy(p, cur, info)
+			}
 			if name != "append" && name != "copy" || !shares(elemType(info.TypeOf(p.Args[0]))) {
 				return // what is copied are the elements
 			}
+			wrapped = wrapped || p.Args[0] != cur
 			if name == "copy" {
 				if len(p.Args) == 2 && p.Args[1] == cur {
 					put(p.Args[0])
@@ -407,6 +446,9 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 					put(p.Names[j])
 				}
 			}
+			return
+		case *ast.ReturnStmt:
+			f.result, f.part = slices.Index(p.Results, cur)+1, wrapped
 			return
 		default:
 			return
@@ -531,6 +573,7 @@ func (x *extractor) checkKept() {
 	if x.bodies == nil {
 		x.indexCode()
 	}
+	x.findRemembered()
 	for _, p := range x.m.order {
 		for _, f := range p.files {
 			for _, d := range f.ast.Decls {
@@ -773,6 +816,15 @@ type sameParts struct {
 	// repeated what again found of them, by the loop.
 	getters  []*types.Var
 	repeated map[ast.Node]map[*types.Var]bool
+	// puts are the uses that put something in a part of each, sets what each
+	// was given itself, into the ones that got what each has or a part of it,
+	// doubled what twice found, and read how much it read for that.
+	puts    map[*types.Var][]putIn
+	sets    map[*types.Var][]ast.Expr
+	into    map[*types.Var][]*types.Var
+	doubled map[*types.Var]bool
+	read    int
+	uses    func() *localUses
 	// global are the package variables that have what a set has.
 	global map[*types.Var][]*types.Var
 	// callers are the sets of which a caller has a value too, for it was put
@@ -785,10 +837,12 @@ type sameParts struct {
 
 // taken tells that a variable was given what from has, or a part of it. in
 // is the `range` that gives it another part in every turn: it is one of its
-// variables, or was taken out by one (ownElements).
+// variables, or was taken out by one (ownElements). part: it was put in a
+// part of the variable; element: only a part of from was.
 type taken struct {
-	from *types.Var
-	in   *ast.RangeStmt
+	from          *types.Var
+	in            *ast.RangeStmt
+	part, element bool
 }
 
 func (s *sameParts) find(v *types.Var) *types.Var {
@@ -804,22 +858,35 @@ func (s *sameParts) find(v *types.Var) *types.Var {
 // linked: another variable may have what v has.
 func (s *sameParts) linked(v *types.Var) bool { return s.first[s.find(v)].IsValid() }
 
-func (x *extractor) sameIn(body ast.Node, info *types.Info) *sameParts {
+func (x *extractor) sameIn(fd *ast.FuncDecl, info *types.Info) *sameParts {
+	body := fd.Body
 	s := &sameParts{
 		from: map[*types.Var][]taken{}, one: map[*types.Var]*types.Var{},
 		first: map[*types.Var]token.Pos{}, last: map[*types.Var]token.Pos{},
 		repeated: map[ast.Node]map[*types.Var]bool{},
 		global:   map[*types.Var][]*types.Var{}, callers: map[*types.Var]bool{}, given: map[*ast.Ident]bool{},
+		puts: map[*types.Var][]putIn{}, sets: map[*types.Var][]ast.Expr{}, doubled: map[*types.Var]bool{},
+		uses: sync.OnceValue(func() *localUses { return x.usesInBody(body, info) }),
 	}
-	var uses *localUses
-	own := func(at *ast.IndexExpr) *ast.RangeStmt {
-		if uses == nil {
-			uses = x.usesInBody(body, info)
-		}
-		return uses.ownElements(at)
-	}
+	own := func(at *ast.IndexExpr) *ast.RangeStmt { return s.uses().ownElements(at) }
 	global := map[*types.Var][]*types.Var{}
 	callers, all := map[*types.Var]bool{}, map[*types.Var]bool{}
+	link := func(v, to *types.Var, into flow, id *ast.Ident, src ast.Expr) {
+		if into.part {
+			s.puts[to] = append(s.puts[to], putIn{id, src, into.place, slices.Contains(into.behind, to)})
+		} else if into.in == nil {
+			s.sets[to] = append(s.sets[to], src)
+		}
+		if to == v {
+			return
+		}
+		s.from[to] = append(s.from[to], taken{v, into.in, into.part, isElement(src)})
+		all[v], all[to] = true, true
+		if a, b := s.find(v), s.find(to); a != b {
+			s.one[a] = b
+		}
+	}
+	var returned []func() // the ones that give v back in a result a `defer` may read
 	withStack(body, func(n ast.Node, stack []ast.Node) {
 		id, ok := n.(*ast.Ident)
 		if !ok {
@@ -845,16 +912,23 @@ func (x *extractor) sameIn(body ast.Node, info *types.Info) *sameParts {
 				global[v] = append(global[v], to)
 				continue
 			}
-			if to == v {
-				continue
-			}
-			s.from[to] = append(s.from[to], taken{v, into.in})
-			all[v], all[to] = true, true
-			if a, b := s.find(v), s.find(to); a != b {
-				s.one[a] = b
-			}
+			link(v, to, into, id, usedPart(stack))
+		}
+		if into.result == 0 {
+			return
+		}
+		if named := results(fd, stack, info); into.result <= len(named) {
+			to, src := named[into.result-1], usedPart(stack)
+			returned = append(returned, func() {
+				if s.uses().late(to) {
+					link(v, to, into, id, src)
+				}
+			})
 		}
 	})
+	for _, read := range returned {
+		read()
+	}
 	for v := range all {
 		one := s.find(v)
 		if at, ok := s.first[one]; !ok || v.Pos() < at {
@@ -887,7 +961,8 @@ func (s *sameParts) outside(v *types.Var, start, end token.Pos) bool {
 // again: v may have the same value the next time that node runs, a loop or
 // a function literal, where what is between start and end runs each time.
 // It is declared outside of that, or was given what such a variable has;
-// each value a `range` gives is another one.
+// each value a `range` gives is another one, unless two may be the same
+// (twice).
 func (s *sameParts) again(v *types.Var, node ast.Node, start, end token.Pos) bool {
 	if v.Pos() < start || v.Pos() > end {
 		return true
@@ -905,7 +980,7 @@ func (s *sameParts) again(v *types.Var, node ast.Node, start, end token.Pos) boo
 		for ; k < len(s.getters) && s.getters[k].Pos() <= end; k++ {
 			v := s.getters[k]
 			for _, t := range s.from[v] {
-				if at := t.from.Pos(); ast.Node(t.in) == node {
+				if at := t.from.Pos(); ast.Node(t.in) == node && !s.twice(t.from) {
 					continue
 				} else if start <= at && at <= end {
 					to[t.from] = append(to[t.from], v)
@@ -1052,7 +1127,7 @@ const manyReturned = 1 << 14
 // that may have the same one (sameParts) count as one; a use that has
 // nothing to do with what was given does not count (touched.meets).
 func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
-	same := x.sameIn(fd.Body, info)
+	same := x.sameIn(fd, info)
 	uses := map[*types.Var][]localUse{}
 	returned, unread := 0, map[*types.Var]bool{} // the sets with a result beyond manyReturned
 	note := func(u localUse, stack []ast.Node) {
@@ -1193,6 +1268,14 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 				counted[of] = c
 			}
 			later := c.between(i+1, len(all))
+			// turn counts what other turns do with what they share with this one.
+			var turn *turnCount
+			if u.turn.IsValid() && (!u.loop.IsValid() || u.turn < u.loop) {
+				if turn = c.turns[u.turn]; turn == nil {
+					turn = &turnCount{of: c, all: all, loop: u.turn, from: at(u.turn), before: []done{{}}}
+					c.turns[u.turn] = turn
+				}
+			}
 			switch {
 			case u.last && !u.literal:
 				later = done{}
@@ -1200,22 +1283,15 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 				later = c.between(at(u.loop), len(all))
 			case !u.literal:
 				for _, other := range u.others {
-					later = later.minus(c.between(at(other.from), at(other.to)))
-				}
-			}
-			if u.turn.IsValid() && !u.loop.IsValid() {
-				// `show(groups)` above it, which the next turn runs again.
-				t := c.turns[u.turn]
-				if t == nil {
-					t = &turnCount{upto: at(u.turn)}
-					c.turns[u.turn] = t
-				}
-				for ; t.upto < i; t.upto++ {
-					if of := all[t.upto]; of.loop.IsValid() && of.loop <= u.turn {
-						t.done = t.done.plus(c.done[t.upto])
+					from, to := at(other.from), at(other.to)
+					later = later.minus(c.between(from, to))
+					if turn != nil && other.from > u.turn { // the next turn may run it
+						later = later.plus(turn.between(from, to))
 					}
 				}
-				later = later.plus(t.done)
+			}
+			if turn != nil { // `show(groups)` above it, which the next turn runs again
+				later = later.plus(turn.between(turn.from, i))
 			}
 			later = later.plus(c.anytime).plus(c.atEnd).plus(c.elsewhere)
 			if u.deferred {
@@ -1240,17 +1316,31 @@ func (d done) minus(o done) done { return done{d.used - o.used, d.changed - o.ch
 // each of them, the ones before each, the ones in function literals, which
 // may run at any time, the ones that a `defer` leaves for the end, and what
 // is done elsewhere, by the receiver's value or a package variable that has
-// it too. turns has, by the start of a loop, the ones in it so far that may
-// be of what another turn had.
+// it too. turns has the ones in a loop, by its start.
 type useCounts struct {
 	done, before              []done
 	anytime, atEnd, elsewhere done
 	turns                     map[token.Pos]*turnCount
 }
 
+// turnCount counts the uses in a loop that may be of what another turn had.
 type turnCount struct {
-	done
-	upto int
+	of     *useCounts
+	all    []localUse
+	loop   token.Pos
+	from   int    // the first one in the loop
+	before []done // the ones before each, as far as was asked
+}
+
+func (t *turnCount) between(i, k int) done {
+	for n := t.from + len(t.before) - 1; n < k; n++ {
+		d := t.before[len(t.before)-1]
+		if u := t.all[n]; u.loop.IsValid() && u.loop <= t.loop {
+			d = d.plus(t.of.done[n])
+		}
+		t.before = append(t.before, d)
+	}
+	return t.before[k-t.from].minus(t.before[i-t.from])
 }
 
 func (c *useCounts) between(i, k int) done { return c.before[k].minus(c.before[i]) }
