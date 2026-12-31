@@ -355,8 +355,10 @@ fn under_limits(mut argv: Vec<OsString>) -> (Vec<OsString>, Limits, Option<u64>)
 
 /// What tells `node` how much memory a frontend has of `data` bytes, the
 /// frontends' data limit (`RLIMIT_DATA`), as `GOMEMLIMIT` tells the Go
-/// frontend (issue #364). V8 sizes its heap from the memory of the machine
-/// and does not see the limit, so a frontend near it ended with
+/// frontend (issue #364). Left alone `node` takes half the memory of the
+/// machine for its old objects or, with libuv 1.52 (Node 24.24.0, not yet
+/// 24.14.0), half of `RLIMIT_DATA` where that is less. Neither leaves out
+/// the region for compiled code, so a frontend near the limit ended with
 /// `std::bad_alloc` once in a while: the kernel refused an allocation of
 /// the C++ side, where a heap that knew its size would have been collected.
 ///
