@@ -1065,6 +1065,136 @@ fn a_constructor_of_an_exception_says_what_it_ends_in() {
     );
 }
 
+/// Java makes one object of an exception, whichever constructor runs. Here
+/// `with_super` of the class below makes a new one of what the constructor
+/// above gives, so that one may not use the object: JDK 25 prints `lost 0`
+/// and `true true` for the first program, which would be `app` and `false
+/// false`.
+#[test]
+fn an_exception_with_others_below_it_does_not_use_itself_too_early() {
+    let stops = |classes: &str, made: &str| {
+        let made = Made::from(&format!(
+            r#"
+import java.util.*;
+public class Main {{
+    static final List<Object> ALL = new ArrayList<>();
+    static Object keep(Object o) {{ ALL.add(o); return o; }}
+{classes}
+    public static void main(String[] args) {{
+        Object e = {made};
+        System.out.println(ALL.contains(e) + " " + (ALL.get(0) instanceof Lost));
+    }}
+}}
+"#
+        ));
+        made.stops()
+    };
+    let stop = |line: usize, class: &str| {
+        format!(
+            "Main.java:{line}: a constructor that uses the object it makes, in an exception with others below it (Main.{class})"
+        )
+    };
+    let app = r#"    static class App extends Exception {
+        App() { super("app"); ALL.add(this); System.out.println(name()); }
+        String name() { return "app"; }
+    }
+    static class Lost extends App {
+        final int code;
+        Lost() { super(); code = 3; }
+        @Override String name() { return "lost " + code; }
+    }"#;
+    assert_eq!(stops(app, "new Lost()"), [stop(7, "App")]);
+    // The start of a field, a block, and a constructor further up.
+    let field = "    static class App extends Exception { final Object me = keep(this); }
+    static class Lost extends App { }";
+    assert_eq!(stops(field, "new Lost()"), [stop(6, "App")]);
+    let block = "    static class App extends Exception { { keep(this); } }
+    static class Lost extends App { }";
+    assert_eq!(stops(block, "new Lost()"), [stop(6, "App")]);
+    let above = "    static class Top extends Exception { Top() { keep(this); } }
+    static class App extends Top { App(int code) { } }
+    static class Lost extends App { Lost() { super(3); } }";
+    assert_eq!(stops(above, "new Lost()"), [stop(6, "Top"), stop(7, "App")]);
+    // One that is made with a body is below it too.
+    let body = "    static class Lost extends Exception { Lost() { keep(this); } int code() { return 1; } }";
+    assert_eq!(
+        stops(body, "new Lost() { @Override int code() { return 2; } }"),
+        [stop(6, "Lost")]
+    );
+}
+
+/// One below which there is none can use itself, and one that only sets its
+/// fields can have others below it.
+#[test]
+fn an_exception_uses_itself_where_none_is_below_it() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    static final List<Object> ALL = new ArrayList<>();
+    static class Base extends Exception {
+        final int code;
+        int twice;
+        Base(int code) { super("base " + code); this.code = code; twice = this.code * 2; }
+        int twice() { return twice; }
+    }
+    static class Over extends Base {
+        Over(int n) { super(n); ALL.add(this); }
+        @Override int twice() { return -super.twice(); }
+    }
+    static class Leaf extends Exception {
+        final int n;
+        Leaf(int n) { super("leaf"); this.n = n; ALL.add(this); System.out.println(text()); }
+        String text() { return "n" + n; }
+    }
+    public static void main(String[] args) {
+        Over over = new Over(4);
+        Leaf leaf = new Leaf(3);
+        System.out.println((ALL.get(0) == over) + " " + (ALL.get(0) instanceof Over) + " " + over.twice() + " " + over.code + " " + over.getMessage());
+        System.out.println((ALL.get(1) == leaf) + " " + ALL.size());
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let over = Over::new(4);
+let leaf = Leaf::new(3);
+let all = Main::all();
+let first = all.get(0).or_throw();
+let is_over = first.downcast::<jvm::Throwable>().is_some_and(|e| Over::catch(&e).is_some());
+jvm::system::out_println(&jvm::concat!(jvm::Object::same(&first, &jvm::v(&over)), " ", is_over, " ", over.twice(), " ", Base::from(over.clone()).fields.code, " ", over.get_message()));
+jvm::system::out_println(&jvm::concat!(jvm::Object::same(&all.get(1).or_throw(), &jvm::v(&leaf)), " ", all.size()));"#,
+        ),
+        ("Main::init_all", "jvm::ArrayList::new()"),
+        (
+            "Base::new",
+            r#"let made = jvm::Throwable::new("java.lang.Exception", jvm::concat!("base ", code));
+Base::with_super(made, BaseFields { code, twice: code * 2 })"#,
+        ),
+        ("Base::base_twice", "self.fields.twice"),
+        (
+            "Over::new",
+            r#"let e = Over::with_super(Base::new(n));
+Main::all().add(jvm::v(&e));
+e"#,
+        ),
+        ("Over::twice", "-self.super_twice()"),
+        (
+            "Leaf::new",
+            r#"let made = jvm::Throwable::new("java.lang.Exception", "leaf");
+let e = Leaf::with_super(made, LeafFields { n });
+Main::all().add(jvm::v(&e));
+jvm::system::out_println(&e.text());
+e"#,
+        ),
+        ("Leaf::text", r#"jvm::concat!("n", self.fields.n)"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(printed, "n3\ntrue true -8 4 base 4\ntrue 2\n");
+}
+
 /// An answer that gives an exception of the program as a whole value, as for
 /// any other class, would compile and be caught by no `catch` of its class.
 /// Only `with_super` and `catch` make what is in it.
@@ -6274,6 +6404,16 @@ jvm::system::out_println(&jvm::concat!(asked, " ", Main::tell(&Any::new().into()
     let made = Made::from(&program(won, r#"ask(new Won(), "a") + " " + "#));
     let differ = "Main.java:11: the class Main.Won with the method who of Main.Base and that of Main.Named, which differ in what they give";
     assert_eq!(made.stops(), [differ]);
+    // One that overrides the two together leaves them two for `Won`.
+    let own = r#"static class Own extends Base implements Named<Object> { @Override public String who(Object x) { return "own" + x; } }"#;
+    let main = r#"ask(new Won(), "a") + " " + ask(new Own(), "b") + " " + "#;
+    let made = Made::from(&program(&format!("{own} {won}"), main));
+    assert_eq!(made.stops(), [differ]);
+    // Nor does an interface that overrides the one: `S` is what is printed.
+    let short = r#"interface Short extends Named<String> { @Override default Object who(String x) { return "S" + x; } } static class Won extends Base implements Short { }"#;
+    let made = Made::from(&program(short, r#"ask(new Won(), "a") + " " + "#));
+    let differ = "Main.java:11: the class Main.Won with the method who of Main.Base and that of Main.Short, which differ in what they take";
+    assert_eq!(made.stops(), [differ]);
     // It calls that of `Base`, but the compiler has not said so.
     let made = Made::from(
         r#"
@@ -6287,6 +6427,148 @@ public class Main {
     );
     let runs = "Main.java:5: a method of a superclass that takes the place of one of an interface only when it runs (Main.Pair.two(java.lang.Object) for Main.Two.two(java.lang.Object))";
     assert_eq!(made.stops(), [runs]);
+}
+
+/// A class that overrides the method of a class and that of an interface makes
+/// them one for itself and those below it.
+#[test]
+fn two_methods_are_one_where_a_class_overrides_both() {
+    let made = Made::good(
+        r#"
+import java.util.*;
+public class Main {
+    interface Named<T> { default Object who(T x) { return "N" + x; } }
+    interface Loud<T> extends Named<T> { }
+    static class Base { public String who(Object x) { return "obj" + x; } }
+    static class Own extends Base implements Named<Object> { @Override public String who(Object x) { return "own" + x; } }
+    static class Low extends Own { }
+    static class Any extends Base implements Loud<Object> { }
+    static class Late extends Any { @Override public String who(Object x) { return "late" + x; } }
+    interface Taker<T> { default String take(T x) { return "T"; } }
+    static class Bag { public String take(ArrayList<String> x) { return "bag"; } }
+    static class Case extends Bag implements Taker<ArrayList<String>> { }
+    static class Crate extends Bag implements Taker<List<String>> { }
+    static String all(Named<Object> n, Base b) { return n.who("a") + " " + b.who("b") + " "; }
+    static <T> String take(Taker<T> t, T x, Bag b) { return t.take(x) + " " + b.take(new ArrayList<>()) + " "; }
+    public static void main(String[] args) {
+        System.out.println(all(new Own(), new Own()) + all(new Low(), new Low()) + all(new Any(), new Any()) + all(new Late(), new Late())
+            + take(new Case(), new ArrayList<>(), new Case()) + take(new Crate(), new ArrayList<>(), new Crate()));
+    }
+}
+"#,
+    );
+    let printed = made.runs(&[
+        (
+            "Main::main",
+            r#"let list = || jvm::List::<jvm::JString>::of([]);
+let mut text = String::new();
+text += &Main::all(&Own::new().into(), &Own::new().into()).to_string();
+text += &Main::all(&Low::new().into(), &Low::new().into()).to_string();
+text += &Main::all(&Any::new().into(), &Any::new().into()).to_string();
+text += &Main::all(&Late::new().into(), &Late::new().into()).to_string();
+text += &Main::take(&Case::new().into(), &list().into(), &Case::new().into()).to_string();
+text += &Main::take(&Crate::new().into(), &list().into(), &Crate::new().into()).to_string();
+jvm::system::out_println(&jvm::JString::from(text.as_str()));"#,
+        ),
+        (
+            "Main::all",
+            r#"let text = |x: &str| Some(jvm::v(&jvm::JString::from(x)));
+jvm::concat!(n.who(&text("a")), " ", b.who(&text("b")), " ")"#,
+        ),
+        (
+            "Main::take",
+            r#"jvm::concat!(t.take_object(x), " ", b.take_array_list(&Some(jvm::ArrayList::new())), " ")"#,
+        ),
+        ("Named::named_who", r#"jvm::v(&jvm::concat!("N", x))"#),
+        ("Base::base_who", r#"jvm::concat!("obj", x)"#),
+        ("Own::who", r#"jvm::concat!("own", x)"#),
+        ("Late::who", r#"jvm::concat!("late", x)"#),
+        ("Taker::taker_take_object", r#""T".into()"#),
+        ("Bag::take_array_list", r#""bag".into()"#),
+    ]);
+    // What JDK 25 prints.
+    assert_eq!(
+        printed,
+        "owna ownb owna ownb obja objb latea lateb bag bag T bag \n"
+    );
+}
+
+/// A method that another package does not see is overridden by none there.
+#[test]
+fn a_method_of_another_package_stays_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, code) in [
+        (
+            "Main.java",
+            "public class Main { public static void main(String[] args) { System.out.println(p.Base.tell(new q.Won())); } }",
+        ),
+        (
+            "p/Base.java",
+            r#"package p;
+public class Base {
+    String who() { return "base"; }
+    public static String tell(Base b) { return b.who(); }
+}"#,
+        ),
+        (
+            "q/Won.java",
+            r#"package q;
+public class Won extends p.Base { String who() { return "won"; } }"#,
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, code).unwrap();
+    }
+    let made = Made::of(dir.path());
+    assert_eq!(made.stops(), [] as [&str; 0]);
+    made.compiles();
+    // JDK 25 prints `base`: a call of it is that of `Base` in every object.
+    let who = made.skeleton.slot("p_base::Base::who").unwrap();
+    assert_eq!(who.rule_body, None);
+}
+
+/// Two methods with other parameters are one function in Rust where a class
+/// overrides both, so a class next to it that has the two stops. `ArrayList`
+/// and `List` are one type in Rust: nothing else would tell them apart.
+#[test]
+fn two_methods_that_another_class_makes_one_stop() {
+    let stops = |of: &str, code: &str| {
+        let made = Made::from(&format!(
+            r#"
+import java.util.*;
+public class Main {{
+    interface Taker<T> {{ default String take(T x) {{ return "T"; }} }}
+    static class Bag {{ public String take(ArrayList<String> x) {{ return "bag"; }} }}
+    static class Box extends Bag implements Taker<ArrayList<String>> {{ @Override public String take(ArrayList<String> x) {{ return "box"; }} }}
+    static class Crate extends Bag implements Taker<{of}> {{ {code} }}
+    public static void main(String[] args) {{
+        System.out.println(new Box().take(new ArrayList<>()) + new Crate().take(new ArrayList<>()));
+    }}
+}}
+"#
+        ));
+        made.stops()
+    };
+    assert_eq!(stops("ArrayList<String>", ""), [] as [&str; 0]);
+    // JDK 25 calls the method of `Taker` for a `Taker`, that of `Bag` for a `Bag`.
+    assert_eq!(
+        stops("List<String>", ""),
+        [
+            "Main.java:7: the class Main.Crate with the method take of Main.Bag and that of Main.Taker, which differ in what they take"
+        ]
+    );
+    // And here that of `Crate` for a `Taker`.
+    assert_eq!(
+        stops(
+            "List<String>",
+            r#"@Override public String take(List<String> x) { return "crate"; }
+static void none() { new Bag().take(null); new Crate().take((List<String>) null); }"#
+        ),
+        [
+            "Main.java:7: the class Main.Crate with the method take of Main.Crate and that of Main.Bag, which differ in what they take"
+        ]
+    );
 }
 
 /// A method can have a name of its own for the type parameter of the one that

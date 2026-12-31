@@ -645,24 +645,25 @@ impl<'p> Gen<'p> {
     /// code that the object has for it.
     pub(super) fn inherited(&mut self, id: Id) -> Result<(), String> {
         let ty = self.names.types[id].clone();
-        let own = self.names.methods[id].iter().enumerate();
-        let mut given: BTreeMap<String, (Id, usize)> =
-            own.map(|(at, name)| (name.clone(), (id, at))).collect();
+        if let Some(two) = self.apart(id) {
+            let [one, other] = two.map(|(of, at)| &self.decls[of].methods[at]);
+            let what = match one.signature == other.signature {
+                true => "give",
+                false => "take",
+            };
+            let [of, by] = two.map(|(of, _)| &self.decls[of].name);
+            return Err(format!(
+                "the class {} with the method {} of {of} and that of {by}, which differ in what they {what}",
+                self.decls[id].name, one.java
+            ));
+        }
+        let mut given: BTreeSet<String> = self.names.methods[id].iter().cloned().collect();
         let form = self.decls[id].form;
         for at in self.decls.inherited(id) {
             let m = &self.decls[at.0].methods[at.1];
             let (group, java) = (m.group, format!("{}.{}", self.decls[at.0].name, m.java));
             let seen = self.seen(id, at)?;
-            if let Some(first) = given.get(&seen.name) {
-                if first.0 != id
-                    && let Some(two) = self.decls.apart(id, *first, at)
-                {
-                    let [one, other] = two.map(|(of, _)| &self.decls[of].name);
-                    return Err(format!(
-                        "the class {} with the method {} of {one} and that of {other}, which differ in what they give",
-                        self.decls[id].name, m.java
-                    ));
-                }
+            if !given.insert(seen.name.clone()) {
                 continue;
             }
             let body = match form {
@@ -685,12 +686,59 @@ impl<'p> Gen<'p> {
                 }
                 _ => self.own_code(id, group, &seen)?,
             };
-            given.insert(seen.name.clone(), at);
             let signature = seen.sig.text(true, &seen.name, true);
             self.put(id, Put::rule(&ty, &seen.name, &java, signature, &body));
             self.super_calls(id, at)?;
         }
         Ok(())
+    }
+
+    /// Two methods for which the class `id` has one function, as they have one
+    /// name, though the JVM runs other code for each: the nearest one of a
+    /// class, its own or one above it, and another one or that of an
+    /// interface. In a `Named<String>` its `Object who(T)` is not the `String
+    /// who(Object)` of a superclass, also where the class next to it is a
+    /// `Named<Object>` and overrides the two together.
+    fn apart(&self, id: Id) -> Option<[(Id, usize); 2]> {
+        let decls = &self.decls;
+        let classes: Vec<Id> =
+            std::iter::successors(Some(id), |class| decls.superclass(*class)).collect();
+        if classes.len() == 1 {
+            return None;
+        }
+        let name = |(of, at): (Id, usize)| &self.names.methods[of][at];
+        let method = |(of, at): (Id, usize)| &decls[of].methods[at];
+        let methods = |of: Id| {
+            let all = (0..decls[of].methods.len()).map(move |at| (of, at));
+            all.filter(|at| !method(*at).is_static && !method(*at).private)
+        };
+        let own: Vec<(Id, usize)> = classes.into_iter().flat_map(methods).collect();
+        let mut nearest = BTreeMap::new();
+        for at in &own {
+            nearest.entry(name(*at)).or_insert(*at);
+        }
+        let is_interface = |of: &Id| decls[*of].jvm.kind == JvmKind::Interface;
+        let asked = decls.above(id).into_iter().filter(is_interface);
+        let mut all = own.iter().copied().chain(asked.flat_map(methods));
+        all.find_map(|other| {
+            let taken = *nearest.get(name(other))?;
+            let runs = |at: &(Id, usize)| {
+                *at == taken || decls.overrides(method(taken), at.0, method(*at))
+            };
+            let one = if method(taken).is_abstract {
+                // It never runs: a class below has the code.
+                true
+            } else if is_interface(&other.0) {
+                let mut answers = own.iter().filter(|at| decls.same_in(id, **at, other));
+                answers.any(runs)
+            } else {
+                // One of the same signature that is not overridden is of
+                // another package: its class calls it whatever the object is.
+                let hidden = method(other).signature == method(taken).signature;
+                hidden || method(other).is_abstract || runs(&other)
+            };
+            (!one).then_some([taken, other])
+        })
     }
 
     /// `super.describe()` in the class `id`: `super_describe`. The method is
