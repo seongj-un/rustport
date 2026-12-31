@@ -8097,6 +8097,47 @@ fn a_kept_function_is_refused_by_whatever_name_its_object_changes() {
     assert_eq!(found, expected);
 }
 
+/// `process` keeps what listens to it until the program ends, by whatever name
+/// it is known (issue #275).
+const HEARD_BY_PROCESS: &str = r#"import proc from "node:process";
+interface Store { rows: string[] }
+class App {
+  n = 0;
+  constructor(readonly name: string) {}
+  exit(): void { process.on("exit", () => console.log(this.n)); } // refused
+  signal(): void { process.once("SIGINT", () => { console.log(this.n); }); } // refused
+  named(): void { const bye = (): void => { console.log(this.n); }; proc.prependListener("exit", bye); } // refused
+  bound(): void { process.on("exit", this.show.bind(this)); } // refused
+  other(): void { const p = process; p.addListener("SIGTERM", () => this.show()); } // refused
+  fixed(): void { process.on("exit", () => console.log(this.name)); }
+  nothing(): void { process.on("SIGINT", function () { console.log("Exiting..."); process.exit(); }); }
+  show(): void { console.log(this.n); }
+  add(): void { this.n += 1; }
+}
+function hook(store: Store): void { process.on("exit", () => console.log(store.rows.length)); }
+function count(rows: string[]): void { process.on("exit", () => console.log(rows.length)); rows.push("b"); } // refused
+let total = 0;
+process.on("exit", () => console.log(total));
+class Process { on(name: string, f: () => void): void { f(); } }
+const mine = new Process();
+class Own { n = 0; start(): void { mine.on("exit", () => { this.n += 1; }); } }
+const app = new App("app");
+app.exit(); app.signal(); app.named(); app.bound(); app.other(); app.fixed(); app.nothing(); app.add();
+const store: Store = { rows: [] };
+hook(store); // refused
+store.rows.push("a");
+count([]);
+new Own().start();
+total += 1;
+"#;
+
+#[test]
+fn a_function_that_process_calls_later_is_a_kept_one() {
+    let (found, expected) = refused_lines(HEARD_BY_PROCESS);
+    assert_eq!(expected.len(), 7);
+    assert_eq!(found, expected);
+}
+
 /// What a function does counts for its callers also where only the type of a
 /// constant or of a member names it: `const bump: Run = (store) => ..`, and a
 /// method that takes less than its type gives (issue #232).
@@ -9536,7 +9577,7 @@ class Counter {
     return this.count;
   }
   up(): void { this.count += 1; }
-  later(): void { process.on("exit", () => { console.log(this.count); }); setTimeout(() => this.up(), 1); }
+  later(): void { setTimeout(() => this.up(), 1); }
   names(): string[] { return [...this.todos.values()].map((t) => t.text + this.count); }
 }
 function pick(todos: Todo[], cmd: string): number {

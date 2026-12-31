@@ -357,6 +357,9 @@ export function functionValues({
     "toSorted", "reverse", "toReversed", "bind",
   ]);
   const TABLES = new Set(["Map", "Set", "Array", "WeakMap", "WeakSet"]);
+  /** The methods of `process` that keep a function until the program ends or
+   * gets a signal. */
+  const LISTENS = new Set(["on", "once", "addListener", "prependListener", "prependOnceListener"]);
   const inLibrary = (call) => isLibFile(checker.getResolvedSignature(call)?.declaration?.getSourceFile());
 
   /** Follows the value of the expression `e` to what takes it. */
@@ -420,6 +423,7 @@ export function functionValues({
       else intoNames(flow, param.name);
     }
     if (decl !== undefined || others !== undefined) return;
+    if (ts.isPropertyAccessExpression(call.expression) && LISTENS.has(call.expression.name.text) && isProcess(call.expression.expression)) flow.stays = true;
     if (!inLibrary(call)) return;
     if (ts.isNewExpression(call)) {
       if (ts.isIdentifier(call.expression) && TABLES.has(call.expression.text)) goesOn(flow, call); // `new Map([..])`
@@ -431,6 +435,12 @@ export function functionValues({
       if (PUTS.has(call.expression.name.text)) putInto(flow, call.expression.expression, false);
       else if (WRAPS.has(call.expression.name.text) && !ts.isFunctionLike(call.arguments[index])) goesOn(flow, call);
     }
+  }
+
+  /** Whether `e` is Node's `process`, by whatever name. */
+  function isProcess(e) {
+    const { symbol } = checker.getTypeAtLocation(e);
+    return symbol?.name === "Process" && !symbol.declarations?.some(inProject);
   }
 
   /** The functions a call of `decl` may run besides it: where that is a
