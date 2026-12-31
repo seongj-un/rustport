@@ -33,6 +33,8 @@ pub(super) struct MapView<K: Object, V: Object, T: Object> {
     order: Ask<K, V, Option<Option<Comparator<T>>>>,
     /// The view of the map that this one is an unmodifiable view of.
     viewed: Ask<K, V, Option<Collection<T>>>,
+    /// The one whose text it has.
+    told_by: Ask<K, V, Option<Collection<T>>>,
 }
 
 /// `map.keySet()`.
@@ -46,6 +48,7 @@ pub(super) fn keys<K: Object, V: Object>(map: AnyMap<K, V>) -> Rc<MapView<K, V, 
         remove: Some(|map, key| map.remove_key(key)),
         order: |map| map.order(),
         viewed: |map| map.viewed().map(|map| map.key_set().into()),
+        told_by: |map| map.viewed().map(|map| map.key_set().into()),
     })
 }
 
@@ -60,6 +63,7 @@ pub(super) fn values<K: Object, V: Object>(map: AnyMap<K, V>) -> Rc<MapView<K, V
         remove: Some(|map, value| map.clone().remove_value(value)),
         order: |_| None,
         viewed: |_| None,
+        told_by: |map| map.viewed().map(|map| map.values()),
     })
 }
 
@@ -77,6 +81,7 @@ pub(super) fn entries<K: Object, V: Object>(map: AnyMap<K, V>) -> Rc<MapView<K, 
         remove: Some(|map, entry| map.remove_entry(entry)),
         order: |_| None,
         viewed: |_| None,
+        told_by: |_| None,
     })
 }
 
@@ -114,6 +119,10 @@ impl<K: Object, V: Object, T: Object> CollectionOps<T> for MapView<K, V, T> {
 
     fn viewed(&self) -> Option<Collection<T>> {
         (self.viewed)(&self.map)
+    }
+
+    fn told_by(&self) -> Option<Collection<T>> {
+        (self.told_by)(&self.map)
     }
 
     fn equals_all(&self) -> bool {

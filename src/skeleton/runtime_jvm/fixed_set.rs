@@ -420,6 +420,10 @@ impl<T: Object> CollectionOps<T> for ReadOnly<T> {
         (self.class != COLLECTION).then(|| self.of.clone())
     }
 
+    fn told_by(&self) -> Option<Collection<T>> {
+        Some(self.of.clone())
+    }
+
     fn order(self: Rc<Self>) -> Option<Option<Comparator<T>>> {
         self.of
             .0

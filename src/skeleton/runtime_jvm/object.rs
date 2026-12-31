@@ -502,6 +502,12 @@ fn both_erased(a: &impl Object, b: &V) -> Option<(Erased, Erased)> {
     Some((a.erased()?, b.erased()?))
 }
 
+/// `x == this` for an element `x` of a collection or a map that is `this`.
+pub(super) fn is_held<T: Object>(x: &T, this: impl FnOnce() -> Option<Erased>) -> bool {
+    let both = || Some((x.erased()?, this()?));
+    !T::PLAIN && both().is_some_and(|(x, this)| x.same(&this))
+}
+
 impl V {
     /// `x instanceof T t` and `(T) x`: `None` when it is something else, or
     /// `null`. A collection is asked for as what it is an instance of (a

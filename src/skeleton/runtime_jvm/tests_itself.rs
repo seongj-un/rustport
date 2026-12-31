@@ -9,9 +9,10 @@ use super::super::jvm;
 use super::held::stopped;
 use super::illegal_state;
 use jvm::{
-    ArrayList, Collection, Comparator, DoubleStream, Entry, HashMap, HashSet, IntStream, Iterator,
-    JString, LinkedHashMap, LinkedHashSet, List, LongStream, Map, Object, Optional, OrThrow, Set,
-    Stream, Throwable, V, arrays, attempt, collections, collectors, objects, v,
+    Array, ArrayDeque, ArrayList, Collection, Comparator, DoubleStream, Entry, HashMap, HashSet,
+    IntStream, Iterator, JString, LinkedHashMap, LinkedHashSet, LinkedList, List, LongStream, Map,
+    Object, Optional, OrThrow, Set, Stack, Stream, StringBuilder, Throwable, TreeMap, V, arrays,
+    attempt, collections, collectors, objects, v,
 };
 
 /// The first of the elements, of a new walk.
@@ -158,6 +159,104 @@ fn an_iterate_goes_on_after_an_exception() {
     assert!(jvm::attempt(|| Ok(numbers.has_next())).is_err());
     let why = "a Stream.iterate that goes on after its first hasNext threw";
     assert_eq!(stopped(|| numbers.has_next()).as_deref(), Some(why));
+}
+
+/// Holds itself, and then `others`.
+fn own<C: Object>(c: C, add: impl Fn(&C, V) -> bool, others: &[V]) -> String {
+    add(&c, v(&c));
+    others.iter().for_each(|x| _ = add(&c, x.clone()));
+    c.to_jstring().to_string()
+}
+
+/// The text of a collection has a place of its own for the collection
+/// itself: `toString` of `AbstractCollection` and `AbstractMap`.
+#[test]
+fn a_collection_that_holds_itself_has_a_text() {
+    let x = [v(&JString::new("x"))];
+    let texts = [
+        own(ArrayList::new(), |c, x| c.add(x), &x),
+        own(LinkedList::new(), |c, x| c.add(x), &x),
+        own(Stack::new(), |c, x| c.add(x), &x),
+        own(ArrayDeque::new(), |c, x| c.add(x), &x),
+        own(LinkedHashSet::new(), |c, x| c.add(x), &x),
+    ];
+    assert_eq!(texts, ["[(this Collection), x]"; 5]);
+
+    let is = |x: &dyn Fn() -> JString, want: &str| assert_eq!(x().to_string(), want);
+    let list = ArrayList::new::<V>();
+    list.add(v(&list));
+    list.add(v(&1));
+    let part = ArrayList::from(&List::of([v(&1)]));
+    let part = part.sub_list(0, 1).or_throw();
+    part.set(0, v(&part)).or_throw();
+    let array = arrays::as_list(&Array::from(vec![V::Null, V::Null]));
+    array.set(0, v(&array)).or_throw();
+    is(&|| list.to_jstring(), "[(this Collection), 1]");
+    is(&|| part.to_jstring(), "[(this Collection)]");
+    is(&|| array.to_jstring(), "[(this Collection), null]");
+    is(
+        &|| List::of([v(&list), v(&2)]).to_jstring(),
+        "[[(this Collection), 1], 2]",
+    );
+    is(
+        &|| list.reversed().to_jstring(),
+        "[1, [(this Collection), 1]]",
+    );
+    is(
+        &|| collections::singleton_list(list.clone()).to_jstring(),
+        "[[(this Collection), 1]]",
+    );
+    let views: [Collection<V>; 3] = [
+        collections::unmodifiable_list(&list).into(),
+        collections::unmodifiable_collection(&list),
+        collections::unmodifiable_collection(&collections::unmodifiable_list(&list)),
+    ];
+    for view in views {
+        is(&|| view.to_jstring(), "[(this Collection), 1]");
+    }
+    let set = HashSet::new::<V>();
+    set.add(v(&set));
+    is(&|| set.to_jstring(), "[(this Collection)]");
+    is(
+        &|| collections::unmodifiable_set(&set).to_jstring(),
+        "[(this Collection)]",
+    );
+    let lists = ArrayList::new::<Option<List<V>>>();
+    lists.add(None);
+    lists.add(Some(list.clone()));
+    is(&|| lists.to_jstring(), "[null, [(this Collection), 1]]");
+    let text = StringBuilder::from_text("").append(&list).to_jstring();
+    assert_eq!(text.to_string(), "[(this Collection), 1]");
+    let array = Array::from(vec![v(&list)]);
+    is(&|| arrays::to_string(&array), "[[(this Collection), 1]]");
+    let deep = (0..200).fold(ArrayList::new(), |deep, _| {
+        ArrayList::from(&List::of([v(&deep)]))
+    });
+    assert_eq!(deep.to_jstring().length(), 402);
+}
+
+#[test]
+fn a_map_that_holds_itself_has_a_text() {
+    let is = |x: JString, want: &str| assert_eq!(x.to_string(), want);
+    let tree: Map<JString, V> = TreeMap::new().into();
+    tree.put("k".into(), v(&tree));
+    tree.put("l".into(), v(&1));
+    let own = "{k=(this Map), l=1}";
+    is(tree.to_jstring(), own);
+    is(collections::unmodifiable_map(&tree).to_jstring(), own);
+    is(
+        tree.entry_set().to_jstring(),
+        "[k={k=(this Map), l=1}, l=1]",
+    );
+    let keyed = HashMap::new::<V, i32>();
+    keyed.put(v(&keyed), 1);
+    is(keyed.to_jstring(), "{(this Map)=1}");
+    let values: Map<JString, V> = TreeMap::new().into();
+    values.put("k".into(), v(&values.values()));
+    for map in [values.clone(), collections::unmodifiable_map(&values)] {
+        is(map.to_jstring(), "{k=[(this Collection)]}");
+        is(map.values().to_jstring(), "[(this Collection)]");
+    }
 }
 
 /// Equal to every other with its name, whatever its number is.

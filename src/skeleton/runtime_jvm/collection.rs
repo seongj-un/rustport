@@ -83,6 +83,11 @@ pub(super) trait CollectionOps<T: Object>: 'static {
         None
     }
 
+    /// The collection whose `toString` an unmodifiable view of it asks.
+    fn told_by(&self) -> Option<Collection<T>> {
+        self.viewed()
+    }
+
     /// Whether `equals` is `false` where `contains` throws a
     /// `NullPointerException` or a `ClassCastException`.
     fn equals_all(&self) -> bool {
@@ -692,14 +697,21 @@ fn hash_code<T: Object>(c: &Collection<T>) -> i32 {
     }
 }
 
-/// `[a, b]`.
+/// `[a, b]`, where `(this Collection)` stands for the collection itself.
 fn text<T: Object>(c: &Collection<T>) -> JString {
+    let mut this = c.clone();
+    while let Some(of) = this.0.told_by() {
+        this = of;
+    }
     let text = super::StringBuilder::from_text("[");
     for (i, x) in c.into_iter().enumerate() {
         if i > 0 {
             text.append(", ");
         }
-        text.append(&x);
+        match super::object::is_held(&x, || this.erased()) {
+            true => text.append("(this Collection)"),
+            false => text.append(&x),
+        };
     }
     text.append("]").to_jstring()
 }

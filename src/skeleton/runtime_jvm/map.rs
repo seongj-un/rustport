@@ -655,12 +655,24 @@ impl<K: Object, V: Object> Object for Map<K, V> {
     }
 
     fn to_jstring(&self) -> JString {
+        let mut this = self.clone();
+        while let Some(of) = this.0.viewed() {
+            this = of;
+        }
+        fn add<T: Object, M: Object>(text: &super::StringBuilder, x: &T, this: &M) {
+            match super::object::is_held(x, || this.erased()) {
+                true => text.append("(this Map)"),
+                false => text.append(x),
+            };
+        }
         let text = super::StringBuilder::from_text("{");
         for (i, pair) in self.0.clone().walk().into_iter().enumerate() {
             if i > 0 {
                 text.append(", ");
             }
-            text.append(&pair.key()).append("=").append(&pair.value());
+            add(&text, &pair.key(), &this);
+            text.append("=");
+            add(&text, &pair.value(), &this);
         }
         text.append("}").to_jstring()
     }
