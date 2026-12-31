@@ -1002,6 +1002,30 @@ fn in_place_stops(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Issue #231: a function literal in the length of an array type is part of
+/// the type and never runs. One in the signature of a function ended the
+/// frontend with a panic when it had a named result with a pointer.
+#[test]
+fn a_literal_in_the_type_of_a_function_is_no_use_of_a_registry() {
+    let registry = REGISTRY
+        .replace("HELP", "fmt.Println(size([1]int{}))")
+        .replace("REG", "reg")
+        + "var reg = Registry{cmds: map[string]Command{}}\n";
+    let text = |size: &str| format!("{registry}{size}\n");
+    for size in [
+        "func size(a [len([1]func() *Registry{func() (r *Registry) { r = &reg; r.calls++; return }})]int) int { return len(a) }",
+        "func size(a [1]int) (b [len([1]func() *Registry{func() (r *Registry) { r = &reg; r.calls++; return }})]int) { return a }",
+        "type box [1]int\nfunc (b box) all(a [len([1]func() (r *Registry){func() (r *Registry) { r = &reg; r.calls++; return }})]int) int { return len(a) }\nfunc size(a [1]int) int { return box{}.all(a) }",
+    ] {
+        assert_eq!(in_place_stops(&text(size)), [""; 0], "{size}");
+    }
+    // The same one in the body does run.
+    let found = in_place_stops(&text(
+        "func size(a [1]int) int { return func() (r *Registry) { r = &reg; r.calls++; return }().calls }",
+    ));
+    assert_eq!(found.len(), 2, "{found:?}");
+}
+
 /// Issue #231: to put a pointer to a registry in another place is no use of
 /// the registry. Something that goes through one is, for the value may be
 /// the one a method runs on. A tree of commands, for which Go prints

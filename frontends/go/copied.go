@@ -42,10 +42,12 @@ func (c *copies) read(d ast.Decl, info *types.Info, own *runs, does map[any]*run
 			}
 		}
 	}
+	var body ast.Node = d
 	if fd, ok := d.(*ast.FuncDecl); ok {
 		results(fd.Type, own)
+		body = fd.Body // a literal in its type never runs: `[len([1]func(){..})]int`
 	}
-	withStack(d, func(n ast.Node, stack []ast.Node) {
+	withStack(body, func(n ast.Node, stack []ast.Node) {
 		if lit, ok := n.(*ast.FuncLit); ok {
 			results(lit.Type, does[lit])
 		}
