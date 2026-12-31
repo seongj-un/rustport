@@ -704,7 +704,7 @@ impl<T: Object> Pipe<'_, T> {
 
 /// The handle all kinds of streams are: what they do in the same way.
 macro_rules! stream_handle {
-    ($stream:ident, [$($param:ident)?], $t:ty) => {
+    ($stream:ident, [$($param:ident)?], $t:ty, $unset:expr) => {
         impl<$($param: Object)?> Clone for $stream<'_, $($param)?> {
             fn clone(&self) -> Self {
                 $stream(self.0.clone())
@@ -847,7 +847,8 @@ macro_rules! stream_handle {
                 next: impl FnMut($t) -> Result<$t, super::Throwable> + 'a,
             ) -> $stream<'a, $($param)?> {
                 type Has<T> = fn(T) -> Result<bool, super::Throwable>;
-                let source = super::stream_sources::Iterated::new(seed, None::<Has<$t>>, next);
+                let has = None::<Has<$t>>;
+                let source = super::stream_sources::Iterated::new(seed, has, next, $unset);
                 $stream(super::pipeline::Pipe::of(source, Default::default()))
             }
 
@@ -857,7 +858,7 @@ macro_rules! stream_handle {
                 has: impl FnMut($t) -> Result<bool, super::Throwable> + 'a,
                 next: impl FnMut($t) -> Result<$t, super::Throwable> + 'a,
             ) -> $stream<'a, $($param)?> {
-                let source = super::stream_sources::Iterated::new(seed, Some(has), next);
+                let source = super::stream_sources::Iterated::new(seed, Some(has), next, $unset);
                 $stream(super::pipeline::Pipe::of(source, Default::default()))
             }
 
@@ -872,7 +873,7 @@ macro_rules! stream_handle {
             /// `Stream.of(a, b)`: `of([a, b])`. For an array,
             /// `arrays::stream(&array)` and the others there.
             pub fn of(elements: impl IntoIterator<Item = $t>) -> $stream<'a, $($param)?> {
-                $stream(super::stream_sources::of_array(&elements.into_iter().collect()))
+                $stream(super::stream_sources::of_given(elements.into_iter().collect()))
             }
 
             /// `Stream.empty()`.

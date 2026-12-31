@@ -2,10 +2,15 @@
 //! collections that hold themselves. Every text is what JDK 25 prints for
 //! the same calls.
 
+use std::cell::Cell;
+
 use super::super::jvm;
+use super::held::stopped;
+use super::illegal_state;
 use jvm::{
-    ArrayList, Collection, Entry, IntStream, Iterator, JString, List, Map, Object, OrThrow, Stream,
-    V, attempt, collections, collectors, objects,
+    ArrayList, Collection, DoubleStream, Entry, IntStream, Iterator, JString, List, LongStream,
+    Map, Object, Optional, OrThrow, Stream, Throwable, V, arrays, attempt, collections, collectors,
+    objects,
 };
 
 /// The first of the elements, of a new walk.
@@ -79,4 +84,77 @@ fn walk<T: Object>(it: &Iterator<T>, n: i32) -> String {
         text += ", ";
     }
     text
+}
+
+/// A function that throws when it is called for the `n`th time.
+fn failing<T>(n: i32) -> impl FnMut(T) -> Result<T, Throwable> {
+    let left = Cell::new(n);
+    move |x| match left.replace(left.get() - 1) {
+        1 => Err(illegal_state("x")),
+        _ => Ok(x),
+    }
+}
+
+/// The element of `Stream.of(x)` comes again when an exception did not let
+/// it through. The others do not.
+#[test]
+fn the_one_element_of_a_stream_stays_after_an_exception() {
+    let one = "x, true 5, false none, ";
+    assert_eq!(walk(&Stream::of([5]).map(failing(1)).iterator(), 3), one);
+    assert_eq!(walk(&IntStream::of([5]).map(failing(1)).iterator(), 3), one);
+    assert_eq!(
+        walk(&LongStream::of([5]).map(failing(1)).iterator(), 3),
+        one
+    );
+    let optional = Optional::of(5).stream();
+    assert_eq!(walk(&optional.map(failing(1)).iterator(), 3), one);
+    let both = Stream::concat(&Stream::of([5]), &Stream::of([6]));
+    let both = walk(&both.map(failing(1)).iterator(), 4);
+    assert_eq!(both, "x, true 5, true 6, false none, ");
+    let two = walk(&Stream::of([5, 6]).map(failing(1)).iterator(), 3);
+    assert_eq!(two, "x, true 6, false none, ");
+    let listed = List::of([5]).stream().map(failing(1));
+    assert_eq!(walk(&listed.iterator(), 2), "x, false none, ");
+    let array = arrays::stream(&vec![5].into()).map(failing(1));
+    assert_eq!(walk(&array.iterator(), 2), "x, false none, ");
+    assert_eq!(Stream::of([5]).count().or_throw(), 1);
+}
+
+/// When the first `hasNext` of `iterate` throws, `next` goes on from what
+/// the variable for the element has: 0 or `null`.
+#[test]
+fn an_iterate_goes_on_after_an_exception() {
+    let ints = |n| {
+        let mut fail = failing(n);
+        IntStream::iterate_while(7, move |x| Ok(fail(x)? < 9), |x| Ok(x + 1)).iterator()
+    };
+    assert_eq!(walk(&ints(1), 3), "x, true 1, true 2, ");
+    assert_eq!(walk(&ints(2), 3), "true 7, x, true 8, ");
+    assert_eq!(walk(&ints(3), 4), "true 7, true 8, x, false none, ");
+    let mut fail = failing(1);
+    let has = move |x| Ok(fail(x)? < 9);
+    let longs = LongStream::iterate_while(7, has, |x| Ok(x + 1));
+    assert_eq!(walk(&longs.iterator(), 3), "x, true 1, true 2, ");
+    let mut fail = failing(1);
+    let has = move |x| Ok(fail(x)? < 9.0);
+    let doubles = DoubleStream::iterate_while(7.0, has, |x| Ok(x + 1.0));
+    assert_eq!(walk(&doubles.iterator(), 3), "x, true 1.0, true 2.0, ");
+    let mut fail = failing(1);
+    let has = move |x: Option<i32>| Ok(fail(x)?.unwrap_or(0) < 9);
+    let next = |x: Option<i32>| Ok(x.map_or(Some(8), |x| (x < 8).then_some(x + 1)));
+    let objects = Stream::iterate_while(Some(7), has, next);
+    assert_eq!(
+        walk(&objects.iterator(), 4),
+        "x, true 8, true null, true 8, "
+    );
+    let failing_next = IntStream::iterate(7, failing(1));
+    assert_eq!(walk(&failing_next.iterator(), 3), "true 7, x, true 7, ");
+
+    // The null that `next` would have is no `i32`.
+    let mut fail = failing(1);
+    let has = move |x| Ok(fail(x)? < 9);
+    let numbers = Stream::iterate_while(7, has, |x| Ok(x + 1)).iterator();
+    assert!(jvm::attempt(|| Ok(numbers.has_next())).is_err());
+    let why = "a Stream.iterate that goes on after its first hasNext threw";
+    assert_eq!(stopped(|| numbers.has_next()).as_deref(), Some(why));
 }

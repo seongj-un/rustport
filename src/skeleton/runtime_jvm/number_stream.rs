@@ -4,7 +4,7 @@
 /// depends on the order of the numbers.
 macro_rules! number_stream {
     ($stream:ident, $t:ty, $optional:ident, $statistics:ident, $sum_in_order:literal) => {
-        super::stages::stream_handle!($stream, [], $t);
+        super::stages::stream_handle!($stream, [], $t, Some(<$t>::default()));
 
         impl<'a> $stream<'a> {
             /// `s.map(change)`: `s.map(|x| Ok(x.wrapping_mul(2)))`.
