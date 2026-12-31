@@ -95,6 +95,125 @@ pub fn v<T: Value + ?Sized>(x: &T) -> V {
     x.value()
 }
 
+// The panic that unwinds: its text for stderr, and where it started.
+thread_local! {
+    static PANIC: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+// Issue #313: a Go program that panics runs its deferred calls, writes
+// `panic: ..` to stderr and exits with 2, where Rust writes `thread 'main'
+// panicked at ..` first and exits with 101. `src/main.rs` keeps the value
+// this gives until `main` ends, so a panic drops it last, after the
+// deferred calls. Not public, and its type and `Drop` are inside the
+// function: the prompt outline shows a file's public items and impls.
+pub(crate) fn end_panics() -> impl Sized {
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            if let Some((text, place)) = PANIC.take() {
+                end_panic(&text, &place);
+            }
+        }
+    }
+    let rust = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let text = match payload.downcast_ref::<String>() {
+            Some(text) => text.as_str(),
+            None => payload.downcast_ref::<&str>().copied().unwrap_or(""),
+        };
+        // Faults only a conversion has (a function not written, a `RefCell`
+        // borrowed twice, a text cut inside a character) stay as Rust ends
+        // them: they never pass for a panic of the original.
+        if text.starts_with("not yet implemented")
+            || text.starts_with("RefCell already ")
+            || text.contains(" is not a char boundary; ")
+        {
+            return rust(info);
+        }
+        let text = format!("panic: {}", go_panic_text(text).replace('\n', "\n\t"));
+        let place = info.location().map(|at| at.to_string()).unwrap_or_default();
+        match PANIC.take() {
+            None => PANIC.set(Some((text, place))),
+            // A deferred call panicked too. Rust aborts when that leaves
+            // the drop it runs in, so the program ends here.
+            Some((first, _)) => end_panic(&format!("{first}\n\t{text}"), &place),
+        }
+    }));
+    End
+}
+
+// Go's trace names the original's functions and lines; here it is the place
+// in the converted code. `GOTRACEBACK=none` leaves it out, as in Go.
+fn end_panic(text: &str, place: &str) -> ! {
+    let mut out = format!("{text}\n");
+    if !matches!(os::getenv("GOTRACEBACK").as_str(), "none" | "0") {
+        out.push_str(&format!("\ngoroutine 1 [running]:\n\t{place}\n"));
+    }
+    io::Writer::write(&mut os::stderr(), out.as_bytes());
+    os::exit(2)
+}
+
+// Go's text for what one of Rust's own checks stopped; any other text is the
+// program's.
+fn go_panic_text(text: &str) -> String {
+    // An index that is negative in Go is past i64::MAX as a usize.
+    let int = |n: &str| n.parse::<u64>().ok().map(|n| n as i64);
+    let two = |start: &str, middle: &str| {
+        let (a, b) = text.strip_prefix(start)?.split_once(middle)?;
+        Some((int(a)?, int(b)?))
+    };
+    let slice = "slice bounds out of range";
+    let end = |b: i64, what: &str, len: i64| {
+        if b < 0 {
+            format!("{slice} [:{b}]")
+        } else {
+            format!("{slice} [:{b}] with {what} {len}")
+        }
+    };
+    let fault = if let Some((len, i)) =
+        two("index out of bounds: the len is ", " but the index is ")
+    {
+        if i < 0 {
+            format!("index out of range [{i}]")
+        } else {
+            format!("index out of range [{i}] with length {len}")
+        }
+    } else if let Some((b, cap)) = two("range end index ", " out of range for slice of length ") {
+        end(b, "capacity", cap)
+    } else if let Some((b, len)) = two("end byte index ", " is out of bounds for string of length ")
+    {
+        end(b, "length", len)
+    } else if let Some((a, b)) = two("range start index ", " out of range for slice of length ")
+        .or_else(|| {
+            two(
+                "start byte index ",
+                " is out of bounds for string of length ",
+            )
+        })
+        .or_else(|| two("slice index starts at ", " but ends at "))
+        .or_else(|| two("byte range starts at ", " but ends at "))
+    {
+        if a < 0 {
+            format!("{slice} [{a}:]")
+        } else {
+            format!("{slice} [{a}:{b}]")
+        }
+    } else {
+        match text {
+            "attempt to divide by zero"
+            | "attempt to calculate the remainder with a divisor of zero" => {
+                "integer divide by zero".to_string()
+            }
+            "called `Option::unwrap()` on a `None` value" => {
+                "invalid memory address or nil pointer dereference".to_string()
+            }
+            _ => return text.to_string(),
+        }
+    };
+    format!("runtime error: {fault}")
+}
+
 // Go's conversions of a float to an integer type, with the values Go 1.27
 // gives on linux/amd64 (issue #77; `go_expected.go` checks them). A value
 // in range truncates toward zero, as Rust's `as` does. NaN, ±Inf and

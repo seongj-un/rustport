@@ -3894,7 +3894,8 @@ impl Skeleton {
 
     /// `src/main.rs` of a Go crate: the modules, and `main`, which runs
     /// the packages' `init` functions, then Go's `main`, and exits with 0
-    /// as a Go program that returns from `main` does.
+    /// as a Go program that returns from `main` does. A panic in any of
+    /// them ends the program as Go's does (issue #313).
     fn main_rs_go(&self, entry: &GoEntry) -> String {
         let mut code = String::from(
             "//! Converted from Go by rustport.\n\n#![forbid(unsafe_code)]\n#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unused_assignments,\n    unreachable_code,\n    non_snake_case,\n    non_camel_case_types,\n    non_upper_case_globals,\n    clippy::all\n)]\n\nmod go;\n",
@@ -3912,6 +3913,7 @@ impl Skeleton {
             mode_caps::show(self.mode_caps.file),
             mode_caps::show(self.mode_caps.folder)
         );
+        code.push_str("    let _ends = go::end_panics();\n");
         for init in &entry.inits {
             let _ = writeln!(code, "    {init};");
         }
