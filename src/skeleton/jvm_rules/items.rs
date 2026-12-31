@@ -724,11 +724,14 @@ impl<'p> Gen<'p> {
             return self.late_constructor(id, at, f);
         }
         let parts = matches!(decl.form, Form::Closed | Form::Enum);
-        if parts && leaks_this(f) {
-            let why = if decl.form == Form::Enum {
-                "an enum"
-            } else {
-                "a class with others below it that has an object or a variable around it"
+        // The exception below it makes a new object of what this constructor
+        // gives, with `with_super`: this one is not what Java shows.
+        let begins = decl.form == Form::Exception && !decl.subs.is_empty();
+        if (parts || begins) && leaks_this(f) {
+            let why = match decl.form {
+                Form::Enum => "an enum",
+                Form::Exception => "an exception with others below it",
+                _ => "a class with others below it that has an object or a variable around it",
             };
             return Err(format!(
                 "a constructor that uses the object it makes, in {why} ({})",

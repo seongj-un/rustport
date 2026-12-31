@@ -592,7 +592,7 @@ impl<'p> Decls<'p> {
         Some((method, all.iter().map(|m| m.group).collect()))
     }
 
-    fn overrides(&self, m: &Meth, above: Id, other: &Meth) -> bool {
+    pub fn overrides(&self, m: &Meth, above: Id, other: &Meth) -> bool {
         if m.is_static || m.private || other.is_static || other.private || m.java != other.java {
             return false;
         }
@@ -688,28 +688,10 @@ impl<'p> Decls<'p> {
     /// erased types and what they give, or the compiler makes them one by the
     /// parameters that they have there. `who(T)` of `Named<T>` is
     /// `who(String)` in a class that implements `Named<String>`.
-    fn same_in(&self, id: Id, a: (Id, usize), b: (Id, usize)) -> bool {
+    pub fn same_in(&self, id: Id, a: (Id, usize), b: (Id, usize)) -> bool {
         let [one, other] = [a, b].map(|(of, at)| &self.all[of].methods[at]);
         one.signature == other.signature && self.gives(a) == self.gives(b)
             || self.overrides(one, b.0, other) && self.params_in(id, a) == self.params_in(id, b)
-    }
-
-    /// The method of a superclass and that of an interface, among these two,
-    /// that have one signature and still are two in the class `id`: `String
-    /// who(Object)` and `Object who(T)` in a class that implements
-    /// `Named<String>`. A call by the interface is one of the second. An
-    /// abstract one never runs.
-    pub fn apart(&self, id: Id, a: (Id, usize), b: (Id, usize)) -> Option<[(Id, usize); 2]> {
-        let is_class = |at: (Id, usize)| self.all[at.0].jvm.kind != JvmKind::Interface;
-        let (own, asked) = match (is_class(a), is_class(b)) {
-            (true, false) => (a, b),
-            (false, true) => (b, a),
-            _ => return None,
-        };
-        let [one, other] = [own, asked].map(|(of, at)| &self.all[of].methods[at]);
-        let alike = one.signature == other.signature && !one.is_abstract;
-        let apart = alike && !self.same_in(id, own, asked);
-        apart.then_some([own, asked])
     }
 
     /// The class of what a method gives, as its own type declares it.
