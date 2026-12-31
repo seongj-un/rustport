@@ -5330,6 +5330,9 @@ public class Main {
         void f(int[] t) { }
         void f(Outer<T>.In t) { }
         <U extends Item> void f(U u, U v) { }
+        <U extends Item & Runnable, V extends U> void f(V[] v, U u) { }
+        <U extends T> void f(U u, List<U> v) { }
+        <U extends Item> void g(U u, int n) { }
         <U> void g(U u) { }
         void h(String... all) { }
     }
@@ -5343,11 +5346,15 @@ public class Main {
         @Override void f(int[] t) { }
         @Override void f(Outer<Item>.In t) { }
         @Override <W extends Item> void f(W u, W v) { }
+        @Override <W extends Item & Runnable, X extends W> void f(X[] v, W u) { }
+        @Override <W extends Item> void f(W u, List<W> v) { }
+        @Override void g(Item u, int n) { }
         @Override void g(Object u) { }
         @Override void h(String[] all) { }
         void f(String t) { }
         void f(Item[][] t) { }
         void f(long[] t) { }
+        <W extends String> void f(W u, W v) { }
         void h(String all) { }
     }
 
@@ -5372,11 +5379,18 @@ public class Main {
         ("f(int[])", "f(int[])"),
         ("f(Main.Outer.In)", "f(Main.Outer.In)"),
         ("f(Main.Item,Main.Item)", "f(Main.Item,Main.Item)"),
+        ("f(Main.Item[],Main.Item)", "f(Main.Item[],Main.Item)"),
+        (
+            "f(Main.Item,java.util.List)",
+            "f(java.lang.Object,java.util.List)",
+        ),
+        ("g(Main.Item,int)", "g(Main.Item,int)"),
         ("g(java.lang.Object)", "g(java.lang.Object)"),
         ("h(java.lang.String[])", "h(java.lang.String[])"),
         ("f(java.lang.String)", ""),
         ("f(Main.Item[][])", ""),
         ("f(long[])", ""),
+        ("f(java.lang.String,java.lang.String)", ""),
         ("h(java.lang.String)", ""),
     ]
     .map(|(low, up)| {
@@ -5394,16 +5408,28 @@ public class Main {
 /// overrides another: it is asked only where the parameters may be the same.
 #[test]
 fn overloads_with_their_overrides_are_read_in_proportion() {
-    let program = assert_in_proportion(256, |n| {
+    assert_overloads_are_read_in_proportion(192, |i| format!("int f(T{i} t)"));
+}
+
+/// A type parameter of the method is as good as its bound.
+#[test]
+fn overloads_with_type_parameters_are_read_in_proportion() {
+    assert_overloads_are_read_in_proportion(256, |i| format!("<X extends T{i}> int f(X t)"));
+}
+
+fn assert_overloads_are_read_in_proportion(n: usize, head: impl Fn(usize) -> String) {
+    let program = assert_in_proportion(n, |n| {
         let all = |line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
         format!(
             "public class Main {{\n{}    static class Up {{\n{}    }}\n    static class Low extends Up {{\n{}    }}\n    public static void main(String[] args) {{ }}\n}}\n",
             all(&|i| format!("    static class T{i} {{ }}\n")),
-            all(&|i| format!("        int f(T{i} t) {{ return 0; }}\n")),
-            all(&|i| format!("        @Override int f(T{i} t) {{ return 1; }}\n")),
+            all(&|i| format!("        {} {{ return 0; }}\n", head(i))),
+            all(&|i| format!("        @Override {} {{ return 1; }}\n", head(i))),
         )
     });
-    for method in methods(&program, "Main.Low") {
+    let low = methods(&program, "Main.Low");
+    assert_eq!(low.len(), n);
+    for method in low {
         let signature = &facts(&method).signature;
         assert_eq!(facts(&method).overrides, [format!("Main.Up.{signature}")]);
     }

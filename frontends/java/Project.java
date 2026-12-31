@@ -22,11 +22,13 @@ import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.NestingKind;
 import javax.lang.model.element.TypeElement;
+import javax.lang.model.element.TypeParameterElement;
 import javax.lang.model.element.VariableElement;
 import javax.lang.model.type.ArrayType;
 import javax.lang.model.type.DeclaredType;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
+import javax.lang.model.type.TypeVariable;
 import javax.lang.model.type.WildcardType;
 import javax.lang.model.util.ElementFilter;
 import javax.lang.model.util.Elements;
@@ -528,11 +530,18 @@ final class Project {
         return paramsOf.computeIfAbsent(method, m -> m.getParameters().stream().map(p -> outermost(p.asType())).toList());
     }
 
-    /** What is left of a type without its arguments; {@code TYPEVAR} for a type parameter, which can be any. */
+    /**
+     * What is left of a type without its arguments; {@code TYPEVAR} for a type parameter of a class, which can be any. One of
+     * the method itself has the same first bound in both, or the other method has that bound in its place.
+     */
     private static Object outermost(TypeMirror type) {
         if (type.getKind() == TypeKind.ARRAY) {
             Object element = outermost(((ArrayType) type).getComponentType());
             return element == TypeKind.TYPEVAR ? element : List.of(element);
+        }
+        if (type instanceof TypeVariable param && param.asElement() instanceof TypeParameterElement own
+                && own.getGenericElement() instanceof ExecutableElement) {
+            return outermost(own.getBounds().get(0));
         }
         return type.getKind() == TypeKind.DECLARED ? element(type) : type.getKind();
     }
