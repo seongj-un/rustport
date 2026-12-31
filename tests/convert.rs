@@ -953,6 +953,108 @@ pub fn module_init() {
     assert!(run.complete, "{:#}", run.report);
 }
 
+/// Issue #398: an object may have a value of its own where its class has one
+/// (`Bad("too big", 422)` below `status_code = 400`). Both are read, and the
+/// crate prints what Python printed.
+#[test]
+fn a_class_value_and_the_value_of_an_object_are_two() {
+    let answer = r#"```rust
+impl ApiError {
+    pub fn new(message: &str, status_code: Option<i64>, detail: Option<&str>) -> Self {
+        ApiError {
+            message: message.to_string(),
+            status_code: status_code.unwrap_or(ApiError::STATUS_CODE),
+            detail: detail.filter(|d| !d.is_empty()).map(str::to_string),
+        }
+    }
+}
+
+impl Bad {
+    pub fn new(message: &str, status_code: Option<i64>, detail: Option<&str>) -> Self {
+        let base = ApiError::new(message, status_code, detail);
+        Bad {
+            message: base.message,
+            status_code: status_code.unwrap_or(Bad::STATUS_CODE),
+            detail: base.detail,
+        }
+    }
+}
+
+impl Counter {
+    pub fn add(&mut self, step: Option<i64>) {
+        if let Some(step) = step {
+            self.step = step;
+        }
+        self.count += self.step;
+    }
+
+    pub fn name(&mut self, label: &str) {
+        self.label = Some(label.to_string());
+    }
+}
+
+pub fn check(size: i64) -> Result<i64, Exception> {
+    if size > 9 {
+        return Err(Bad::new("too big", Some(422), Some("at most 9")).into());
+    }
+    if size < 0 {
+        return Err(Bad::new("negative", None, None).into());
+    }
+    Ok(size)
+}
+
+fn show(message: &str, status_code: i64, detail: &Option<String>) {
+    py::print(&format!("{message} {status_code} {}", detail.as_deref().unwrap_or("None")));
+}
+
+pub fn main() {
+    for size in [3, 12, -1] {
+        match check(size) {
+            Ok(size) => py::print(&format!("size {size}")),
+            Err(Exception::ApiError(e)) => show(&e.message, e.status_code, &e.detail),
+            Err(Exception::Bad(e)) => show(&e.message, e.status_code, &e.detail),
+            Err(e) => panic!("{}", e.message()),
+        }
+    }
+    let plain = ApiError::new("plain", None, None);
+    let zero = ApiError::new("zero", Some(0), Some(""));
+    show(&plain.message, plain.status_code, &plain.detail);
+    show(&zero.message, zero.status_code, &zero.detail);
+    show(&format!("classes {}", ApiError::STATUS_CODE), Bad::STATUS_CODE, &ApiError::DETAIL);
+    let mut one = Counter::new();
+    let mut two = Counter::new();
+    one.add(Some(5));
+    one.add(None);
+    two.name("second");
+    show(&format!("one {}", one.count), one.step, &one.label);
+    show(&format!("two {}", two.count), two.step, &two.label);
+    show(&format!("class {}", Counter::COUNT), Counter::STEP, &Counter::LABEL);
+}
+
+pub fn main_guard() {
+    main();
+}
+```"#;
+    let limits = Limits {
+        fix_rounds: 0,
+        ..rustport::fill::DEFAULT_LIMITS
+    };
+    let setup = Setup {
+        fixture: Some("own-values"),
+        ..Setup::default()
+    };
+    let run = convert_shout_with(&[answer], limits, setup);
+    assert_eq!(run.report["build_ok"], true, "{:#}", run.report);
+    assert_eq!(run.report["compare"]["passed"], 1, "{:#}", run.report);
+    assert!(run.complete, "{:#}", run.report);
+    for expected in [
+        " Its `status_code` starts as `400`, as a class below the one that sets it says.",
+        "    /// The value of the class itself, which the field `status_code` of an object starts with.\n    pub const STATUS_CODE: i64 = 500;\n",
+    ] {
+        assert!(run.prompts[0].contains(expected), "{}", run.prompts[0]);
+    }
+}
+
 /// Runs `answer` as the bodies of the fixture `name`, whose cases Node
 /// recorded: all three must match.
 fn fills_like_node(name: &'static str, answer: &str) {
@@ -1637,6 +1739,20 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "        Loud {\n            message: message.to_string(),\n            level: 2,\n",
         "impl Missing {\n\n    pub fn new(message: &str) -> Self {\n        todo!()\n",
         "impl Same {\n\n    pub fn new(code: i64) -> Self {\n        todo!()\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    // A class attribute that a method gives the object as well is a constant
+    // of the class and a field of the object (issue #398).
+    let out = dir.path().join("own-values-py/src");
+    let code = fs::read_to_string(out.join("main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Worse {\n    pub status_code: i64,\n    pub detail: Option<String>,\n    pub retry: bool,\n    pub message: String,\n}",
+        "pub struct Teapot {\n    pub status_code: Option<i64>,\n",
+        "    pub const STATUS_CODE: Option<i64> = None;\n",
+        "    pub r#fn: i64,\n    #[serde(rename = \"__step\")]\n    pub step: i64,\n}",
+        "    pub const FN: i64 = 1;\n",
+        "    pub const KIND: &'static str = \"meter\";\n",
     ] {
         assert!(code.contains(expect), "{expect}\n{code}");
     }

@@ -1,0 +1,9 @@
+name = "own-values"
+lang = "python"
+description = "클래스 속성을 객체가 따로 갖는 시험용 CLI(convert 검증 루프 시험용)"
+
+[original]
+run = ["python3", "-B", "{src}/main.py"]
+
+[rust]
+bin = "own-values"

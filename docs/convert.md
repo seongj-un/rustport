@@ -611,6 +611,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `unused-params`, `unused-params-py`: 필드가 쓰지 않는 타입 매개변수를 가진 클래스, interface, 유니언, 별칭.
   - `generic-errors`: 타입 매개변수가 있는 오류 클래스와 그것을 상속한 클래스, 자기 타입 매개변수를 가진 함수 타입(issue #226). 셋 다 이유와 함께 거절되고 나머지는 그대로입니다.
   - `error-subclasses`, `error-subclasses-py`: 프로젝트의 오류 클래스를 상속한 클래스. 물려받은 필드와 생성자, 다시 적은 필드, 규칙이 본문을 쓰지 않는 것(issue #388).
+  - `own-values-py`: 메서드가 객체에도 쓰는 클래스 속성. 클래스의 상수와 객체의 필드, 하위 예외 클래스가 다시 적은 값(issue #398).
   - `literal-tags`: 불리언과 숫자 판별 필드를 가진 유니언, `Map`의 키와 `Set`의 원소로 쓰는 타입 매개변수(issue #162).
   - `generic-unnamed`: 제네릭 선언의 매개변수를 쓰는 이름 없는 타입(필드, 유니언, 사전의 값, 함수 타입, 메서드의 매개변수, 자기 자신을 담는 타입).
   - `generic-tuples-py`: 제네릭 `NamedTuple`. `json.dumps`는 매개변수가 없을 때와 같이 목록을 씁니다.
@@ -618,6 +619,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`). 채울 모듈 40개는 진행하고 41개는 호출 0회로 멈추는 것(`tests/convert.rs`).
 - 유니언의 판별 값: `tests/fixtures/convert/tags`를 가짜 백엔드로 변환해, 변형 이름이 겹치는 값(`+`, `-`, `*`와 `a`, `A`)을 원본과 똑같이 출력하는지 케이스로 확인합니다(`tests/convert.rs`).
+- 클래스의 값과 객체의 값: `tests/fixtures/convert/own-values`를 손으로 채운 답과 가짜 백엔드로 변환해, 객체가 따로 가진 값(`Bad("too big", 422)`)과 클래스의 값(`Bad.status_code`)을 Python으로 기록한 케이스와 비교합니다(`tests/convert.rs`, issue #398).
 - 비동기 코드: `tests/fixtures/convert/async-tasks`(파일을 읽고 고쳐 쓰며 마지막 `main()`의 오류를 잡음)와 `async-fails`(잡지 않은 오류로 종료 코드 1)를 손으로 채운 답과 가짜 백엔드로 변환해, Node로 기록한 케이스와 비교합니다(`tests/convert.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
   - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청

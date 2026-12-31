@@ -1,0 +1,9 @@
+size 3
+too big 422 at most 9
+negative 400 None
+plain 500 None
+zero 0 None
+classes 500 400 None
+one 10 5 None
+two 0 1 second
+class 0 1 None

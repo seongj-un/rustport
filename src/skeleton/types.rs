@@ -678,7 +678,8 @@ pub(super) fn constructor_unknown(
     };
     // The generated `__init__` takes the fields of the dataclasses above it
     // first, and the IR has only its own.
-    let takes = |c: &&ir::Class| is_dataclass(c) && c.fields.iter().any(|f| !f.is_static);
+    let taken = |f: &ir::ClassField| !f.is_static && !f.class_value;
+    let takes = |c: &&ir::Class| is_dataclass(c) && c.fields.iter().any(taken);
     let more = made_by_dataclass(by).then(|| line.find(takes)).flatten()?;
     Some(format!(
         "dataclass {}의 __init__은 상위 dataclass {}의 필드도 받음",
@@ -697,12 +698,38 @@ fn calls_init_above(init: &ir::Function, root: &str) -> bool {
     (parts.iter()).any(|before| before.rsplit(|c| !named(c)).next() != Some(root))
 }
 
+/// Python: the fields that start as the value of a class of `line`, an
+/// exception class and those above it, where a class below that one says the
+/// value again (`status_code = 400`), each with the value nearest to the
+/// first class.
+pub(super) fn values_said_again<'a>(line: &[&'a ir::Class]) -> Vec<(&'a str, &'a str)> {
+    let mut said = HashSet::new();
+    let mut again = Vec::new();
+    for (at, by) in line.iter().enumerate() {
+        for field in &by.fields {
+            let sets = |c: &&ir::Class| {
+                (c.fields.iter())
+                    .any(|f| f.class_value && f.name == field.name && !of_one_class(c, f, true))
+            };
+            if (field.is_static || field.class_value)
+                && !field.mutated
+                && said.insert(field.name.as_str())
+                && line[at + 1..].iter().any(sets)
+                && let Some(value) = &field.initializer
+            {
+                again.push((field.name.as_str(), value.as_str()));
+            }
+        }
+    }
+    again
+}
+
 /// Whether the field is one of `class` alone, which a class that extends it
 /// may have beside its own of that name: `#code`, and Python's `__code`.
 fn of_one_class(class: &ir::Class, field: &ir::ClassField, python: bool) -> bool {
     field.private
         && match python {
-            true => field.name.starts_with("__"),
+            true => field.name.starts_with("__") && !field.name.ends_with("__"),
             false => (class.snippet.source).contains(&format!("#{}", field.name)),
         }
 }
@@ -2143,10 +2170,15 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         // Python class attributes with a literal value become associated
         // constants (`Shop.currency` is `Shop::CURRENCY`); TypeScript
         // static fields, and other class attributes, are refused. One the
-        // program changes is state of the module (`Gen::class_state`).
+        // program changes is state of the module (`Gen::class_state`), and
+        // one that an object may have of its own is a field as well.
         let mut consts = Vec::new();
-        for field in class.fields.iter().filter(|f| f.is_static && !f.mutated) {
+        let none = |f: &ir::ClassField| f.class_value && f.initializer.as_deref() == Some("None");
+        for field in (class.fields.iter())
+            .filter(|f| (f.is_static || f.class_value) && !f.mutated && !none(f))
+        {
             match python_class_const(field).filter(|_| self.python) {
+                Some(line) if field.class_value => consts.push(class_value(field, &line)),
                 Some(line) => consts.push(line),
                 None => {
                     return Err(format!(
@@ -2235,7 +2267,10 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             // `name` and `message` without a word of them.
             let again = given.again || inherits && inherited.contains(&f.name.as_str());
             let again = again && (init.is_none() || self.python && inherits);
-            firsts.push(if given.hidden {
+            // The `message` of an exception is what it was made with, not
+            // what its class says.
+            let own_message = f.class_value && inherited.contains(&f.name.as_str());
+            firsts.push(if given.hidden || own_message {
                 FirstValue::Unclear
             } else if at > 0 && inherits {
                 FirstValue::Above
@@ -2252,6 +2287,11 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let builtins = fields.len() - held.len();
         for (field, given) in fields[builtins..].iter_mut().zip(&held) {
             let f = given.field;
+            if given.at == 0 && none(f) && matches!(field.ty, RTy::Option(..)) {
+                let name = names::screaming(&f.name);
+                let line = format!("    pub const {name}: {} = None;", field.ty.owned());
+                consts.push(class_value(f, &line));
+            }
             field.skip =
                 f.private && (line[given.at].snippet.source).contains(&format!("#{}", f.name));
         }
@@ -2362,7 +2402,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             for field in &by.fields {
                 let place = places.get(field.name.as_str()).copied();
                 if field.is_static || !set && field.initializer.is_none() {
-                    if let Some(place) = place {
+                    if let Some(place) = place
+                        && !of_one_class(by, field, self.python)
+                    {
                         given[place].hidden = true;
                     }
                     continue;
@@ -3094,6 +3136,15 @@ fn python_class_const(field: &ir::ClassField) -> Option<String> {
         return None;
     };
     Some(format!("    pub const {name}: {ty} = {value};"))
+}
+
+/// The constant `line` of a class attribute that is a field of the objects
+/// too ([`ir::ClassField::class_value`]).
+fn class_value(field: &ir::ClassField, line: &str) -> String {
+    format!(
+        "    /// The value of the class itself, which the field `{}` of an object starts with.\n{line}",
+        escape_controls(&field.name)
+    )
 }
 
 /// A Python type whose values `py::Value` holds: numbers, strings, `bool`,
