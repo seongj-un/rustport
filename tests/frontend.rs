@@ -10120,6 +10120,19 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             "class Report { constructor(private sink: Sink) {} toJSON() { return { n: this.sink.size() }; } }\nconsole.log(JSON.stringify(new Report(new Memory(\"m\"))));",
             None,
         ),
+        // A function of the program may read all of it whatever its name is.
+        (
+            "function isArray(x: any): boolean { return JSON.stringify(x).length > 9; }\nconst all: Sink[] = [new Memory(\"m\")];\nconsole.log(isArray(all));",
+            Some((3, USE)),
+        ),
+        (
+            "function stringify(x: any): string { return Object.keys(x).join(); }\nclass Report { constructor(private sink: Sink) {} toJSON() { return { n: this.sink.size() }; } }\nconsole.log(stringify(new Report(new Memory(\"m\"))));",
+            Some((3, USE)),
+        ),
+        (
+            "const { isArray } = Array;\nconst all: Sink[] = [new Memory(\"m\")];\nconsole.log(isArray(all), Object.prototype.hasOwnProperty.call(all, \"0\"));",
+            None,
+        ),
         // Given on by a spread or to a callback.
         (
             "const all = [new Memory(\"a\")];\nconst sinks: Sink[] = [...all, new Strict()]; sinks.pop();",

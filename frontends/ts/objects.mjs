@@ -266,6 +266,12 @@ export function classObjects({
 
   const isAny = (type) => (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
 
+  /** The name of the function `f`; none of one that the program declares. */
+  const libraryName = (f) => {
+    if (isProjectFile(checker.getTypeAtLocation(f).getCallSignatures()[0]?.declaration?.getSourceFile())) return undefined;
+    return ts.isPropertyAccessExpression(f) ? f.name.text : ts.isIdentifier(f) ? f.text : undefined;
+  };
+
   /** Whether all that is in the value `e` may be read there: it is given as
    * `any` (`JSON.stringify(sinks)`, `const all: any = { sinks }`). */
   function givenWhole(e, wanted) {
@@ -273,10 +279,9 @@ export function classObjects({
     if (ts.isSpreadElement(parent)) ({ node, parent } = placeOf(parent));
     if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) {
       const callee = bare(parent.expression);
-      const nameOf = (f) => (ts.isPropertyAccessExpression(f) ? f.name.text : ts.isIdentifier(f) ? f.text : undefined);
       // `hasOwnProperty.call(..)`, and not a function that is named `call`.
       const through = ts.isPropertyAccessExpression(callee) && callee.name.text === "call";
-      const name = nameOf(through ? callee.expression : callee);
+      const name = libraryName(through ? callee.expression : callee);
       if (READS_NO_FIELD.has(name)) return false;
       // The class says itself what is shown.
       if (name === "stringify" && checker.getPropertyOfType(checker.getTypeAtLocation(e), "toJSON")) return false;
