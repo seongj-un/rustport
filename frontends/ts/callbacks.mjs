@@ -542,8 +542,9 @@ export function functionValues({
       || (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && GIVES.has(e.expression.name.text));
   };
 
-  /** Those of `holders` whose values stay, over every step. */
-  function staying(holders) {
+  /** Those of `holders` whose values stay, over every step, or get to where
+   * else `ends` tells of a flow. */
+  function staying(holders, ends = (flow) => flow.stays) {
     const from = new Map();
     const all = new Set(holders);
     for (const holder of all) {
@@ -553,7 +554,7 @@ export function functionValues({
         from.get(next).push(holder);
       }
     }
-    const stay = new Set([...all].filter((holder) => flowOf(holder).stays));
+    const stay = new Set([...all].filter((holder) => ends(flowOf(holder))));
     for (const holder of stay) for (const giver of from.get(holder) ?? []) stay.add(giver);
     return stay;
   }
@@ -567,8 +568,9 @@ export function functionValues({
 
   /** The function parameters of the units: `{ param, where }`. */
   const held = [];
-  /** The functions written in the units: `{ node, owner }`, `owner` the
-   * declaration of the unit they are in. */
+  /** The functions written in the units, and in other functions at the top of
+   * a module: `{ node, owner }`, `owner` the declaration of the unit they are
+   * in. */
   const made = [];
   /** All the code: `{ body, owner }`. */
   const code = [];
@@ -583,13 +585,14 @@ export function functionValues({
     const known = namesOf.get(at) ?? new Map(); // a file's top level is read in parts
     for (const [symbol, places] of names) known.set(symbol, [...(known.get(symbol) ?? []), ...places]);
     if (at !== undefined) namesOf.set(at, known);
+    const isInside = (node) => owner !== undefined || ts.findAncestor(node.parent, isLiteral) !== undefined;
     const visit = (node) => {
       if (ts.isTypeNode(node)) return;
       if (isLiteral(node)) {
         const kind = ts.isFunctionDeclaration(node) ? undefined : kindAt(node);
         kind?.sources.add(unitOf(node));
-        if (owner !== undefined) made.push({ node, owner });
-      } else if (owner !== undefined && binds(node)) {
+        if (isInside(node)) made.push({ node, owner });
+      } else if (isInside(node) && binds(node)) {
         made.push({ node, owner });
       } else if (ts.isIdentifier(node) && isValue(node)) {
         const fn = functionNamed(node);
@@ -694,6 +697,8 @@ export function functionValues({
       }
     }
     const stay = staying(made.map(({ node }) => node));
+    const isTaken = ({ valueDeclaration: decl }) => decl !== undefined && ts.isParameter(decl) && (units.has(decl.parent) || !isLiteral(decl.parent));
+    given = staying(literals.keys(), (flow) => flow.stays || [...flow.into].some(isTaken));
     for (const { node, owner } of made) if (stay.has(node)) checkKept(node, owner);
     checkGiven();
   }
@@ -868,11 +873,12 @@ export function functionValues({
     return (unit, who) => parts.found.get(spot(unit, who)) ?? [ALL_OF_IT];
   }
 
-  /** The units a call may run: of a method, one for each type of a union. */
+  /** The units a call may run: of a method, one for each type of a union, of
+   * a function in a function that is called by its name, that one alone. */
   function unitsOf(call) {
     if (!ts.isCallExpression(call) && !ts.isNewExpression(call)) return [];
     const decl = resolvedDeclaration(call);
-    const found = new Set([decl === undefined ? called(call) : units.get(decl)]);
+    const found = new Set([decl === undefined ? literals.get(literalCalled(call)) ?? called(call) : units.get(decl)]);
     const on = ts.isPropertyAccessExpression(call.expression) ? checker.getTypeAtLocation(call.expression.expression) : undefined;
     for (const type of on?.isUnion() ? on.types : []) {
       for (const each of checker.getPropertyOfType(type, call.expression.name.text)?.declarations ?? []) found.add(units.get(each));
@@ -1143,12 +1149,24 @@ export function functionValues({
    * accessor of a name. */
   const anyCode = (uses) => uses.map((step) => (methodNames().all.has(step) ? "*" : step));
 
-  /** The place of the parameter of `owner` an expression is or is a part
-   * of, else -1. */
-  function parameterOf(e, owner) {
+  /** The functions that are no unit and that others take or keep: what their
+   * parameters are is not for the code around them to say, as it is for a
+   * function that is only called by its name there. */
+  let given;
+
+  /** The parameter an expression at `node`, in the unit `owner` declares, is
+   * or is a part of: `{ unit, index, name }`, of the unit or of a function
+   * around `node` that is `given`. */
+  function parameterOf(e, node, owner) {
     let decl = originOf(e)?.valueDeclaration;
     while (decl !== undefined && (ts.isBindingElement(decl) || ts.isObjectBindingPattern(decl) || ts.isArrayBindingPattern(decl))) decl = decl.parent;
-    return owner?.parameters?.indexOf(decl) ?? -1;
+    if (decl === undefined || !ts.isParameter(decl)) return undefined;
+    const fn = decl.parent;
+    const isAround = given.has(fn) && ts.findAncestor(node.parent, (at) => at === fn) !== undefined;
+    const unit = fn === owner ? units.get(fn) : isAround ? literals.get(fn) : undefined;
+    if (unit === undefined) return undefined;
+    const index = fn.parameters.indexOf(decl);
+    return { unit, index, name: fn === owner ? unit.fn.params[index]?.name : excerptOf(decl.name) };
   }
 
   /** A function that stays after `owner` has returned holds what it uses. In
@@ -1159,8 +1177,7 @@ export function functionValues({
    * no copy. A copy of a parameter whose type the program changes elsewhere is
    * noted; `checkGiven` looks at what calls give the parameter. */
   function checkKept(node, owner) {
-    if (owner === undefined) return;
-    const cls = ts.findAncestor(owner, ts.isClassDeclaration);
+    const cls = owner && ts.findAncestor(owner, ts.isClassDeclaration);
     const copies = new Set();
     let refused;
     const visit = (at, own) => {
@@ -1180,15 +1197,14 @@ export function functionValues({
         if (partOfThisChanges(at, cls)) refused ??= "it uses `this`, which changes";
       } else if (ts.isIdentifier(at) && isRead(at)) {
         const type = checker.getTypeAtLocation(at);
-        const { fn } = units.get(owner);
-        const index = parameterOf(at, owner);
-        const param = fn.params[index];
+        const { unit, index, name } = parameterOf(at, node, owner) ?? {};
+        const param = unit?.fn.params[index];
         if (param !== undefined && !unchangeable(type) && signatureOf(type) === undefined && !isObject(type)) {
           const { origin, path } = rootOf(at);
           const uses = usesOf(at).map((use) => usesIn(type, use));
-          if (uses.some((use) => changesAfter(origin, node, param.mutated, path, anyCode(use)))) refused ??= `it uses the parameter ${param.name}, which ${fn.name} changes`;
-          else for (const use of uses) holding.push({ unit: units.get(owner), index, uses: cut([...declared(origin).steps, ...path, ...use]) });
-          if (changes().types.has(checker.typeToString(type))) copies.add(param.pattern ?? param.name);
+          if (uses.some((use) => changesAfter(origin, node, param.mutated, path, anyCode(use)))) refused ??= `it uses the parameter ${name}, which ${unit.fn.name ?? "its function"} changes`;
+          else for (const use of uses) holding.push({ unit, index, uses: cut([...declared(origin).steps, ...path, ...use]) });
+          if (changes().types.has(checker.typeToString(type))) copies.add(param.pattern ?? name);
         }
       }
       const lexical = own && !(ts.isFunctionLike(at) && !ts.isArrowFunction(at) && at !== node);
@@ -1370,8 +1386,7 @@ export function functionValues({
         if (argument === undefined || unchangeable(checker.getTypeAtLocation(argument))) continue;
         const { origin, path: held } = rootOf(argument);
         const used = usesIn(checker.getTypeAtLocation(argument), uses);
-        const place = parameterOf(argument, owner);
-        const caller = units.get(owner);
+        const caller = parameterOf(argument, node, owner);
         const own = origin?.kind === ts.SyntaxKind.ThisKeyword;
         const cls = own ? classOf(origin) : undefined;
         // Without a class, `this` is an object like any other of its type.
@@ -1380,10 +1395,10 @@ export function functionValues({
         if (untyped) note(node, excerptOf(argument));
         const stale = cls === undefined
           ? (own ? !untyped && changes().types.has(checker.typeToString(type))
-            : changesAfter(origin, node, caller?.fn.params[place]?.mutated === true, held, used))
+            : changesAfter(origin, node, caller?.unit.fn.params[caller.index]?.mutated === true, held, used))
           : bare(argument) === origin ? (alone(cls, used[0]) ? changes().whole.has(cls) || memberChanges(alone(cls, used[0]), [], used.slice(1)) : objectsChange(cls))
             : changes().whole.has(cls) || membersOf(argument).some(({ member, path }) => changesOf(member).some((change) => touches(change, path, used)));
-        if (place >= 0 && !stale) holding.push({ unit: caller, index: place, uses: cut([...declared(origin).steps, ...held, ...used]) });
+        if (caller !== undefined && !stale) holding.push({ ...caller, uses: cut([...declared(origin).steps, ...held, ...used]) });
         if (stale) stopsAt(node, argument);
       }
     }

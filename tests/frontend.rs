@@ -8138,6 +8138,69 @@ fn a_function_that_process_calls_later_is_a_kept_one() {
     assert_eq!(found, expected);
 }
 
+/// The parameter of a function that is given to another one, or is in a table,
+/// is like that of a function with a name (issue #275).
+const OVER_A_PARAMETER_OF_AN_ARROW: &str = r#"interface Row { n: number }
+interface Payload { value: string; issues: string[]; addIssue?: (text: string) => void }
+type Job = () => unknown;
+const jobs: Job[] = [];
+class Check { constructor(readonly run: (payload: Payload) => void) {} }
+function check(run: (payload: Payload) => void): Check { return new Check(run); }
+function superRefine(refine: (value: string, payload: Payload) => void): Check {
+  return check((payload) => {
+    payload.addIssue = (text) => { payload.issues.push(text + payload.value); }; // refused
+    refine(payload.value, payload);
+  });
+}
+function use(visit: (row: Row) => void, row: Row): void { visit(row); }
+function keep(row: Row): void { jobs.push(() => row.n); }
+
+const given: Row = { n: 1 };
+use((row) => { jobs.push(() => row.n); }, given); // refused
+given.n = 5;
+const passed: Row = { n: 1 };
+use((row) => { keep(row); }, passed); // refused
+passed.n = 5;
+const still: Row = { n: 1 };
+still.n = 2;
+use((row) => { row.n += 1; jobs.push(() => row.n); }, still);
+use((row) => { row.n += 1; jobs.push(() => row.n); row.n += 1; }, { n: 1 }); // refused
+
+const table: Record<string, (row: Row) => void> = { keep: (row) => { jobs.push(() => row.n); } };
+const inTable: Row = { n: 1 };
+table["keep"](inTable); // refused
+inTable.n = 5;
+interface Command { run: (row: Row, args: string[]) => void }
+const command: Command = { run(row) { jobs.push(() => row.n); } }; // takes less than is asked for
+const inMethod: Row = { n: 1 };
+command.run(inMethod, []); // refused
+inMethod.n = 5;
+
+interface Named { rows: number[]; name: string }
+function named(visit: (named: Named) => void): void { visit({ rows: [], name: "a" }); }
+named(({ rows, name }) => { jobs.push(() => rows.length); rows.push(1); }); // refused
+named(({ rows, name }) => { jobs.push(() => name); rows.push(1); });
+
+// What a function in a function is called with is a local variable there.
+function local(): void {
+  const add = (row: Row): void => { jobs.push(() => row.n); };
+  const own: Row = { n: 1 };
+  add(own);
+  own.n = 5;
+}
+local();
+const checked: Payload = { value: "x", issues: [] };
+superRefine((value, payload) => { if (value === "x") payload.addIssue!("bad "); }).run(checked);
+console.log(checked.issues.join(), jobs.map((job) => job()).join());
+"#;
+
+#[test]
+fn a_kept_function_over_the_parameter_of_an_arrow_is_refused_where_that_changes() {
+    let (found, expected) = refused_lines(OVER_A_PARAMETER_OF_AN_ARROW);
+    assert_eq!(expected.len(), 7);
+    assert_eq!(found, expected);
+}
+
 /// What a function does counts for its callers also where only the type of a
 /// constant or of a member names it: `const bump: Run = (store) => ..`, and a
 /// method that takes less than its type gives (issue #232).
