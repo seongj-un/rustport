@@ -8,7 +8,6 @@
 //! the safety score counts (pointer arithmetic, reads and writes through
 //! pointers, buffer copies, memory management).
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -90,7 +89,7 @@ pub struct CFunction {
 }
 
 /// A pointer parameter handed on with the parameter after it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LengthIf {
     /// The pointer's evidence that waits for the callee's.
     pub waits: Evidence,
@@ -189,48 +188,34 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
         }
     }
     let mut hands: BTreeMap<String, Hands> = BTreeMap::new();
-    // Whether `bool` is the program's own name where a function stands
-    // (clang writes it as it does C's in places of the bodies), and the unit
-    // to read the function from. One in a header may stand in several units:
-    // the first with a `bool` of the program's own, if any has one. The tree
-    // of another may say `_Bool` where the header says `bool`, as clang
-    // writes C's in a file it has no remark to make on.
-    let mut own_bool: BTreeMap<(&str, &str), (OwnBool, usize)> = BTreeMap::new();
-    for (at, unit) in units.iter().enumerate() {
+    // Per unit, whether `bool` is the program's own name in it (clang writes
+    // it as it does C's in places of the bodies).
+    let mut own_bool: Vec<OwnBool> = Vec::new();
+    for unit in units {
         let made = unit.decls.iter().map(|(_, node)| node);
         let made = made.filter(|node| clang::kind(node) == "TypedefDecl");
-        let made = made.map(uses::own_bool).max().unwrap_or_default();
+        own_bool.push(made.map(uses::own_bool).max().unwrap_or_default());
         let mut unions = Unions::new();
         for (_, node) in &unit.decls {
             places::unions(node, &mut unions);
         }
-        for (file, node) in &unit.decls {
-            if !is_definition(node) {
-                continue;
-            }
-            let Some(name) = clang::name(node) else {
-                continue;
-            };
-            match own_bool.entry((file.as_str(), name)) {
-                Entry::Vacant(first) => {
-                    first.insert((made, at));
-                    hands
-                        .entry(name.to_string())
-                        .or_default()
-                        .read(node, &defined, &unions);
-                }
-                Entry::Occupied(mut of) if made > of.get().0 => {
-                    of.insert((made, at));
-                }
-                Entry::Occupied(_) => {}
+        for (_, node) in unit.decls.iter().filter(|(_, node)| is_definition(node)) {
+            if let Some(name) = clang::name(node) {
+                hands
+                    .entry(name.to_string())
+                    .or_default()
+                    .read(node, &defined, &unions);
             }
         }
     }
     let project = Project::new(defined, &hands);
     let mut lines: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut out = CFacts::default();
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    for (at, unit) in units.iter().enumerate() {
+    // Where each definition is in `out`. One in a header stands in every unit
+    // that includes it, and may be another function in each (`#if`, a macro,
+    // a typedef, a `bool` of the file's own): what is said of it holds in all.
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (unit, own) in units.iter().zip(own_bool) {
         // File-scope variables of the project: clang node id to (name,
         // mutable). Ids are per unit.
         let mut globals: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
@@ -266,12 +251,6 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
             let module = module_of(file, c_files);
             let id = format!("{module}:{name}");
             here.defined.push((id.clone(), name.to_string()));
-            let Some(&(own, from)) = own_bool.get(&(file.as_str(), name)) else {
-                continue;
-            };
-            if from != at || !seen.insert((file.clone(), name.to_string())) {
-                continue;
-            }
             let text = sources.get(file).map_or("", String::as_str);
             let starts = lines
                 .entry(file.as_str())
@@ -291,12 +270,54 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
                 own,
                 c_files,
             );
-            out.functions.push(f);
+            match seen.get(&(file.clone(), name.to_string())) {
+                Some(&first) => out.functions[first].also(f),
+                None => {
+                    seen.insert((file.clone(), name.to_string()), out.functions.len());
+                    out.functions.push(f);
+                }
+            }
         }
         out.units.push(here);
     }
     follow_lengths(&mut out.functions);
     out
+}
+
+impl CFunction {
+    /// Adds what another file that includes its header makes of it: it may do
+    /// what it does in either, and its pointers are what both show.
+    fn also(&mut self, other: CFunction) {
+        self.calls.extend(other.calls);
+        self.calls.sort();
+        self.calls.dedup();
+        self.std_calls.extend(other.std_calls);
+        self.globals.extend(other.globals);
+        self.statics.extend(other.statics);
+        self.file_type |= other.file_type;
+        self.errno_format |= other.errno_format;
+        // Where one shows a length and the other hands it on, the callee says.
+        let shown = |params: &[CParamFacts], by: Evidence| {
+            params.get(by.param).is_some_and(|p| match by.together {
+                true => p.length_together,
+                false => p.length,
+            })
+        };
+        let both: BTreeSet<&LengthIf> = other.length_if.iter().collect();
+        self.length_if
+            .retain(|l| shown(&other.params, l.waits) || both.contains(l));
+        let waits = other.length_if.into_iter();
+        self.length_if
+            .extend(waits.filter(|l| shown(&self.params, l.waits)));
+        for (p, o) in self.params.iter_mut().zip(other.params) {
+            p.writable |= o.writable;
+            p.reads_through |= o.reads_through;
+            p.string &= o.string;
+            p.length &= o.length;
+            p.length_in_items &= o.length_in_items;
+            p.length_together &= o.length_together;
+        }
+    }
 }
 
 /// A pointer's next parameter is its length when the function hands both

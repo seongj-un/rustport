@@ -12004,8 +12004,8 @@ int main(void)
 }
 "#;
 
-/// Issue #121: a function in a header is read once, in a file whose `bool`
-/// is the program's own if one of those that include it has one. `p += more`
+/// Issue #121: a function in a header is read in every file that includes it,
+/// also in one whose `bool` is the program's own. `p += more`
 /// moves back where `bool` is an enum with a -1, so the length goes for
 /// both. Before the fix the first file (`main.c`, with C's `bool`) alone
 /// said what it is, and `through_from` was a candidate. clang writes the
@@ -12653,6 +12653,173 @@ fn a_c_const_lost_without_a_cast_ends_the_reading() {
             ("by_copied_number", "매개변수 n을"),
         ],
         &["by_nothing"],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A header whose functions are not the same in each file that includes it:
+/// `idx` and `bool` are the file's own, and `HALF` chooses a body.
+const VARIED_H: &str = r#"#ifndef VARIED_H
+#define VARIED_H
+#include <stddef.h>
+static inline long sum_from(const int *p, int n, idx more)
+{
+    long s = 0;
+    p += more;
+    for (int i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+static inline long sum_when(const int *p, int n, bool more)
+{
+    long s = 0;
+    p += more;
+    for (int i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+static inline long sum_some(const int *p, int n)
+{
+    long s = 0;
+#ifdef HALF
+    for (int i = 0; i < n / 2; i++)
+        s += p[i];
+#else
+    for (int i = 0; i < n; i++)
+        s += p[i];
+#endif
+    return s;
+}
+static inline void saw(const int *flag)
+{
+#ifdef HALF
+    *(int *)flag = 1;
+#else
+    (void)flag;
+#endif
+}
+static inline long sum_all(const int *p, int n)
+{
+    long s = 0;
+#ifdef HALF
+    for (int i = n; i-- > 0;)
+        s += p[i];
+#else
+    for (int i = 0; i < n; i++)
+        s += p[i];
+#endif
+    return s;
+}
+static inline long sum_either(const int *p, int n)
+{
+#ifdef HALF
+    return sum_all(p, n);
+#else
+    long s = 0;
+    for (int i = 0; i < n; i++)
+        s += p[i];
+    return s;
+#endif
+}
+#endif
+"#;
+
+const VARIED_C: &str = r#"typedef int idx;
+#define bool int
+#define HALF 1
+#include "parts.h"
+
+long through_from(const int *p, int n)
+{
+    return sum_from(p, n, -1);
+}
+
+long through_when(const int *p, int n)
+{
+    return sum_when(p, n, -1);
+}
+
+long through_some(const int *p, int n)
+{
+    return sum_some(p, n);
+}
+
+long until_seen(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                saw(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long through_all(const int *p, int n)
+{
+    return sum_all(p, n);
+}
+
+long through_either(const int *p, int n)
+{
+    return sum_either(p, n);
+}
+"#;
+
+const VARIED_MAIN: &str = r#"typedef unsigned idx;
+#include <stdbool.h>
+#include <stdio.h>
+#include "parts.h"
+
+long through_from(const int *p, int n);
+long through_when(const int *p, int n);
+long through_some(const int *p, int n);
+long until_seen(const char *s, int n);
+long through_all(const int *p, int n);
+long through_either(const int *p, int n);
+
+int main(void)
+{
+    const int v[4] = {1, 2, 3, 4};
+    int seen = 0;
+    saw(&seen);
+    printf("%ld %ld %ld %ld\n", through_from(v + 1, 3), through_when(v + 1, 3), through_some(v, 8), until_seen("ab", 9));
+    printf("%ld %ld\n", through_all(v, 4), through_either(v, 4));
+    printf("%ld %ld %ld %d\n", sum_from(v, 3, 1), sum_when(v, 3, true), sum_some(v, 4) + sum_either(v, 4), seen);
+    return 0;
+}
+"#;
+
+/// Issue #316: a header's function is judged in every file that includes it.
+/// `main.c` comes first: with its `idx`, its `bool` and without `HALF` all six
+/// were candidates before the fix. In `varied.c` the first two start one item
+/// before what they are handed, the third reads half of n, and `saw` sets the
+/// flag. The last two reach n in each file in its own way.
+#[test]
+fn a_c_header_function_is_what_every_file_makes_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "varied",
+        &[
+            ("parts.h", VARIED_H),
+            ("varied.c", VARIED_C),
+            ("main.c", VARIED_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "varied.c",
+        &[
+            ("through_from", "매개변수 n을"),
+            ("through_when", "매개변수 n을"),
+            ("through_some", "매개변수 n을"),
+            ("until_seen", "매개변수 n을"),
+        ],
+        &["through_all", "through_either"],
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
