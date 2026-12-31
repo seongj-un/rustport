@@ -580,6 +580,99 @@ fn a_part_of_a_tree_asks_its_comparator_as_often_as_in_the_jdk() {
     }
 }
 
+/// What the comparator of a tree is asked by a collection that takes no
+/// element: adding walks a part of the tree, and `containsAll` of the empty
+/// ones asks only whether it is empty.
+#[test]
+fn a_collection_that_takes_nothing_looks_at_a_part_of_a_tree_as_in_the_jdk() {
+    let asked = Rc::new(RefCell::new(String::new()));
+    let log = asked.clone();
+    let by = Comparator::new(move |a: i32, b: i32| {
+        log.borrow_mut().push_str(&format!("{a}:{b} "));
+        Ok(a - b)
+    });
+    let (s, m) = (TreeSet::with_comparator(&by), TreeMap::with_comparator(&by));
+    for i in [1, 3, 5, 7, 9] {
+        s.add(i);
+        m.put(i, -i);
+    }
+    let parts = [
+        s.sub_set(&3, &8).or_throw(),
+        s.sub_set_between(&5, false, &6, false).or_throw(),
+    ];
+    let maps = [
+        m.sub_map(&3, &8).or_throw(),
+        m.sub_map_between(&5, false, &6, false).or_throw(),
+    ];
+    let of = HashMap::from(&Map::of([(1, 1)]));
+    let (list, set) = (collections::empty_list, collections::empty_set);
+    let (map, one) = (collections::empty_map::<i32, i32>, || {
+        collections::singleton_map(1, 1)
+    });
+    let seen = || collections::unmodifiable_map(&map());
+    let walked = ["3:3 3:8 8:3 8:7 8:9 ", "5:3 5:7 5:5 7:6 6:3 6:7 6:5 "];
+    let looked = ["3:3 3:8 3:8 ", "5:3 5:7 5:5 7:6 "];
+    for (i, (part, pairs)) in parts.iter().zip(&maps).enumerate() {
+        let put = |map: Map<i32, i32>| {
+            map.put_all(pairs);
+            false
+        };
+        let array = arrays::as_list(&Array::from(vec![1, 2]));
+        let adds: [&dyn Fn() -> bool; 12] = [
+            &|| of.key_set().add_all(part),
+            &|| of.values().add_all(part),
+            &|| list().add_all(part),
+            &|| list().add_all_at(0, part).or_throw(),
+            &|| collections::n_copies(2, 1).or_throw().add_all(part),
+            &|| {
+                collections::singleton_list(1)
+                    .add_all_at(1, part)
+                    .or_throw()
+            },
+            &|| set().add_all(part),
+            &|| collections::singleton(1).add_all(part),
+            &|| array.add_all(part),
+            &|| array.add_all_at(0, part).or_throw(),
+            &|| put(map()),
+            &|| put(one()),
+        ];
+        let looks: [&dyn Fn() -> bool; 10] = [
+            &|| set().contains_all(part),
+            &|| list().contains_all(part),
+            &|| collections::unmodifiable_set(&set()).contains_all(part),
+            &|| collections::unmodifiable_collection(&set()).contains_all(part),
+            &|| collections::unmodifiable_list(&list()).contains_all(part),
+            &|| map().key_set().contains_all(part),
+            &|| map().values().contains_all(part),
+            &|| seen().key_set().contains_all(part),
+            &|| seen().values().contains_all(part),
+            &|| map().equals(pairs),
+        ];
+        let told = |step: &dyn Fn() -> bool| {
+            s.add(100);
+            s.remove(&100);
+            m.put(100, 0);
+            m.remove(&100);
+            asked.borrow_mut().clear();
+            let got = attempt(|| Ok(step()));
+            let got = got.map_or_else(|e| e.class_name().to_string(), |x| x.to_string());
+            format!("{got} {}", asked.borrow())
+        };
+        let refused = ["java.lang.UnsupportedOperationException", "false"][i];
+        for (k, add) in adds.iter().enumerate() {
+            assert_eq!(told(add), format!("{refused} {}", walked[i]), "{i} {k}");
+        }
+        for (k, look) in looks.iter().enumerate() {
+            assert_eq!(told(look), format!("{} {}", i == 1, looked[i]), "{i} {k}");
+        }
+        let one_by_one = told(&|| Set::of([]).contains_all(part));
+        assert_eq!(one_by_one, format!("{} {}", i == 1, walked[i]));
+    }
+    let both = [walked[1], looked[1]].concat();
+    asked.borrow_mut().clear();
+    assert!(set().equals(&parts[1]) && *asked.borrow() == both);
+}
+
 /// `part.addAll(..)` with a comparator that throws after so many calls.
 #[test]
 fn a_part_of_a_tree_is_filled_until_its_comparator_throws() {

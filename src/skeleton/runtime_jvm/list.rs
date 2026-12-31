@@ -44,10 +44,12 @@ pub(super) trait ListOps<T: Object>: CollectionOps<T> {
 
     fn insert_all(&self, index: i32, other: &Collection<T>) -> Result<bool, Throwable> {
         check_position(index, self.size())?;
+        let mut changed = false;
         for (at, x) in (index..).zip(other) {
             self.insert(at, x)?;
+            changed = true;
         }
-        Ok(!other.is_empty())
+        Ok(changed)
     }
 
     fn take(&self, _index: i32) -> Result<T, Throwable> {

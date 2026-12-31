@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use super::collection::add_none;
 use super::entry::{Pair, SetValue};
 use super::exceptions::{null_pointer, unsupported_operation};
 use super::fixed_list::Fixed;
@@ -107,6 +108,11 @@ impl<K: Object, V: Object> MapOps<K, V> for FixedMap<K, V> {
         }
     }
 
+    /// The empty map asks only whether the other is empty.
+    fn own_equals(&self, other: &Map<K, V>) -> Option<bool> {
+        (self.made_by == Fixed::Empty).then(|| other.is_empty())
+    }
+
     fn view_class(&self, view: View) -> &'static str {
         match view {
             View::Keys => "java.util.AbstractMap$1",
@@ -166,9 +172,10 @@ impl<K: Object, V: Object> MapOps<K, V> for FixedMap<K, V> {
     }
 
     fn put_all(&self, other: &Map<K, V>) {
-        if self.made_by == Fixed::Of || !other.is_empty() {
+        if self.made_by == Fixed::Of {
             unsupported_operation();
         }
+        add_none(&other.entry_set().into());
     }
 
     fn replace(&self, _key: K, _value: V) -> Option<V> {

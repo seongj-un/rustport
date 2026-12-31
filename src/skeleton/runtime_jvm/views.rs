@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::collection::{Action, CollectionOps, Sort, Test, remove_one, remove_where};
+use super::collection::{Action, CollectionOps, Sort, Test, add_none, remove_one, remove_where};
 use super::entry::Pair;
 use super::exceptions::unsupported_operation;
 use super::map::{MapOps, Refusal, View};
@@ -125,6 +125,10 @@ impl<K: Object, V: Object, T: Object> CollectionOps<T> for MapView<K, V, T> {
         (self.told_by)(&self.map)
     }
 
+    fn is_empty_one(&self) -> bool {
+        self.view != View::Entries && self.told_by().is_some_and(|of| of.0.is_empty_one())
+    }
+
     fn equals_all(&self) -> bool {
         self.view == View::Keys || self.map.viewed().is_none()
     }
@@ -157,10 +161,7 @@ impl<K: Object, V: Object, T: Object> CollectionOps<T> for MapView<K, V, T> {
 
     fn add_all(self: Rc<Self>, other: &Collection<T>) -> bool {
         self.check();
-        if !other.is_empty() {
-            unsupported_operation();
-        }
-        false
+        add_none(other)
     }
 
     fn remove(self: Rc<Self>, x: &T) -> bool {

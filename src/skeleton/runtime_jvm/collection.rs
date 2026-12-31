@@ -88,6 +88,12 @@ pub(super) trait CollectionOps<T: Object>: 'static {
         self.viewed()
     }
 
+    /// Whether this is an empty one of `Collections`, or an unmodifiable view
+    /// of one: its `containsAll` asks only whether the other is empty.
+    fn is_empty_one(&self) -> bool {
+        self.told_by().is_some_and(|of| of.0.is_empty_one())
+    }
+
     /// Whether `equals` is `false` where `contains` throws a
     /// `NullPointerException` or a `ClassCastException`.
     fn equals_all(&self) -> bool {
@@ -234,8 +240,11 @@ macro_rules! collection_handle {
 
             /// `c.containsAll(other)`.
             pub fn contains_all(&self, other: &impl super::ToCollection<T>) -> bool {
-                let mut others = other.to_collection().any_order();
-                others.all(|x| self.contains(&x))
+                let other = other.to_collection();
+                if self.0.is_empty_one() {
+                    return other.is_empty();
+                }
+                other.any_order().all(|x| self.contains(&x))
             }
 
             /// `c.add(x)`: whether it changed the collection.
@@ -528,6 +537,15 @@ impl<T: Object> Collection<T> {
             false => Box::new(self.into_iter()),
         }
     }
+}
+
+/// `addAll` of a collection whose `add` throws. It walks the other one, and
+/// that asks the comparator of a part of a tree more than `isEmpty` does.
+pub(super) fn add_none<T: Object>(other: &Collection<T>) -> bool {
+    if other.any_order().next().is_some() {
+        unsupported_operation();
+    }
+    false
 }
 
 pub(super) fn equal<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
