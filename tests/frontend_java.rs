@@ -2419,7 +2419,7 @@ fn a_file_for_each(classes: impl Iterator<Item = (String, String)>) -> Program {
     let mut files = vec![("Main.java".to_string(), main.to_string())];
     for (name, members) in classes {
         let text = format!(
-            "import java.util.*;\nimport java.util.function.*;\n\nclass {name} {{\n    {BOX}\n{members}}}\n"
+            "import java.util.*;\nimport java.util.function.*;\nimport java.util.stream.*;\n\nclass {name} {{\n    {BOX}\n{members}}}\n"
         );
         files.push((format!("{name}.java"), text));
     }
@@ -2623,6 +2623,41 @@ fn a_null_put_in_by_the_bound_of_a_type_parameter_is_in_what_a_raw_array_holds()
         shown(&field(&program, "InRawRead", "c").ty),
         "InRawRead.Box<String>"
     );
+}
+
+/// The array that a function gives to `toArray` is the one that is filled:
+/// each ends in a `NullPointerException` on a JDK.
+const MADE_FOR: &str = r#"InMade | static String none(int i) { return null; } | String[] c = {"x", "y"} | List.of(1, 2).stream().map(i -> none(i)).toArray(n -> c); | c[1]
+InMadeBlock | static String none(int i) { return null; } static String[] same(String[] all) { return all; } | String[] c = {"x", "y"} | List.of(1, 2).stream().map(i -> none(i)).toArray(n -> { return same(c); }); | c[1]
+InMadeBefore | static String none(int i) { return null; } | String[] c = {"x", "y"} | IntFunction<String[]> f = n -> c; List.of(1, 2).stream().map(i -> none(i)).toArray(f); | c[1]
+InMadeByClass | static String none(int i) { return null; } static class Give implements IntFunction<String[]> { String[] all = {"x", "y"}; public String[] apply(int n) { return all; } } | Give c = new Give() | List.of(1, 2).stream().map(i -> none(i)).toArray(c); | c.all[1]
+InMadeList |  | String[] c = {"x", "y", "z"} | List.of("a").toArray(n -> c); | c[1]
+InMadeLonger |  | List<String[]> c = new ArrayList<>() | c.add(Stream.of("a", "b").filter(s -> s.length() > 0).toArray(n -> new String[n + 1])); | c.get(0)[2]"#;
+
+#[test]
+fn a_null_put_in_the_array_that_a_function_gives_is_in_it() {
+    let made = ways(MADE_FOR);
+    assert_each_reads_a_null(&put_in_what_is_found_again(&made), &made);
+    // These make one that is as long as what goes in, and nothing else has it.
+    let program = read_files(&[(
+        "Main.java",
+        r#"import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    static String[] reference() { return Stream.of("a").toArray(String[]::new); }
+    static String[] lambda() { return Stream.of("a").toArray(n -> new String[n]); }
+    static String[] list() { return List.of("a").toArray(String[]::new); }
+    static String[] longer() { return List.of("a").toArray(n -> new String[n + 1]); }
+    public static void main(String[] args) { }
+}
+"#,
+    )]);
+    let result = |name: &str| header(&function(&program, "Main", name));
+    assert_eq!(result("reference()"), "() -> String[]");
+    assert_eq!(result("lambda()"), "() -> String[]");
+    assert_eq!(result("list()"), "() -> String[]");
+    assert_eq!(result("longer()"), "() -> String?[]");
 }
 
 /// An array that many methods get and many fill gives each value to each name
