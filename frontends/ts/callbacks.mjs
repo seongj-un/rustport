@@ -51,9 +51,9 @@ function covers(change, other) {
 
 /** What changes at each of some places: a change at one is a change at those
  * `follow(place)` gives, `{ place, path, fresh }` (`carried`), `path` the way
- * from there (undefined where the part is not known). A change is followed once from a
- * place, so a chain of variables is walked once, however many of them are
- * changed. */
+ * from there (undefined where the part is not known). A change is followed
+ * once from a place, so a chain of variables is walked once, however many of
+ * them are changed. */
 class Changes {
   constructor(follow, most) {
     this.follow = follow;
@@ -1229,11 +1229,12 @@ export function functionValues({
     const later = assignedLater().get(symbol) ?? [];
     return later.length === 1 ? later[0] : undefined;
   }
-  /** Those that give one of what is in their object, and those that give a list of
-   * the same. */
+  /** Those that give one of what is in their object, and those that give a
+   * list of the same. */
   const ONE_OF = new Set(["find", "findLast", "at", "get"]);
   const ALL_OF = new Set(["filter", "slice", "toSorted", "toReversed", "values", "sort", "reverse"]);
-  /** What a value at `path` of the call or the list `e` is a part of: `{ e, path }`. */
+  /** What a value at `path` of the call or the list `e` is a part of:
+   * `{ e, path }`. */
   function listOf(e, path) {
     e = bare(e);
     if (ts.isBinaryExpression(e) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(e.operatorToken.kind)) return { e: e.left, path };
@@ -1304,8 +1305,8 @@ export function functionValues({
    * function that is only called by its name there. */
   let given;
 
-  /** The parameter that what a value at `node`, in the unit `owner` declares, is a
-   * part of (`origin`) is or is in: `{ unit, index, name }`, of the unit or of a function
+  /** The parameter `origin` is, or is taken apart from: `{ unit, index, name }`.
+   * One of the unit `owner` declares, which `node` is in, or of a function
    * around `node` that is `given`. */
   function parameterOf(origin, node, owner) {
     let decl = origin?.valueDeclaration;
