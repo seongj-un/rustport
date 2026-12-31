@@ -10478,6 +10478,31 @@ first.value.write(\"a\");
 ",
             true,
         ),
+        // Without a declaration of its own: a tuple, a union, what a
+        // condition gives.
+        (
+            "type Nest<T> = [T, Nest<[T]>?];
+const first: Nest<Sink> = [new Memory(\"m\")];
+first[0].write(\"a\");
+",
+            true,
+        ),
+        (
+            "type Nest<T> = T | Nest<T[]>[];
+const first: Nest<number> = 1;
+const sink: Sink = new Memory(\"m\");
+sink.write(String(first));
+",
+            true,
+        ),
+        (
+            "type Nest<T> = T extends string ? never : [T, Nest<[T]>?];
+const first: Nest<number> = [1];
+const sink: Sink = new Memory(\"m\");
+sink.write(String(first[0]));
+",
+            true,
+        ),
         // One declaration written out ten times beside each other.
         (
             "const one = <T>(v: T) => ({ v });

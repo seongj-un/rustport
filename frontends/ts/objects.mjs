@@ -15,6 +15,9 @@ const READS_NO_FIELD = new Set(["isArray", "hasOwnProperty", "getOwnPropertyName
 /** How often `mentions` writes out one generic type with other arguments:
  * `interface Nest<T> { deeper?: Nest<Nest<T>> }` has no end. */
 const MOST_TIMES = 8;
+/** How many types `mentions` meets for one: `type Nest<T> = [T,
+ * Nest<[T]>?]` has no end either. The most seen in a program is 5,768. */
+const MOST_TYPES = 20_000;
 
 export function classObjects({
   ts, checker, sources, bare, targetSymbol, namedSymbol, unchangeable, assignedBy, mutating, runsAtOnce, isItem, isProjectFile,
@@ -98,6 +101,11 @@ export function classObjects({
       const own = interfaceOf(t);
       if (own) {
         found.add(own);
+        continue;
+      }
+      // What was met by then is still looked at, and not into.
+      if (seen.size + open.length > MOST_TYPES) {
+        cutShort.add(type);
         continue;
       }
       if (t.isUnionOrIntersection()) open.push(...t.types);
