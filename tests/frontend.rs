@@ -10238,6 +10238,42 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
     }
 }
 
+/// Issue #302: a reason names a member as the source does and shows only the
+/// beginning of a long name. JSON with half a character in it is refused as
+/// a whole, so such a name is in no reason and no list of properties.
+#[test]
+fn reasons_name_members_as_the_source_does() {
+    let long = "long".repeat(50);
+    let cut = &long[..120];
+    for (code, why) in [
+        (
+            "interface Bag extends Iterable<string> { size(): number }\nclass Items { *[Symbol.iterator]() { yield \"a\"; } size() { return 1; } }".to_string(),
+            "[Symbol.iterator]() that is no method of Items, main.ts:3".to_string(),
+        ),
+        (
+            format!("interface Bag {{ {long}(): number }}\nclass Items {{ {long} = () => 1; }}"),
+            format!("{cut}() that is no method of Items, main.ts:3"),
+        ),
+        (
+            "interface Bag { \"\\ud800\"(): number }\nclass Items { \"\\ud800\"() { return 1; } }".to_string(),
+            "a member name with half a character, main.ts:1".to_string(),
+        ),
+        (
+            "interface Bag { \"\\ud800\": string[]; size(): number }\nclass Items { \"\\ud800\" = [\"a\"]; size() { return 1; } }".to_string(),
+            "a member name with half a character, main.ts:1".to_string(),
+        ),
+    ] {
+        let more = match code.contains("string[]") {
+            true => "const { \"\\ud800\": rows } = bag;\nrows.push(\"b\");\n",
+            false => "",
+        };
+        let program = read_main(&format!("{code}\nconst bag: Bag = new Items();\n{more}"));
+        let objects = interface(&program, "Bag").objects.clone().expect(&code);
+        assert_eq!(objects.refused, Some(why), "{code}");
+        assert_eq!(objects.changed, Vec::<String>::new(), "{code}");
+    }
+}
+
 /// Issue #157: an object that one part of the program knows by one
 /// interface and another by a second would need both traits.
 #[test]

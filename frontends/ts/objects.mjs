@@ -6,6 +6,8 @@
 // interface's because an object of it goes where the interface is
 // expected, whether it says `implements` or not.
 
+import { shortened } from "./syntax.mjs";
+
 const AGAIN = "an object used again after it is handed over";
 const HELD = "an object something else holds";
 const OTHER_TYPE = "a value of another type";
@@ -746,6 +748,10 @@ export function classObjects({
 
   const isStatic = (m) => (ts.getModifiers(m) ?? []).some((x) => x.kind === ts.SyntaxKind.StaticKeyword);
 
+  /** A member as a reason shows it: to the checker `[Symbol.iterator]` is
+   * `__@iterator@21`. */
+  const shown = ({ name, valueDeclaration: decl }) => shortened(decl?.name ? plainName(decl.name) : name);
+
   /** Why objects of `cls` cannot be behind the trait of `own`. */
   function classRefusal(own, cls) {
     if (!isItem(cls) || cls.name === undefined) return "a class that is no item of its module";
@@ -753,12 +759,12 @@ export function classObjects({
     for (const { property, signature, changed } of own.members.values()) {
       const name = property.name;
       if (signature) {
-        if (!methodOf(cls, name)) return `${name}() that is no method of ${cls.name.text}`;
+        if (!methodOf(cls, name)) return `${shown(property)}() that is no method of ${shortened(cls.name.text)}`;
         continue;
       }
       const decl = checker.getPropertyOfType(checker.getDeclaredTypeOfSymbol(checker.getSymbolAtLocation(cls.name)), name)?.valueDeclaration;
       if (decl && ts.isGetAccessor(decl) && !changed && unchangeable(checker.getTypeAtLocation(decl))) continue;
-      if (!decl || !(ts.isPropertyDeclaration(decl) || ts.isParameter(decl))) return `${name} that is no field of ${cls.name.text}`;
+      if (!decl || !(ts.isPropertyDeclaration(decl) || ts.isParameter(decl))) return `${shown(property)} that is no field of ${shortened(cls.name.text)}`;
     }
     return undefined;
   }
@@ -777,6 +783,7 @@ export function classObjects({
     if (own.literal) return { node: own.literal, why: "an object literal of the same interface" };
     for (const { property, signature } of own.members.values()) {
       const node = property.valueDeclaration ?? own.node;
+      if (!property.name.isWellFormed()) return { node, why: "a member name with half a character" };
       const isMethod = (property.flags & ts.SymbolFlags.Method) !== 0;
       if (isMethod && (!signature || property.declarations.length > 1)) return { node, why: "a method with several signatures" };
       if (signature && property.flags & ts.SymbolFlags.Optional) return { node, why: "a method that may be missing" };
@@ -832,7 +839,8 @@ export function classObjects({
       const at = (node) => `${relOf(node.getSourceFile())}:${spanOf(node).line}`;
       return {
         methods: new Map(own.refused ? [] : members.filter((m) => m.signature).map((m) => [m.property.name, m.signature])),
-        changed: members.filter((m) => !m.signature && m.changed).map((m) => m.property.name),
+        // The JSON is refused as a whole where half a character is in it.
+        changed: members.filter((m) => !m.signature && m.changed && m.property.name.isWellFormed()).map((m) => m.property.name),
         classes: [...own.classes.keys()].filter((cls) => isItem(cls) && cls.name)
           .map((cls) => ({ name: cls.name.text, file: relOf(cls.getSourceFile()) })),
         refused: own.refused && { node: own.refused.node, why: own.refused.why, place: `${own.refused.why}, ${at(own.refused.node)}` },
