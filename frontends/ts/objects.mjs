@@ -272,6 +272,40 @@ export function classObjects({
     return ts.isPropertyAccessExpression(f) ? f.name.text : ts.isIdentifier(f) ? f.text : undefined;
   };
 
+  const typeIn = (type, name, at) => {
+    const property = checker.getPropertyOfType(type, name);
+    return property ? checker.getTypeOfSymbolAtLocation(property, at) : type.getStringIndexType();
+  };
+
+  /** What `Object.assign(all, ..)` puts the parts of `given` in: the library
+   * asks for a value of any type. */
+  function assignedTo(given) {
+    const { node, parent } = placeOf(given);
+    if (!ts.isCallExpression(parent) || parent.arguments.indexOf(node) < 1 || libraryName(bare(parent.expression)) !== "assign") return undefined;
+    return checker.getTypeAtLocation(parent.arguments[0]);
+  }
+
+  /** The type `e` is given to: of `b` in `Object.assign(all, { b })` that of
+   * `all.b`. */
+  function wantedOf(e) {
+    const { node, parent: p } = placeOf(e);
+    const isValue = (ts.isPropertyAssignment(p) && p.initializer === node) || ts.isShorthandPropertyAssignment(p);
+    const into = isValue ? assignedTo(p.parent) : undefined;
+    return (into && typeIn(into, plainName(p.name), e)) ?? checker.getContextualType(e);
+  }
+
+  /** `Object.assign(all, more)`, and `{ ...more }` there: what is in `more`
+   * goes on. */
+  function lookAssigned(e, type) {
+    const { parent } = placeOf(e);
+    const into = assignedTo(ts.isSpreadAssignment(parent) ? parent.parent : e);
+    if (into === undefined) return;
+    for (const property of checker.getPropertiesOfType(type)) {
+      if (!(property.flags & ts.SymbolFlags.Method)) flow(e, checker.getTypeOfSymbolAtLocation(property, e), typeIn(into, property.name, e));
+    }
+    flow(e, type.getStringIndexType(), into.getStringIndexType());
+  }
+
   /** Whether all that is in the value `e` may be read there: it is given as
    * `any` (`JSON.stringify(sinks)`, `const all: any = { sinks }`). */
   function givenWhole(e, wanted) {
@@ -331,7 +365,7 @@ export function classObjects({
     }
     // Of `await open()` the value that is waited for goes on (issue #269).
     if (givesOn(e) || ts.isAwaitExpression(placeOf(e).parent)) return;
-    let wanted = checker.getContextualType(e);
+    let wanted = wantedOf(e);
     const waits = isPromise(wanted);
     wanted = settled(wanted);
     // The names of `const { lines } = sink` ask for no type.
@@ -350,6 +384,7 @@ export function classObjects({
     // `return open()` gives what `open` promises, in an `async` function and
     // in one that gives the promise on.
     if (target || waits) type = settled(type);
+    lookAssigned(e, type);
     const narrowed = narrowedFrom(e, type);
     if (narrowed) refuse(narrowed, e, OTHER_USE);
     if (target) {

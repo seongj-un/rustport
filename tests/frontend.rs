@@ -9856,6 +9856,24 @@ console.log(logger.size(), pass(strict), n);
     assert_eq!(in_order, ["shared", "logger"]);
 }
 
+/// Issue #302: an object is one of the interface's too where no value of the
+/// interface's type is written.
+#[test]
+fn classes_are_known_where_no_place_names_the_interface() {
+    for code in [
+        "Object.assign(all, { m: new Memory(\"m\") });",
+        "class Deps { sink?: Sink; constructor() { Object.assign(this, { sink: new Memory(\"m\") }); } }\nnew Deps();",
+    ] {
+        let program = read_main(&format!(
+            "{SINKS}const all: Record<string, Sink> = {{ s: new Strict() }};\n{code}\n"
+        ));
+        let objects = interface(&program, "Sink").objects.clone().expect(code);
+        let classes: Vec<&str> = objects.classes.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(classes, ["Strict", "Memory"], "{code}");
+        assert_eq!(objects.refused, None, "{code}");
+    }
+}
+
 /// Issue #157: `&mut dyn Sink` borrows the object for the whole call. A
 /// function that runs other code of the program, which may reach the same
 /// object, takes an `Rc` instead; where one of its calls has no more than a
@@ -10201,6 +10219,23 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
         (
             "async function open(): Promise<Sink> { return new Memory(\"m\"); }\nfunction pass(): Promise<any> { return open(); }\nasync function main() { await pass(); }\nmain();",
             Some((2, USE)),
+        ),
+        // Put in by `Object.assign`.
+        (
+            "const all: Record<string, Sink> = {};\nconst m = new Memory(\"m\");\nObject.assign(all, { m });\nm.write(\"a\");",
+            Some((3, AGAIN)),
+        ),
+        (
+            "const all: Record<string, Sink> = { s: new Strict() };\nconst more = { m: new Memory(\"m\") };\nObject.assign(all, more);",
+            Some((3, OTHER)),
+        ),
+        (
+            "const all: Record<string, Sink> = { s: new Strict() };\nconst more: Record<string, Memory> = { m: new Memory(\"m\") };\nObject.assign(all, { ...more });",
+            Some((3, OTHER)),
+        ),
+        (
+            "const all: Record<string, Sink> = { s: new Strict() };\nObject.assign(all, { m: new Memory(\"m\") }, all, { n: all[\"m\"] });\nconsole.log(Object.assign({ n: 1 }, { n: 2 }).n);",
+            None,
         ),
         // Classes and interfaces no trait is written for.
         (
