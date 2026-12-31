@@ -2069,8 +2069,7 @@ fn what_a_forged_recording_says_of_itself_reaches_the_screen_escaped() {
 /// conditions ([`replay_recorded`], which the accepted fills above and
 /// below also put their scripted recordings through). A replay finds an
 /// answer only under the exact prompt, so this holds the prompts of
-/// those conversions in place too. Until a recording is committed there
-/// is none to replay: the test says so and passes.
+/// those conversions in place too.
 #[test]
 fn every_recorded_partial_conversion_replays_and_is_accepted() {
     let _serial = serial();
