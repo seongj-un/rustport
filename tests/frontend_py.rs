@@ -3099,6 +3099,177 @@ fn a_class_attribute_that_a_method_gives_the_object_is_a_field() {
     );
 }
 
+/// Issue #409: Python keeps `self.__size` as `_Shop__size`, and the record
+/// had no `__size`: a private field without a hint had no type. An object
+/// has a `__size` of each class that sets one, here with three types, and
+/// each is under the class that spells it: `_Shop` drops the underscores of
+/// its name, `__` has none to give, and `__kind__` is no private name.
+#[test]
+fn a_private_field_is_seen_in_the_class_that_spells_it() {
+    let files = [
+        (
+            "base.py",
+            "class _Shop:
+    def __init__(self, size):
+        self.__size = size
+        self.__kind__ = \"shop\"
+        self._Shop__plain = 1
+
+    def size(self):
+        return self.__size
+
+
+class __:
+    def __init__(self):
+        self.__size = None
+",
+        ),
+        (
+            "main.py",
+            "import sys
+
+from base import _Shop, __
+
+
+class Market(_Shop):
+    def __init__(self, size, name):
+        super().__init__(size)
+        self.__size = name
+
+    class Stall:
+        def __init__(self):
+            self.__size = [0.5]
+
+        def first(self):
+            return self.__size[0]
+
+    def both(self):
+        return self.size(), self.__size
+
+
+class Street(Market):
+    def rename(self):
+        self.__size = True
+
+
+market = Market(3, \"m\")
+setattr(market, \"_Market__\" + sys.argv[1], 1)
+street = Street(4, \"s\")
+street.rename()
+stall = Market.Stall()
+
+
+def show(market, street, stall, odd):
+    print(market.both(), street.both(), stall.first(), sorted(vars(street)), len(vars(odd)))
+
+
+show(market, street, stall, __())
+",
+        ),
+    ];
+    let input = read_sample(&files, "[\"from_data\"]");
+    assert_eq!(
+        input.observed.unwrap().json["classes"],
+        serde_json::json!({
+            "base.py:_Shop": {"__size": ["int"]},
+            "base.py:__": {"__size": ["None"]},
+            "main.py:Market": {
+                "__kind__": ["str"],
+                "_Shop__plain": ["int"],
+                "__size": ["str"],
+            },
+            "main.py:Market.Stall": {"__size": ["list[float]"]},
+            "main.py:Street": {
+                "__kind__": ["str"],
+                "_Shop__plain": ["int"],
+                "__size": ["bool"],
+            },
+        })
+    );
+    let size = |file: &str, name: &str| {
+        let fields = &class(&input.program, file, name).fields;
+        (fields.iter().find(|f| f.name == "__size")).map(|f| f.ty.clone())
+    };
+    assert_eq!(size("base.py", "_Shop"), Some(Type::Int));
+    assert_eq!(size("main.py", "Market"), Some(Type::String));
+}
+
+/// Issue #409 with #398 and #388: `__code` of an exception and of the one
+/// below it are two fields, also where one is the value of the class. The
+/// struct below has no place for both, and the prompt says so.
+#[test]
+fn a_private_value_of_a_class_is_not_that_of_the_class_above() {
+    let source = "class ApiError(Exception):
+    __code = 500
+
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        if code is not None:
+            self.__code = code
+
+    def code(self):
+        return self.__code
+
+
+class Bad(ApiError):
+    __code = \"bad\"
+
+    def own(self):
+        return self.__code
+
+
+class Worse(ApiError):
+    def __init__(self, message, codes):
+        super().__init__(message, 422)
+        self.__code = codes
+
+    def own(self):
+        return self.__code
+
+
+for error in (ApiError(\"a\"), Bad(\"b\", 422), Worse(\"c\", [1])):
+    print(error, error.code(), error.own() if isinstance(error, (Bad, Worse)) else None)
+";
+    let input = read_sample(&[("main.py", source)], "[]");
+    let own = |ty: Type, of_class: bool, first: Option<&str>| {
+        (
+            "__code".to_string(),
+            ty,
+            of_class,
+            first.map(str::to_string),
+        )
+    };
+    assert_eq!(
+        fields_of(&input.program, "ApiError"),
+        [own(Type::Int, false, Some("500"))]
+    );
+    assert_eq!(
+        fields_of(&input.program, "Bad"),
+        [own(Type::String, true, Some("'bad'"))]
+    );
+    let list = Type::Array {
+        element: Box::new(Type::Int),
+    };
+    assert_eq!(fields_of(&input.program, "Worse"), [own(list, false, None)]);
+    let skeleton = rustport::skeleton::generate(&input.program, "app");
+    let code = &skeleton.modules[0].header;
+    for expect in [
+        "pub struct ApiError {\n    pub message: String,\n    #[serde(rename = \"__code\")]\n    pub code: i64,\n}",
+        "pub struct Bad {\n    pub message: String,\n    #[serde(rename = \"__code\")]\n    pub code: i64,\n}",
+        "    pub const CODE: &'static str = \"bad\";\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    // `Bad` has the `__code` of `ApiError`, which its own does not hide.
+    let body = skeleton
+        .slot("main_py::Bad::new")
+        .unwrap()
+        .rule_body
+        .clone();
+    let body = body.expect("the rules write it");
+    assert!(body.contains("        code: base.code,\n"), "{body}");
+}
+
 /// The fields of class `name` of `main.py`: (name, type, whether it is the
 /// class's alone, first value).
 fn fields_of(program: &Program, name: &str) -> Vec<(String, Type, bool, Option<String>)> {

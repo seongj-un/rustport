@@ -729,7 +729,7 @@ pub(super) fn values_said_again<'a>(line: &[&'a ir::Class]) -> Vec<(&'a str, &'a
 fn of_one_class(class: &ir::Class, field: &ir::ClassField, python: bool) -> bool {
     field.private
         && match python {
-            true => field.name.starts_with("__"),
+            true => field.name.starts_with("__") && !field.name.ends_with("__"),
             false => (class.snippet.source).contains(&format!("#{}", field.name)),
         }
 }
@@ -2402,7 +2402,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             for field in &by.fields {
                 let place = places.get(field.name.as_str()).copied();
                 if field.is_static || !set && field.initializer.is_none() {
-                    if let Some(place) = place {
+                    if let Some(place) = place
+                        && !of_one_class(by, field, self.python)
+                    {
                         given[place].hidden = true;
                     }
                     continue;

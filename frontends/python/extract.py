@@ -9608,7 +9608,8 @@ def seen_below(program, observed):
     only `NotFound(AppError)`, never `AppError`, and `observe.py` records an
     object by its own class, so the type of the `code` that `AppError` sets
     was not known (issue #388). A name that a class sets itself is its own
-    and goes no further up."""
+    and goes no further up, nor does a private one (`self.__x`), which the
+    record has under the class that spells it."""
     below = {}
     classes = program.classes.items()
     for (rel, name), item in sorted(classes, key=lambda entry: -len(entry[1]["error_chain"])):
@@ -9620,7 +9621,7 @@ def seen_below(program, observed):
         own = {field["name"] for field in item["fields"] if not field["is_static"]}
         up = below.setdefault(above, {})
         for seen in (observed.classes.get(f"{rel}:{name}", {}), below.get((rel, name), {})):
-            for attr in seen.keys() - own:
+            for attr in (attr for attr in seen.keys() - own if not is_private(attr)):
                 up[attr] = sorted({*up.get(attr, []), *seen[attr]})
     return below
 

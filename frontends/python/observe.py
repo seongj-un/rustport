@@ -10,8 +10,9 @@ arguments, return values and yielded values, and the attribute types of
 instances of classes defined under <src>. Values are never recorded:
 neither strings nor numbers nor dictionary keys, and an attribute name only
 when the file of the class, or of a class under <src> that it extends,
-spells it as an identifier. At exit the record is written as JSON to
-<record>, a file name in the starting working folder.
+spells it as an identifier. `self.__x` is `__x` in the record of the class
+that spells it. At exit the record is written as JSON to <record>, a file
+name in the starting working folder.
 """
 
 import atexit
@@ -55,6 +56,7 @@ IDENTIFIER = re.compile("[0-9A-Za-z_\x80-\U0010ffff]+")
 # a `__getattribute__` that a metaclass of the program has.
 MRO = type.__dict__["__mro__"].__get__
 CLASS_DICT = type.__dict__["__dict__"].__get__
+QUALNAME = type.__dict__["__qualname__"].__get__
 
 
 class Recorder:
@@ -163,32 +165,51 @@ class Recorder:
             attrs = dict(zip(names, tuple.__iter__(value)))
         if not isinstance(attrs, dict):
             return
-        spelled = self.spelled(cls, rel)
-        record = self.classes.setdefault(key, {})
+        spelled, private = self.spelled(cls, rel)
+        self.classes.setdefault(key, {})
         for attr, item in list(attrs.items()):
+            if not isinstance(attr, str) or not attr.isidentifier():
+                continue
             # Only names the project spells for this class: an attribute
             # whose name came from data would put that data in the record.
-            if not isinstance(attr, str) or not attr.isidentifier() or not any(attr in names for names in spelled):
-                continue
-            add(record.setdefault(attr, []), self.name(item, depth + 1))
+            places = [(key, attr)] if any(attr in names for names in spelled) else []
+            for prefix, owner, names in private:
+                # `__x__` is no private name, and has no prefix.
+                own = attr[len(prefix) - 2:]
+                if attr.startswith(prefix) and not own.endswith("__") and own in names:
+                    places.append((owner, own))
+            shown = self.name(item, depth + 1) if places else None
+            for owner, name in places:
+                add(self.classes.setdefault(owner, {}).setdefault(name, []), shown)
 
     def spelled(self, cls, rel):
         """The identifiers of the file `rel` of `cls` and of those of the
         project's classes it extends, a set for each file: the `self.code =
-        code` of a parent may be in another file (issue #402). Looked up
-        once for a class."""
+        code` of a parent may be in another file (issue #402). And what
+        Python writes before the private names of each of these classes
+        (`_Shop__` for `self.__x` in class `Shop` or `_Shop`), with the key
+        of the class and the identifiers of its file: an object has a `__x`
+        of each class that sets one (issue #409). Looked up once for a
+        class."""
         # By its id, checked: a metaclass may have a `__hash__` of its own,
         # and a class that is kept here would live longer than it does.
         known = self.spellings.get(id(cls))
         if known is not None and known[0]() is cls:
             return known[1]
-        modules = [CLASS_DICT(above).get("__module__") for above in MRO(cls) or ()]
-        # A class can be made without a module name, or with another value.
-        modules = dict.fromkeys(name for name in modules if type(name) is str)
-        files = dict.fromkeys([rel, *filter(None, map(self.module_file, modules))])
-        spelled = [self.identifiers_of(file) for file in files]
-        self.spellings[id(cls)] = (weakref.ref(cls), spelled)
-        return spelled
+        files, private = {rel: None}, []
+        for above in MRO(cls) or ():
+            module = CLASS_DICT(above).get("__module__")
+            # A class can be made without a module name, or with another value.
+            file = self.module_file(module) if type(module) is str else None
+            if file is None:
+                continue
+            files[file] = None
+            qualname = QUALNAME(above)
+            if name := qualname.split(".")[-1].lstrip("_"):
+                private.append((f"_{name}__", f"{file}:{qualname}", self.identifiers_of(file)))
+        found = [self.identifiers_of(file) for file in files], private
+        self.spellings[id(cls)] = (weakref.ref(cls), found)
+        return found
 
     def identifiers_of(self, rel):
         if rel not in self.identifiers:
