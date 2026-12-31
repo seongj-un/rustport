@@ -298,8 +298,16 @@ final class Shapes {
             if (stood == null || Env.isAround(env, above.asElement())) {
                 graph.edge(arg.node(), nulls(above.asElement()), Graph.NULL);
             }
-            fitsAll(arg, boundsOf(above.asElement()), env);
+            if (isRaw(arg)) {
+                boundsOf(above.asElement()).forEach(b -> fits(arg, b, env));
+            } else {
+                fitsAll(arg, boundsOf(above.asElement()), env);
+            }
             return;
+        }
+        if (bound.args().length > 0 && isRaw(arg)) {
+            // B extends Box<String>, given a new Box[] {c}: what the bound says of a Box is of every one that is put in there.
+            places.isAlso(arg, inside(bound, env));
         }
         Shape above = bound.args().length == 0 || element(bound) == null ? null : asSuper(arg, element(bound));
         if (above == null) {
@@ -315,6 +323,11 @@ final class Shapes {
                 unify(wanted, above.args()[i]);
             }
         }
+    }
+
+    /** A {@code Box} without the arguments it has. */
+    private boolean isRaw(Shape shape) {
+        return core(shape.type()) instanceof DeclaredType type && arguments(type).isEmpty() && !parameters((TypeElement) type.asElement()).isEmpty();
     }
 
     /** {@code T extends Object & List<String>}: what stands for T may have the type of one of them, but U is all of them. */

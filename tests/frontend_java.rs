@@ -2598,6 +2598,33 @@ fn a_null_put_in_what_a_class_names_above_it_is_in_the_class() {
     assert_each_reads_a_null(&put_in_what_is_found_again(&ways), &ways);
 }
 
+/// A `new Box[] {c}` says nothing of what its boxes hold: where it is given
+/// as a `B[]`, the bound of `B` does.
+const GIVEN_RAW: &str = r#"InRaw | static <B extends Box<String>> void put(B[] b) { b[0].set(null); } | Box<String> c = new Box<>("x") | put(new Box[] {c}); | c.get()
+InRawTwice | static <A extends Box<String>, B extends A> void put(B[] b) { b[0].set(null); } | Box<String> c = new Box<>("x") | put(new Box[] {c}); | c.get()
+InRawGiven | static <T, B extends Box<T>> void put(B[] b, T t) { b[0].set(t); } | Box<String> c = new Box<>("x") | put(new Box[] {c}, null); | c.get()
+InRawBelow | static class Low<T> extends Box<T> { Low(T v) { super(v); } } static <B extends Box<String>> void put(B[] b) { b[0].set(null); } | Low<String> c = new Low<>("x") | put(new Low[] {c}); | c.get()
+InRawVarargs | static <B extends Box<String>> void put(B... b) { b[0].set(null); } | Box<String> c = new Box<>("x") | put(new Box[] {c}); | c.get()
+InRawListed | static <B extends Box<String>> void put(List<B[]> b) { b.get(0)[0].set(null); } | Box<String> c = new Box<>("x") | put(List.of(new Box[] {c}, new Box[] {c})); | c.get()"#;
+
+/// Each ends in a `NullPointerException` on a JDK. Where the method only reads,
+/// there is no null.
+#[test]
+fn a_null_put_in_by_the_bound_of_a_type_parameter_is_in_what_a_raw_array_holds() {
+    let given = ways(GIVEN_RAW);
+    assert_each_reads_a_null(&put_in_what_is_found_again(&given), &given);
+    let none = ways(
+        "InRawRead | static <B extends Box<String>> int size(B[] b) { return b[0].v.length(); } | Box<String> c = new Box<>(\"x\") | size(new Box[] {c}); | c.get()",
+    );
+    let program = put_in_what_is_found_again(&none);
+    let read = function(&program, "InRawRead", "read()");
+    assert_eq!(facts(&read).traps, [""; 0]);
+    assert_eq!(
+        shown(&field(&program, "InRawRead", "c").ty),
+        "InRawRead.Box<String>"
+    );
+}
+
 /// An array that many methods get and many fill gives each value to each name
 /// once; where no two types are the same, that has an end.
 #[test]
