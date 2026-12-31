@@ -283,9 +283,9 @@ func (a *apart) made(t *types.TypeName, stack []ast.Node, info *types.Info) {
 // a value of a shared interface; nil when it is not known.
 func (a *apart) goesTo(stack []ast.Node, info *types.Info) *types.Var {
 	cur := stack[len(stack)-1].(ast.Expr)
-	seen := func(to types.Type) bool { // put reads what is done with it there
-		return to != nil && (!types.IsInterface(to) || a.x.isShared(to))
-	}
+	// put reads what is done with it there. From a place of its own type
+	// (`var help = &helpCmd{}`) it goes anywhere unseen.
+	seen := func(to types.Type) bool { return to != nil && a.has(to) }
 	for i := len(stack) - 2; i >= 0; i-- {
 		switch at := stack[i].(type) {
 		case *ast.ParenExpr:

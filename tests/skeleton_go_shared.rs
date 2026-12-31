@@ -1288,8 +1288,37 @@ var _ Command = (*addCmd)(nil)
             PRINT,
             "c := remoteCmd{}; root.Add(\"remote\", c); remote.Add(\"add\", addCmd{})".to_string(),
         ),
+        // Nor one that a package variable or a field of its own type has.
+        (
+            true,
+            "ONE",
+            PRINT,
+            "root.Add(\"remote\", one); remote.Add(\"add\", addCmd{}); remote.Add(\"self\", one)"
+                .to_string(),
+        ),
+        (
+            true,
+            "FIELD",
+            PRINT,
+            "root.Add(\"remote\", app.one); remote.Add(\"add\", addCmd{}); remote.Add(\"self\", app.one)"
+                .to_string(),
+        ),
+        // One of the shared interface is put somewhere where it is read.
+        (
+            true,
+            "SHARED",
+            PRINT,
+            "root.Add(\"remote\", one); remote.Add(\"add\", addCmd{}); remote.Add(\"self\", one)"
+                .to_string(),
+        ),
     ];
     for (stops, vars, add, setup) in cases {
+        let vars = match vars {
+            "ONE" => format!("{EMPTY}var one = &remoteCmd{{}}\n"),
+            "FIELD" => format!("{EMPTY}var app = struct{{ one *remoteCmd }}{{&remoteCmd{{}}}}\n"),
+            "SHARED" => format!("{EMPTY}var one Command = &remoteCmd{{}}\n"),
+            vars => vars.to_string(),
+        };
         let text = format!(
             "{}{vars}\nfunc main() {{\n\t{setup}\n\troot.Dispatch(os.Args[1:])\n}}\n",
             GROUPS.replace("ADD", add)
