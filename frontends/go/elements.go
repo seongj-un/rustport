@@ -53,9 +53,13 @@ func (s *sameParts) putTwice(v *types.Var) bool {
 	// in are the variables whose places are in an element of v: all of
 	// them, or (false) only the ones they point at (`g := groups["x"]`).
 	in := map[*types.Var]bool{}
-	var todo []*types.Var
+	var order, todo []*types.Var
 	add := func(v *types.Var, all bool) {
-		if had, ok := in[v]; !ok || all && !had {
+		had, ok := in[v]
+		if !ok {
+			order = append(order, v)
+		}
+		if !ok || all && !had {
 			in[v] = all
 			todo = append(todo, v)
 		}
@@ -76,9 +80,9 @@ func (s *sameParts) putTwice(v *types.Var) bool {
 		}
 	}
 	had := map[string]bool{}
-	for to, all := range in {
+	for _, to := range order {
 		for _, p := range s.puts[to] {
-			if !all && !p.behind {
+			if !in[to] && !p.behind {
 				continue
 			}
 			keys := s.keysOf(p.src)
