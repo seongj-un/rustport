@@ -549,6 +549,7 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
 ## 상한
 
 - 변환 한 번의 LLM 호출: 40회. 닿으면 멈추고 보고서에 남깁니다.
+  - 채울 것이 있는 모듈마다 요청이 하나 이상이므로, 그런 모듈이 상한보다 많으면 첫 호출 전에 그 수와 상한을 적고 멈춥니다(issue #416, 모든 언어). 종료 코드는 1이고, 폴더에는 뼈대와 보고서가 남습니다. 규칙이 모두 쓴 모듈은 묻지 않으므로 세지 않고, 함수가 없어도 모델이 정할 타입이 있는 C 헤더는 셉니다. 모듈 수가 상한과 같거나 적으면 진행하고, 다시 묻다가 상한에 닿으면 위처럼 멈춥니다. `--skeleton-only`는 묻지 않으므로 멈추지 않습니다.
 - 함수 하나의 컴파일 오류 재시도: 3회. 케이스 수정이 그 함수를 다시 쓰면 라운드마다 다시 3회입니다(함수 하나에 최대 12회). 비교 실패 수정 라운드: 3회.
 - 사용 한도 오류(429)나 다른 모델 호출 실패가 나면 다시 시도하지 않고 바로 멈춥니다. 봇들이 같은 구독 한도를 쓰기 때문입니다.
   - 사용 한도 오류인지는 `claude`가 한 말에서만 읽습니다(issue #185). `claude`가 낸 오류 결과와, 결과 없이 오류로 끝났을 때의 표준 오류가 그것입니다. 거기에 `rate limit`, `rate_limit`, `usage limit`, `too many requests`가 있거나(대소문자 무시), `429`가 영문자나 숫자에 붙지 않고 따로 있으면 사용 한도 오류로 적습니다. `1,429`나 `0.429`처럼 `.`이나 `,`로 다른 숫자에 이어진 것은 따로 있는 것이 아닙니다.
@@ -615,7 +616,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `generic-tuples-py`: 제네릭 `NamedTuple`. `json.dumps`는 매개변수가 없을 때와 같이 목록을 씁니다.
   - `tuple-bases`: Python의 `namedtuple(..)`과 `NamedTuple(..)` 호출을 상속한 클래스, 규칙이 알 수 없는 상위 클래스.
   - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
-- 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
+- 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`). 채울 모듈 40개는 진행하고 41개는 호출 0회로 멈추는 것(`tests/convert.rs`).
 - 유니언의 판별 값: `tests/fixtures/convert/tags`를 가짜 백엔드로 변환해, 변형 이름이 겹치는 값(`+`, `-`, `*`와 `a`, `A`)을 원본과 똑같이 출력하는지 케이스로 확인합니다(`tests/convert.rs`).
 - 비동기 코드: `tests/fixtures/convert/async-tasks`(파일을 읽고 고쳐 쓰며 마지막 `main()`의 오류를 잡음)와 `async-fails`(잡지 않은 오류로 종료 코드 1)를 손으로 채운 답과 가짜 백엔드로 변환해, Node로 기록한 케이스와 비교합니다(`tests/convert.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).

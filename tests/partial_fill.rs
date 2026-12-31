@@ -1437,6 +1437,50 @@ fn a_core_that_reads_a_constant_of_another_module_is_accepted() {
     assert_eq!(report["not_asked"], serde_json::json!(["consts::unused"]));
 }
 
+/// Issue #416: more modules to fill than calls stop the fill before the
+/// first request, with the skeleton left and a report. (The constant the
+/// function reads is in a module of its own; as many calls as modules
+/// are enough, as the test above shows.)
+#[test]
+fn more_modules_to_fill_than_calls_stop_the_fill_before_the_first_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = rates_project(dir.path());
+    let table = "pub fn rates() -> IndexMap<String, i64> {\n    (0..5_i64).map(|i| (i.to_string(), i * 2)).collect()\n}\n";
+    for (max_calls, sent) in [(1, 0), (2, 2)] {
+        let run = fill_of(
+            "calc.py:rate",
+            &project,
+            &dir.path().join(format!("out-{max_calls}")),
+            vec![Ok(block(table)), Err("no more".into())],
+            Limits {
+                max_calls,
+                ..DEFAULT_LIMITS
+            },
+            None,
+        );
+        assert!(!run.accepted());
+        assert_eq!(run.requests.len(), sent);
+        let report = run.report();
+        assert_eq!(report["llm"]["calls"], sent);
+        if sent > 0 {
+            continue;
+        }
+        let why = "채울 모듈이 2개로 LLM 호출 상한(1회)보다 많아 모델을 부르지 않고 멈췄습니다(모듈마다 한 번은 물어야 합니다). --partial에 함수를 더 적게 고르거나, 뼈대만 쓰려면 --skeleton-only를 붙이세요";
+        assert_eq!(report["llm"]["stopped"], why);
+        assert_eq!(
+            report["reasons"],
+            serde_json::json!([why, "비교까지 가지 못했습니다"])
+        );
+        assert_eq!(report["core_left"], "skeleton");
+        assert_eq!(
+            report["missing"],
+            serde_json::json!(["consts::rates", "calc::rate"])
+        );
+        assert!(run.file("core/src/calc.rs").contains("todo!()"));
+    }
+}
+
 /// The model's limits: the call cap is counted before a request is sent,
 /// a rate limit stops the run at once, and a replay folder without the
 /// answer stops it with the request kept. No body is written.
@@ -1450,36 +1494,38 @@ fn a_call_cap_a_rate_limit_and_a_missing_recording_stop_the_fill() {
     let capped = fill(
         &project,
         &dir.path().join("capped"),
-        vec![Ok(block(&dupfind_answer()))],
+        // The first answer holds no function, and asking again is past
+        // the cap. (A cap below the number of modules is the test above.)
+        vec![Ok(block("")), Ok(block(&dupfind_answer()))],
         Limits {
-            max_calls: 0,
+            max_calls: 1,
             ..DEFAULT_LIMITS
         },
         None,
     );
     assert!(!capped.accepted());
-    assert_eq!(capped.requests.len(), 0, "nothing is sent past the cap");
+    assert_eq!(capped.requests.len(), 1, "nothing is sent past the cap");
     let report = capped.report();
     assert_eq!(report["accepted"], false);
-    assert_eq!(report["llm"]["calls"], 0);
+    assert_eq!(report["llm"]["calls"], 1);
     assert_eq!(
         report["llm"]["stopped"],
-        "LLM 호출 상한(0회)에 닿아 멈췄습니다"
+        "LLM 호출 상한(1회)에 닿아 멈췄습니다"
     );
     assert_eq!(
         report["reasons"],
         serde_json::json!([
-            "LLM 호출 상한(0회)에 닿아 멈췄습니다",
+            "LLM 호출 상한(1회)에 닿아 멈췄습니다",
             "비교까지 가지 못했습니다"
         ])
     );
     assert_eq!(report["conditions"], Value::Null);
     assert_eq!(report["speed"], Value::Null);
-    // A request the limit held back asked for nothing.
+    // A request the limit held back asked for nothing: one was sent.
     let functions = report["functions"].as_array().unwrap();
     assert_eq!(functions.len(), 4);
     for function in functions {
-        assert_eq!(function["asked"], 0, "{function}");
+        assert_eq!(function["asked"], 1, "{function}");
         assert_eq!(function["written"], false, "{function}");
         assert_eq!(function["failure"], "본문을 쓰지 못했습니다", "{function}");
     }
