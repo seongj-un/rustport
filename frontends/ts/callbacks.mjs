@@ -23,12 +23,25 @@ const PARTS_OF_A_NAME = 64;
  * the part there. */
 const PATH_STEPS = 8;
 const cut = (path) => (path.length > PATH_STEPS ? path.slice(0, PATH_STEPS) : path);
-/** A change at the end of `path` (`touches`). */
-const changeAt = (path, anew) => ({ path: cut(path), anew: anew && path.length <= PATH_STEPS });
-const ALL_OF_IT = { path: [], anew: false };
+/** A change at the end of `path` (`touches`): `anew` binds it to another
+ * value, `own` changes which members it has and leaves each of them alone
+ * (`rows.push(row)`); neither may be any change of what is there. */
+const changeAt = (path, { anew = false, own = false }) => ({ path: cut(path), anew: anew && path.length <= PATH_STEPS, own: own && path.length <= PATH_STEPS });
+const ALL_OF_IT = { path: [], anew: false, own: false };
+const ITS_MEMBERS = { path: [], anew: false, own: true };
+
+/** The change `change` of a value that `path` leads to, as one of what it
+ * leads there from. `fresh`: the value is a new list or object of what is
+ * there (`[...rows]`), so what members it has is no matter of `rows`:
+ * undefined. */
+function carried({ path, fresh }, change) {
+  if (fresh && (change.own ? change.path.length === 0 : change.anew && change.path.length === 1)) return undefined;
+  return path === undefined ? ALL_OF_IT : changeAt([...path, ...change.path], change);
+}
 
 /** Whether whoever sees the change `other` sees `change` too. */
 function covers(change, other) {
+  if (change.own && (other.own ? 0 : other.anew ? 1 : -1) !== other.path.length - change.path.length) return false;
   for (let i = 0; i < change.path.length; i++) {
     if (change.path[i] === "*") return true;
     if (change.path[i] !== other.path[i]) return false;
@@ -37,8 +50,8 @@ function covers(change, other) {
 }
 
 /** What changes at each of some places: a change at one is a change at those
- * `follow(place)` gives, `{ place, path }`, `path` the way from there
- * (undefined where the part is not known). A change is followed once from a
+ * `follow(place)` gives, `{ place, path, fresh }` (`carried`), `path` the way
+ * from there (undefined where the part is not known). A change is followed once from a
  * place, so a chain of variables is walked once, however many of them are
  * changed. */
 class Changes {
@@ -49,16 +62,17 @@ class Changes {
     this.fresh = new Map(); // by the place, what is still to be followed
   }
 
-  add(place, path, anew) {
-    const change = path === undefined ? ALL_OF_IT : changeAt(path, anew);
+  add(place, change) {
+    if (change === undefined) return;
     let known = this.found.get(place) ?? [];
     if (known.some((each) => covers(each, change))) return;
     known = [...known.filter((each) => !covers(change, each)), change];
     let fresh = [...this.fresh.get(place) ?? [], change];
     const most = this.most(place);
     if (known.length > most) { // the members alone, else all of it
-      const members = new Set(known.map((each) => each.path[0]));
-      known = members.size > most ? [ALL_OF_IT] : [...members].map((step) => ({ path: [step], anew: false }));
+      const members = new Set(known.filter((each) => each.path.length > 0).map((each) => each.path[0]));
+      known = members.size > most ? [ALL_OF_IT]
+        : [...known.filter((each) => each.path.length === 0), ...[...members].map((step) => changeAt([step], {}))];
       fresh = known;
     }
     this.found.set(place, known);
@@ -68,19 +82,19 @@ class Changes {
   spread() {
     for (const [place, changes] of this.fresh) {
       this.fresh.delete(place);
-      for (const { place: taker, path } of this.follow(place)) {
-        for (const change of changes) this.add(taker, path && [...path, ...change.path], change.anew);
-      }
+      for (const taker of this.follow(place)) for (const change of changes) this.add(taker.place, carried(taker, change));
     }
   }
 }
 
-/** Whether a change (its path from an object and whether it only binds the
- * end of that path anew) can be seen in the value at the path `held` by who
- * reads `used` from there. `*` in a path is any part. */
-function touches({ path, anew }, held, used) {
+/** Whether a change (`changeAt`, its path from an object) can be seen in the
+ * value at the path `held` by who reads `used` from there. `*` in a path is
+ * any part. */
+function touches({ path, anew, own }, held, used) {
   // `cfg.rows = []` leaves the list that was given alone.
   if (anew && path.length <= held.length && !path.includes("*") && !held.includes("*")) return false;
+  // `cfg.rows.push(row)` does so for each row that was given.
+  if (own && path.length < held.length && !path.includes("*")) return false;
   const seen = [...held, ...used];
   for (let i = 0; i < Math.min(path.length, seen.length); i++) {
     if (path[i] === "*" || seen[i] === "*") return true;
@@ -357,10 +371,44 @@ export function functionValues({
     "toSorted", "reverse", "toReversed", "bind",
   ]);
   const TABLES = new Set(["Map", "Set", "Array", "WeakMap", "WeakSet"]);
+  /** Those that give their object itself, and those that give a new list or
+   * object of what is in what they get. */
+  const SAME = new Set(["sort", "reverse", "fill", "copyWithin", "set", "add"]);
+  const MAKES = new Set([
+    "filter", "map", "flatMap", "flat", "slice", "splice", "concat", "with", "toSorted", "toReversed", "toSpliced", "keys", "values",
+    "entries", "from", "of", "fromEntries", "structuredClone",
+  ]);
   /** The methods of `process` that keep a function until the program ends or
    * gets a signal. */
   const LISTENS = new Set(["on", "once", "addListener", "prependListener", "prependOnceListener"]);
   const inLibrary = (call) => isLibFile(checker.getResolvedSignature(call)?.declaration?.getSourceFile());
+  const methodOf = (call) => (ts.isPropertyAccessExpression(call.expression) ? call.expression.name.text : ts.isIdentifier(call.expression) ? call.expression.text : undefined);
+  /** Whether the expression `e` makes a new list or object without code of
+   * its own, which might change what is in it. */
+  const isMade = (e) => ts.isArrayLiteralExpression(e)
+    || (ts.isObjectLiteralExpression(e) && e.properties.every((p) => !ts.isAccessor(p) && !ts.isMethodDeclaration(p)))
+    || (ts.isNewExpression(e) && TABLES.has(methodOf(e)) && inLibrary(e))
+    || (ts.isCallExpression(e) && MAKES.has(methodOf(e)) && inLibrary(e));
+  /** Whether what a variable holds is put into something else, or given to a
+   * function that may do so: a new list is then no longer its own alone. */
+  const stored = new Map();
+  function isStored(symbol) {
+    if (!stored.has(symbol)) {
+      const decl = symbol.valueDeclaration;
+      stored.set(symbol, decl === undefined || (namesAt(decl)?.get(symbol) ?? []).some((name) => {
+        let e = name;
+        while (bare(e.parent) !== e.parent || ts.isConditionalExpression(e.parent) || (ts.isBinaryExpression(e.parent) && !assignments.has(e.parent.operatorToken.kind))) e = e.parent;
+        const p = e.parent;
+        if (ts.isBinaryExpression(p)) return p.right === e;
+        if (ts.isCallExpression(p) || ts.isNewExpression(p)) return p.expression !== e && (!inLibrary(p) || PUTS.has(methodOf(p)));
+        return ts.isVariableDeclaration(p) || ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) || ts.isArrayLiteralExpression(p) || ts.isPropertyDeclaration(p);
+      }));
+    }
+    return stored.get(symbol);
+  }
+  /** `rest` of `const [first, ...rest] = rows`. */
+  const isRest = (decl) => decl !== undefined && ts.isBindingElement(decl) && decl.dotDotDotToken !== undefined;
+  const givesItself = (e) => ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && SAME.has(methodOf(e)) && inLibrary(e);
 
   /** Follows the value of the expression `e` to what takes it. */
   function goesOn(flow, e) {
@@ -723,14 +771,15 @@ export function functionValues({
       const { origin, path } = rootOf(e);
       const members = membersOf(e);
       if (members.length > 0) seen = true;
-      for (const { path: part, anew } of parts) {
-        for (const { member, path: from } of members) {
-          if (member === undefined || (making && origin?.kind === ts.SyntaxKind.ThisKeyword)) continue;
+      for (const part of parts) {
+        for (const { member, ...from } of members) {
+          const change = carried(from, part);
+          if (member === undefined || change === undefined || (making && origin?.kind === ts.SyntaxKind.ThisKeyword)) continue;
           changed.members.add(member);
-          push(changed.inside, member, changeAt([...from, ...part], anew));
+          push(changed.inside, member, change);
         }
-        push(changed.places, origin, { node, ...changeAt([...path, ...part], anew) });
-        changed.read.push({ e, node, part, anew, making });
+        push(changed.places, origin, { node, ...carried({ path }, part) });
+        changed.read.push({ e, node, part: part.path, anew: part.anew, own: part.own, making });
       }
     };
     // The calls that change what they are given, looked at when it is known
@@ -749,7 +798,7 @@ export function functionValues({
       if (ts.isDeleteExpression(node)) assigned.add(bare(node.expression));
       for (const member of assigned) {
         if (!ts.isPropertyAccessExpression(member) && !ts.isElementAccessExpression(member)) continue;
-        changedAt(member.expression, member.expression, constructing, [{ path: [stepOf(member, accessors())], anew: true }]);
+        changedAt(member.expression, member.expression, constructing, [changeAt([stepOf(member, accessors())], { anew: true })]);
         typesOf(member.expression);
         const own = member.expression.kind === ts.SyntaxKind.ThisKeyword;
         if (own) seen = true;
@@ -765,15 +814,15 @@ export function functionValues({
         const on = node.expression.expression;
         const changing = callees.filter(({ method }) => method?.mutates_this);
         for (const unit of changing) given.push({ unit, who: "this", e: on, node: on, making: constructing });
-        if (changing.length === 0 && mutating.has(node.expression.name.text)) changedAt(on, on, constructing);
+        if (changing.length === 0 && mutating.has(node.expression.name.text)) changedAt(on, on, constructing, inLibrary(node) ? [ITS_MEMBERS] : undefined);
         if (changing.length > 0 || mutating.has(node.expression.name.text)) typesOf(on);
       }
       if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         for (const unit of callees) push(changed.calls, unit, { node, owner });
         if (callees.length === 0 && node.arguments?.some(changesWhatItGets)) {
-          changed.read.push({ e: node, node, part: ["*"], anew: false, making: constructing }); // `cfg.rows.forEach(mark)`
+          changed.read.push({ e: node, node, part: ["*"], anew: false, own: false, making: constructing }); // `cfg.rows.forEach(mark)`
         } else if (callees.length === 0 && libraryCall(node).name === "Object.assign" && libraryCall(node).args.length > 0) {
-          changed.read.push({ e: libraryCall(node).args[0], node, part: ["*"], anew: false, making: constructing }); // `Object.assign(cfg.page, more)`
+          changed.read.push({ e: libraryCall(node).args[0], node, part: [], anew: false, own: true, making: constructing }); // `Object.assign(cfg.page, more)`
         }
         for (const unit of callees) {
           node.arguments?.forEach((argument, i) => {
@@ -829,15 +878,15 @@ export function functionValues({
       if (unit === undefined) return [];
       return [{ place: spot(unit, decl.parent.parameters.indexOf(decl)), path: decl.dotDotDotToken ? undefined : [...steps, ...path] }];
     };
-    const placeOf = ({ origin, member, path }) => (member !== undefined ? []
-      : isNode(origin) ? spotOf({ origin, path }) : [{ place: origin, path }]);
+    const placeOf = ({ origin, member, path, fresh }) => (member !== undefined ? []
+      : isNode(origin) ? spotOf({ origin, path }).map((taker) => ({ ...taker, fresh })) : [{ place: origin, path, fresh }]);
     const isSpot = (place) => place.who !== undefined;
     const parts = new Changes(
       (place) => (isSpot(place) ? takers.get(place) ?? [] : [...spotOf(rootOfName(place)), ...takesFrom(place).flatMap(placeOf)]),
       (place) => (isSpot(place) ? PARTS_FOLLOWED : PARTS_OF_A_NAME),
     );
-    for (const { e, part, anew } of read) {
-      for (const { place, path } of comesFrom(e).flatMap(placeOf)) parts.add(place, path && [...path, ...part], anew);
+    for (const { e, part, anew, own } of read) {
+      for (const taker of comesFrom(e).flatMap(placeOf)) parts.add(taker.place, carried(taker, { path: part, anew, own }));
     }
     for (const { unit, who, e } of given) for (const taker of comesFrom(e).flatMap(placeOf)) take(unit, who, taker);
     // A function type, a method an interface asks for and one that classes
@@ -858,16 +907,16 @@ export function functionValues({
     // An accessor that changes its object is called where a member is read.
     const byAccessor = (callees) => [...callees ?? []].some((decl) => ts.isAccessor(decl) && units.get(decl)?.method?.mutates_this);
     for (const unit of [...units.values(), ...literals.values()]) {
-      if (byAccessor(unit.facts?.thisCallees)) parts.add(spot(unit, "this"));
+      if (byAccessor(unit.facts?.thisCallees)) parts.add(spot(unit, "this"), ALL_OF_IT);
       unit.fn.params.forEach((param, who) => {
-        if (byAccessor(unit.facts?.paramCallees.get(param.name))) parts.add(spot(unit, who));
+        if (byAccessor(unit.facts?.paramCallees.get(param.name))) parts.add(spot(unit, who), ALL_OF_IT);
       });
     }
     parts.spread();
     // What is known to change, though no change is seen, may be any part.
     for (const unit of [...units.values(), ...literals.values(), ...kinds.values()]) {
       const flagged = [...(unit.method?.mutates_this ? ["this"] : []), ...unit.fn.params.flatMap((param, who) => (param.mutated ? [who] : []))];
-      for (const who of flagged) if (!parts.found.has(spot(unit, who))) parts.add(spot(unit, who));
+      for (const who of flagged) if (!parts.found.has(spot(unit, who))) parts.add(spot(unit, who), ALL_OF_IT);
     }
     parts.spread();
     return (unit, who) => parts.found.get(spot(unit, who)) ?? [ALL_OF_IT];
@@ -993,32 +1042,40 @@ export function functionValues({
 
   /** The members an expression is a part of or goes through (`items` and
    * `store` for `this.store.items`), also by way of variables, each with the
-   * path from there to the expression. */
+   * path from there to the expression, `fresh` where that is a new list or
+   * object (`carried`). */
   function membersOf(e) {
     const out = [];
     let path = [];
+    let fresh = false;
+    let alone = true;
     const any = (next) => {
       path = ["*", ...path];
       return next;
     };
     for (let i = 0; i < 64; i++) {
       e = bare(e);
+      fresh ||= alone && path.length === 0 && isMade(e);
       if (memberAt(e) !== undefined) {
-        out.push({ member: checker.getSymbolAtLocation(memberAt(e)), path });
+        out.push({ member: checker.getSymbolAtLocation(memberAt(e)), path, fresh });
         path = [stepOf(e), ...path];
         e = e.expression;
       } else if (ts.isElementAccessExpression(e)) e = any(e.expression);
       else if (ts.isBinaryExpression(e)) e = e.left;
+      else if (givesItself(e)) e = e.expression.expression;
       else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
         e = any(ts.isIdentifier(e.expression.expression) && ["Object", "Array"].includes(e.expression.expression.text) && e.arguments.length > 0
           ? e.arguments[0] : e.expression.expression);
       } else if (ts.isArrayLiteralExpression(e) && e.elements.length === 1 && ts.isSpreadElement(e.elements[0])) e = any(e.elements[0].expression);
       else if (ts.isIdentifier(e)) {
-        let decl = targetSymbol(symbolOf(e))?.valueDeclaration;
+        const symbol = targetSymbol(symbolOf(e));
+        let decl = symbol?.valueDeclaration;
+        alone &&= path.length > 0 || symbol === undefined || !isStored(symbol);
         while (decl !== undefined && ts.isBindingElement(decl)) {
+          fresh ||= alone && path.length === 0 && isRest(decl);
           const from = decl.propertyName ?? decl.name;
           if (ts.isObjectBindingPattern(decl.parent) && ts.isIdentifier(from)) {
-            out.push({ member: checker.getPropertyOfType(checker.getTypeAtLocation(decl.parent), from.text), path });
+            out.push({ member: checker.getPropertyOfType(checker.getTypeAtLocation(decl.parent), from.text), path, fresh });
           }
           path = [stepInto(decl), ...path];
           decl = decl.parent.parent;
@@ -1048,18 +1105,20 @@ export function functionValues({
     if (anyhow === undefined) {
       anyhow = new Map();
       const isName = ({ origin }) => origin !== undefined && !isNode(origin);
-      const names = new Changes((name) => takesFrom(name).filter(isName).map(({ origin, path }) => ({ place: origin, path })), () => PARTS_OF_A_NAME);
-      for (const { e, part, anew, making } of changes().read) {
+      const names = new Changes((name) => takesFrom(name).filter(isName).map(({ origin, ...from }) => ({ place: origin, ...from })), () => PARTS_OF_A_NAME);
+      const tell = (member, change) => { if (change !== undefined) push(anyhow, member, change); };
+      for (const { e, part, anew, own, making } of changes().read) {
         if (making && rootOf(e).origin?.kind === ts.SyntaxKind.ThisKeyword) continue;
         for (const from of comesFrom(e)) {
-          if (isName(from)) names.add(from.origin, [...from.path, ...part], anew);
-          else if (from.member !== undefined) push(anyhow, from.member, changeAt([...from.path, ...part], anew));
+          const change = carried(from, { path: part, anew, own });
+          if (isName(from)) names.add(from.origin, change);
+          else if (from.member !== undefined) tell(from.member, change);
         }
       }
       names.spread();
       for (const [name, found] of names.found) {
-        for (const { member: at, path } of takesFrom(name)) {
-          if (at !== undefined) for (const change of found) push(anyhow, at, changeAt([...path, ...change.path], change.anew));
+        for (const { member: at, ...from } of takesFrom(name)) {
+          if (at !== undefined) for (const change of found) tell(at, carried(from, change));
         }
       }
     }
@@ -1254,27 +1313,34 @@ export function functionValues({
 
   /** The variables (`origin`, a symbol), the `this` (`origin`, its node) and
    * the members (`member`) the value of an expression may come from, each with
-   * the path from there. */
+   * the path from there, `fresh` where the value is a new list or object
+   * (`carried`). */
   const isNode = (origin) => origin.kind !== undefined;
   function comesFrom(first) {
     const out = [];
-    const work = [{ e: first, path: [] }];
-    for (const { e: written, path } of work) {
+    const work = [{ e: first, path: [], fresh: false }];
+    for (const { e: written, path, fresh: isNew } of work) {
       const e = bare(written);
-      if (e.kind === ts.SyntaxKind.ThisKeyword || e.kind === ts.SyntaxKind.SuperKeyword) out.push({ origin: e, path });
+      const fresh = isNew || (path.length === 0 && isMade(e));
+      if (e.kind === ts.SyntaxKind.ThisKeyword || e.kind === ts.SyntaxKind.SuperKeyword) out.push({ origin: e, path, fresh });
       else if (ts.isPropertyAccessExpression(e)) {
         const member = checker.getSymbolAtLocation(e.name);
-        if (member !== undefined) out.push({ member, path });
-        work.push({ e: e.expression, path: cut([stepOf(e), ...path]) });
-      } else if (ts.isConditionalExpression(e)) work.push({ e: e.whenTrue, path }, { e: e.whenFalse, path });
-      else if (ts.isBinaryExpression(e)) work.push({ e: e.left, path }, { e: e.right, path });
+        if (member !== undefined) out.push({ member, path, fresh });
+        work.push({ e: e.expression, path: cut([stepOf(e), ...path]), fresh });
+      } else if (ts.isConditionalExpression(e)) work.push({ e: e.whenTrue, path, fresh }, { e: e.whenFalse, path, fresh });
+      else if (ts.isBinaryExpression(e)) work.push({ e: e.left, path, fresh }, { e: e.right, path, fresh });
       else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
-        for (const each of [e.expression.expression, ...e.arguments]) work.push({ e: each, path: cut(["*", ...path]) });
+        // `rows.sort()` and `Object.assign(cfg, more)`, which is not `more`.
+        const itself = givesItself(e) ? e.expression.expression : libraryCall(e).name === "Object.assign" ? libraryCall(e).args[0] : undefined;
+        for (const each of [e.expression.expression, ...e.arguments]) {
+          if (each === itself) work.push({ e: each, path, fresh });
+          else work.push({ e: each, path: cut(["*", ...path]), fresh: fresh || (itself !== undefined && path.length === 0) });
+        }
       } else if (ts.isIdentifier(e)) {
         const symbol = targetSymbol(symbolOf(e));
-        if (symbol !== undefined) out.push({ origin: symbol, path });
+        if (symbol !== undefined) out.push({ origin: symbol, path, fresh });
       } else if (!ts.isFunctionLike(e)) {
-        ts.forEachChild(e, (child) => { if (!ts.isTypeNode(child)) work.push({ e: child, path: cut(["*", ...path]) }); });
+        ts.forEachChild(e, (child) => { if (!ts.isTypeNode(child)) work.push({ e: child, path: cut(["*", ...path]), fresh }); });
       }
     }
     return out;
@@ -1297,6 +1363,7 @@ export function functionValues({
     }
     if (!taken.has(symbol)) {
       const bound = (assignedTo.get(symbol) ?? []).map((e) => ({ e, steps: [] }));
+      const isAlone = !isStored(symbol);
       const { decl, steps } = declared(symbol);
       if (decl !== undefined && ts.isVariableDeclaration(decl)) {
         if (ts.isForOfStatement(decl.parent.parent)) bound.push({ e: decl.parent.parent.expression, steps: ["*"] });
@@ -1304,7 +1371,7 @@ export function functionValues({
       } else if (decl !== undefined && ts.isParameter(decl) && isLiteral(decl.parent) && ts.isCallExpression(decl.parent.parent)) {
         bound.push({ e: decl.parent.parent, steps: ["*"] }); // `cfg.rows.forEach((row) => ..)`
       }
-      taken.set(symbol, bound.flatMap(({ e, steps: more }) => comesFrom(e).map((from) => ({ ...from, path: cut([...from.path, ...more]) }))));
+      taken.set(symbol, bound.flatMap(({ e, steps: more }) => comesFrom(e).map((from) => ({ ...from, path: cut([...from.path, ...more]), fresh: isAlone && ((from.fresh && more.length === 0) || isRest(symbol.valueDeclaration)) }))));
     }
     return taken.get(symbol);
   }
@@ -1316,20 +1383,21 @@ export function functionValues({
   function readHolders() {
     holders = { changes: new Map(), takers: new Map(), starts: new Map() };
     const names = new Set();
-    for (const { e, node, part, anew } of changes().read) {
-      for (const { origin, path } of comesFrom(e)) {
-        if (origin === undefined) continue;
+    for (const { e, node, part, anew, own } of changes().read) {
+      for (const { origin, ...from } of comesFrom(e)) {
+        const change = origin && carried(from, { path: part, anew, own });
+        if (change === undefined) continue;
         names.add(origin);
-        push(holders.changes, origin, { node, path: [...path, ...part], anew });
+        push(holders.changes, origin, { node, ...change });
       }
     }
     for (const name of names) {
       const { origin, path } = isNode(name) ? { origin: name, path: [] } : rootOfName(name);
       push(holders.starts, origin, { name, path: cut(path) });
-      for (const { origin: from, path: way } of isNode(name) ? [] : takesFrom(name)) {
+      for (const { origin: from, path: way, fresh } of isNode(name) ? [] : takesFrom(name)) {
         if (from === undefined) continue;
         names.add(from);
-        push(holders.takers, from, { name, path: way });
+        push(holders.takers, from, { name, path: way, fresh });
       }
     }
   }
@@ -1343,15 +1411,17 @@ export function functionValues({
     if (!changedThrough.has(origin)) {
       const ways = new Map();
       const work = [...(holders.starts.get(origin) ?? [])];
-      for (const { name, path } of work) {
+      for (const { name, path, fresh = false } of work) {
         const before = ways.get(name);
-        if (before?.[0] === "*" || before?.join() === path.join()) continue;
-        const way = before === undefined ? path : ["*"];
+        if (before !== undefined && (before.path[0] === "*" || before.path.join() === path.join()) && (fresh || !before.fresh)) continue;
+        const way = { path: before === undefined ? path : ["*"], fresh: fresh && before?.fresh !== false };
         ways.set(name, way);
-        for (const { name: taker, path: more } of holders.takers.get(name) ?? []) work.push({ name: taker, path: cut([...way, ...more]) });
+        for (const { name: taker, path: more, fresh: isNew } of holders.takers.get(name) ?? []) {
+          work.push({ name: taker, path: cut([...way.path, ...more]), fresh: isNew || (way.fresh && more.length === 0) });
+        }
       }
       changedThrough.set(origin, [...ways].flatMap(([name, way]) => (holders.changes.get(name) ?? [])
-        .map(({ node, path, anew }) => ({ node, ...changeAt([...way, ...path], anew) }))));
+        .map((change) => ({ node: change.node, ...carried(way, change) })).filter(({ path }) => path !== undefined)));
     }
     return changedThrough.get(origin);
   }

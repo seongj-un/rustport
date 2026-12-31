@@ -8201,6 +8201,64 @@ fn a_kept_function_over_the_parameter_of_an_arrow_is_refused_where_that_changes(
     assert_eq!(found, expected);
 }
 
+/// A new list or object of what is in a field is not the field: only what
+/// changes in its members is a change of what the field holds (issue #275).
+const NEW_LISTS_OF_A_FIELD: &str = r#"interface Row { n: number; tags: string[] }
+type Job = () => string;
+const jobs: Job[] = [];
+function sorted(names: string[]): string[] { names.sort(); return names; }
+
+class Own {
+  names: string[] = ["b", "a"];
+  counts = new Map<string, number>([["a", 1]]);
+  table: Record<string, number> = { a: 1 };
+  rows: Row[] = [{ n: 1, tags: [] }];
+  keep(): void {
+    jobs.push(() => this.names.join() + this.counts.size + JSON.stringify(this.table) + this.rows.map((row) => row.n).join());
+  }
+  spread(): number { const all = { ...this.table }; all.b = 2; delete all.a; return Object.keys(all).length; }
+  map(): number { const all = new Map(this.counts); all.set("b", 2); return all.size; }
+  filter(): string { const some = this.names.filter((name) => name !== ""); some.sort(); some.push("z"); return some.join(); }
+  chain(): string { return [...this.names].sort().join() + this.names.slice().reverse().join() + sorted([...this.names]).join(); }
+  assign(): number { const all = Object.assign({}, this.table); all.b = 2; return all.b; }
+  rest(): number { const [first, ...rest] = this.names; rest.push(first); return rest.length; }
+  list(): number { const rows = [...this.rows]; rows[0] = { n: 2, tags: [] }; rows.push(rows[0]); return rows.length; }
+}
+class Member { rows: Row[] = [{ n: 1, tags: [] }]; keep(): void { jobs.push(() => String(this.rows[0].n)); } up(): void { const rows = [...this.rows]; rows[0].n = 5; } } // refused
+class Inner { rows: Row[] = [{ n: 1, tags: [] }]; keep(): void { jobs.push(() => this.rows[0].tags.join()); } up(): void { const rows = this.rows.filter((row) => row.n > 0); rows[0].tags.push("x"); } } // refused
+class Itself { rows: number[] = [2, 1]; keep(): void { jobs.push(() => this.rows.join()); } up(): void { const rows = this.rows.sort(); rows.push(3); } } // refused
+class Either { rows: number[] = [2, 1]; keep(): void { jobs.push(() => this.rows.join()); } up(copy: boolean): void { const rows = copy ? [...this.rows] : this.rows; rows.push(3); } } // refused
+class Through { rows: number[] = [2, 1]; keep(): void { jobs.push(() => this.rows.join()); } up(): void { const rows = new Proxy(this.rows, {}); rows.push(3); } } // refused
+
+// A list that is put back is the one of the field from then on.
+interface Store { rows: number[]; name: string }
+function keep(store: Store): void { jobs.push(() => String(store.rows.length)); }
+function back(store: Store): void { const rows = [...store.rows]; store.rows = rows; keep(store); rows.push(2); store.name = "b"; } // refused
+function first(store: Store): void { const rows = [...store.rows]; rows.sort(); store.name = "b"; }
+function own(): void { const store: Store = { rows: [1], name: "a" }; keep(store); first(store); }
+
+// Who has an element of a list does not see the list get longer.
+class Longer { rows: Row[] = [{ n: 1, tags: [] }]; keep(): void { const row = this.rows[0]; jobs.push(() => String(row.n)); } up(): void { this.rows.push({ n: 2, tags: [] }); } }
+
+const all = new Own();
+all.keep();
+console.log(all.spread(), all.map(), all.filter(), all.chain(), all.assign(), all.rest(), all.list());
+const others = [new Member(), new Inner(), new Itself(), new Through(), new Longer()];
+for (const other of others) { other.keep(); other.up(); }
+const either = new Either();
+either.keep(); either.up(false);
+back({ rows: [1], name: "a" });
+own();
+console.log(jobs.map((job) => job()).join(" "));
+"#;
+
+#[test]
+fn a_change_of_a_new_list_is_none_of_the_field_it_was_made_of() {
+    let (found, expected) = refused_lines(NEW_LISTS_OF_A_FIELD);
+    assert_eq!(expected.len(), 6);
+    assert_eq!(found, expected);
+}
+
 /// What a function does counts for its callers also where only the type of a
 /// constant or of a member names it: `const bump: Run = (store) => ..`, and a
 /// method that takes less than its type gives (issue #232).
