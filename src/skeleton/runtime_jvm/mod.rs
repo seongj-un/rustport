@@ -36,6 +36,11 @@
 //!   `FileReader::open(name)?`. The functions of `Files` are in [`files`].
 //!   As in the JDK, a writer that is never closed or flushed loses the text
 //!   it still keeps.
+//! - What makes a file or a folder, or opens a file to write, has a name
+//!   that starts with `rt_`: `new FileWriter(name)` is
+//!   `FileWriter::rt_open(name)?`, `f.mkdirs()` is `f.rt_mkdirs()` and
+//!   `Files.createFile(path)` is `files::rt_create_file(&path)?`. What
+//!   writes to a stream that is open keeps its name.
 //! - Where the JDK's answer is not known here, the program stops with a
 //!   message (a panic, which no `catch` sees) instead of going on with
 //!   another one.
@@ -55,11 +60,15 @@ pub mod character;
 mod class_init;
 mod collection;
 pub mod collections;
+mod collector;
+pub mod collectors;
 mod comparator;
 mod decimal;
 mod deque;
 mod disk;
 pub mod double;
+mod double_stream;
+mod double_summary_statistics;
 mod entry;
 mod enum_map;
 mod enum_set;
@@ -86,21 +95,31 @@ mod hash_table;
 mod hash_trees;
 mod input_stream;
 mod input_stream_reader;
+mod int_stream;
+mod int_summary_statistics;
 pub mod integer;
 mod iterator;
 mod linked_list;
 mod list;
 mod list_iterator;
 pub mod long;
+mod long_stream;
+mod long_summary_statistics;
 mod map;
 pub mod math;
+mod number_stream;
 mod object;
 pub mod objects;
 mod optional;
+mod optional_double;
+mod optional_int;
+mod optional_long;
 mod output_stream;
 mod output_stream_writer;
+mod partition;
 mod past_arrays;
 mod path;
+mod pipeline;
 mod print_stream;
 mod print_writer;
 mod priority_queue;
@@ -117,7 +136,10 @@ pub mod short;
 mod sorted_set;
 mod sorting;
 mod stack;
+mod stages;
 mod standard_open_option;
+mod stream;
+mod stream_sources;
 pub mod strict_math;
 mod string;
 mod string_builder;
@@ -151,11 +173,17 @@ pub use class_init::ClassInit;
 #[allow(unused_imports)]
 pub use collection::{Collection, ToCollection};
 #[allow(unused_imports)]
+pub use collector::Collector;
+#[allow(unused_imports)]
 pub use comparator::Comparator;
 #[allow(unused_imports)]
 pub use deque::Deque;
 
 pub(crate) use disk::seal_mode_caps;
+#[allow(unused_imports)]
+pub use double_stream::DoubleStream;
+#[allow(unused_imports)]
+pub use double_summary_statistics::DoubleSummaryStatistics;
 #[allow(unused_imports)]
 pub use entry::{Entry, SimpleEntry};
 #[allow(unused_imports)]
@@ -187,11 +215,19 @@ pub use input_stream::InputStream;
 #[allow(unused_imports)]
 pub use input_stream_reader::InputStreamReader;
 #[allow(unused_imports)]
+pub use int_stream::IntStream;
+#[allow(unused_imports)]
+pub use int_summary_statistics::IntSummaryStatistics;
+#[allow(unused_imports)]
 pub use iterator::{Iterable, Iterate, Iterator};
 #[allow(unused_imports)]
 pub use linked_list::LinkedList;
 #[allow(unused_imports)]
 pub use list::List;
+#[allow(unused_imports)]
+pub use long_stream::LongStream;
+#[allow(unused_imports)]
+pub use long_summary_statistics::LongSummaryStatistics;
 #[allow(unused_imports)]
 pub use map::Map;
 #[allow(unused_imports)]
@@ -200,6 +236,12 @@ pub use math::{Int, Num};
 pub use object::{Object, V, Value, identity_text};
 #[allow(unused_imports)]
 pub use optional::Optional;
+#[allow(unused_imports)]
+pub use optional_double::OptionalDouble;
+#[allow(unused_imports)]
+pub use optional_int::OptionalInt;
+#[allow(unused_imports)]
+pub use optional_long::OptionalLong;
 #[allow(unused_imports)]
 pub use output_stream::OutputStream;
 #[allow(unused_imports)]
@@ -227,6 +269,8 @@ pub use stack::Stack;
 #[allow(unused_imports)]
 pub use standard_open_option::StandardOpenOption;
 #[allow(unused_imports)]
+pub use stream::Stream;
+#[allow(unused_imports)]
 #[cfg(test)]
 pub use string::COPIES;
 #[allow(unused_imports)]
@@ -239,7 +283,8 @@ pub use string_reader::StringReader;
 pub use string_writer::StringWriter;
 #[allow(unused_imports)]
 pub use throw::{OrThrow, attempt, run_main, throw};
-pub use throwable::Throwable;
+#[allow(unused_imports)]
+pub use throwable::{Declared, Throwable};
 #[allow(unused_imports)]
 pub use tree_map::{ToMap, TreeMap};
 #[allow(unused_imports)]
@@ -249,7 +294,7 @@ pub use writer::Writer;
 
 /// Stops the program where the JDK goes on with an answer this runtime does
 /// not know. A panic, not an exception: the program must not catch it and
-/// go on with something else.
+/// go on with something else. The rules write calls of it into the program.
 pub(crate) fn unsupported(what: &str) -> ! {
     panic!("{what} is outside rustport's JVM runtime");
 }
@@ -386,3 +431,104 @@ pub(crate) use {
     concat_values as concat, error_print_format as eprintf, format_values as format,
     hash_values as hash, print_format as printf, value_list as values,
 };
+
+/// What the runtime's own tests need and a program does not: streams over
+/// something other than the system's, the strict readers and writers of
+/// `Files`, and `readAllBytes` with less room.
+#[cfg(test)]
+pub(crate) mod for_tests {
+    use std::io::{Read, Write};
+
+    use super::input_stream::Most;
+    use super::{
+        Array, BufferedReader, InputStream, InputStreamReader, JString, Object, OutputStream,
+        OutputStreamWriter, Path, PrintStream, Reader, Stream, Throwable, Writer, files,
+    };
+
+    /// `System.in` when it is a file.
+    pub(crate) fn input(from: impl Read + 'static) -> InputStream {
+        InputStream::over(from)
+    }
+
+    /// `System.in` when it is a pipe.
+    pub(crate) fn piped_input(from: impl Read + 'static) -> InputStream {
+        InputStream::waited(from)
+    }
+
+    pub(crate) fn output(to: impl Write + 'static) -> PrintStream {
+        PrintStream::over(to)
+    }
+
+    pub(crate) fn strict_reader(from: InputStream) -> Reader {
+        InputStreamReader::made(from, "", true)
+    }
+
+    pub(crate) fn strict_writer(to: OutputStream) -> Writer {
+        OutputStreamWriter::made(to, "", true)
+    }
+
+    /// The first `length` bytes of a file, as `Files.lines` reads them.
+    pub(crate) fn part(file: std::fs::File, length: u64) -> InputStream {
+        InputStream::of_part(file, length, "part".into())
+    }
+
+    /// The lines of `from`, which call `on_close` when they are closed.
+    pub(crate) fn lines_closing(
+        from: &BufferedReader,
+        on_close: impl Fn() + 'static,
+    ) -> Stream<'static, JString> {
+        from.lines_closing(on_close)
+    }
+
+    /// The most bytes of a file whose length is known, and of what is
+    /// counted as it comes.
+    pub(crate) fn most_bytes() -> [u64; 2] {
+        [Most::OF_JAVA.known, Most::OF_JAVA.counted]
+    }
+
+    fn most([known, counted]: [u64; 2]) -> Most {
+        Most { known, counted }
+    }
+
+    /// What `readAllBytes` says of a file that long, of that many bytes that
+    /// came, and of a file that has that many when its length was another.
+    pub(crate) fn check_length(bytes: u64) -> [Result<(), Throwable>; 3] {
+        let java = Most::OF_JAVA;
+        [
+            java.check_known(bytes, JString::default),
+            java.check_counted(bytes as usize),
+            java.check_grown(bytes as usize),
+        ]
+    }
+
+    /// `readAllBytes` where an array holds no more than `room`.
+    pub(crate) fn rest(from: &InputStream, room: [u64; 2]) -> Result<Array<i8>, Throwable> {
+        from.rest(most(room))
+    }
+
+    /// `Files.readAllBytes` where an array holds no more than `room`.
+    pub(crate) fn file_length(path: &Path, room: [u64; 2]) -> Result<usize, Throwable> {
+        files::bytes(path, most(room)).map(|bytes| bytes.len())
+    }
+
+    /// The first number of elements that is too many for a stream's array.
+    pub(crate) const MOST_OF_A_STREAM: i64 = super::pipeline::LONGEST;
+
+    /// How long `s.toArray()` is where an array is shorter than `longest`.
+    pub(crate) fn length_within<T: Object>(
+        s: &Stream<'_, T>,
+        longest: i64,
+    ) -> Result<usize, Throwable> {
+        s.0.to_vec_within(longest).map(|all| all.len())
+    }
+
+    /// The same for `s.sorted().toArray()`, where only `sorted` has less room.
+    pub(crate) fn sorted_within<T: Object>(
+        s: &Stream<'_, T>,
+        longest: i64,
+    ) -> Result<usize, Throwable> {
+        s.0.sorted_within(None, longest)
+            .to_vec()
+            .map(|all| all.len())
+    }
+}

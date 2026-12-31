@@ -4,17 +4,20 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::collection::{Action, CollectionOps, Sort, Test};
+use super::entry::{Pair, Slot};
 use super::exceptions::{
     illegal_argument, illegal_state, no_such_element, null_pointer, null_pointer_message,
     unsupported_operation,
 };
 use super::fixed_list::Fixed;
-use super::hash_table::{HashTable, Order, spread};
-use super::red_black::NONE;
 use super::set::{remove_all_of_set, retain_all};
 use super::sorted_set::SortedSetOps;
+use super::stream_sources::Start;
 use super::sub_map::Bound;
-use super::{Collection, Comparator, Iterate, Iterator, Object, Set, Throwable, TreeSet, throw};
+use super::{
+    Collection, Comparator, Iterate, Iterator, Object, Set, Throwable, TreeSet, hash, throw,
+    unsupported,
+};
 
 /// `NullPointerException` for a call on `null` in the JDK's own code, which
 /// has `name` for it.
@@ -29,42 +32,142 @@ pub(super) fn null_called(call: &str, name: &str) -> ! {
     throw(null_pointer_message(&message.concat()))
 }
 
-/// Adds the key of an entry of `Set.of` or `Map.of`. One that is there is an
-/// `IllegalArgumentException` with `message`.
-pub(super) fn add_new<K: Object, V: Object>(
-    table: &HashTable<K, V>,
-    key: K,
-    value: V,
-    message: &str,
-) {
-    let hash = spread(&key);
-    if table.find(hash.0, &key) != NONE {
-        throw(duplicate(message, &key));
-    }
-    table.add(hash, key, value);
-}
-
 fn duplicate(message: &str, x: &impl Object) -> Throwable {
     illegal_argument(super::JString::new(message).concat(x.to_jstring()))
 }
 
-/// What a set of `Set.of` with at most two elements, and a set or a map of
-/// one, has for a hash code: it asks its elements for `equals` only.
-pub(super) const NO_HASH: (i32, bool) = (0, false);
+/// What is under `Set.of` and `Map.of`: twice as many places as entries. A key
+/// is looked for from the place of its hash code on, and every key on the way
+/// is asked, also one with another hash code and the same object.
+pub(super) struct Probed<K, V> {
+    places: Vec<Slot<K, V>>,
+    /// The hash codes of the keys in the places.
+    hashes: Vec<i32>,
+    len: usize,
+    /// Whether the keys have other places in another run.
+    varies: bool,
+}
+
+impl<K: Object, V: Object> Probed<K, V> {
+    /// So few entries that no key has a place: a set of `Set.of` with at most
+    /// two elements and a set or a map of one ask for `equals` only.
+    pub(super) fn few(entries: impl IntoIterator<Item = (K, V)>) -> Probed<K, V> {
+        let pairs = entries.into_iter().map(|(k, v)| Some(Pair::new(k, v)));
+        let places: Vec<_> = pairs.collect();
+        Probed {
+            len: places.len(),
+            places,
+            hashes: Vec::new(),
+            varies: false,
+        }
+    }
+
+    /// No entries yet, and room for `count` of them. `varies` says that they
+    /// come in an order that changes from run to run.
+    pub(super) fn for_entries(count: usize, varies: bool) -> Probed<K, V> {
+        let places = std::iter::repeat_with(|| None);
+        Probed {
+            places: places.take(2 * count).collect(),
+            hashes: vec![0; 2 * count],
+            len: 0,
+            varies,
+        }
+    }
+
+    /// A key that is there is an `IllegalArgumentException` with `message`.
+    pub(super) fn add_new(&mut self, key: K, value: V, message: &str) {
+        let (hash, varies) = hash::of_key(&key);
+        self.varies |= varies;
+        match self.probe(&key, hash, varies) {
+            Ok(_) => throw(duplicate(message, &key)),
+            Err(free) => {
+                self.places[free] = Some(Pair::new(key, value));
+                self.hashes[free] = hash;
+                self.len += 1;
+            }
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The entries in the order of their places.
+    pub(super) fn pairs(&self) -> impl std::iter::Iterator<Item = &Rc<Pair<K, V>>> {
+        self.places.iter().flatten()
+    }
+
+    pub(super) fn find(&self, key: &K) -> Option<&Rc<Pair<K, V>>> {
+        let (hash, varies) = hash::of_key(key);
+        let at = self.probe(key, hash, varies).ok()?;
+        self.places[at].as_ref()
+    }
+
+    /// Where `key` is, or the free place that it would get.
+    fn probe(&self, key: &K, hash: i32, varies: bool) -> Result<usize, usize> {
+        let count = self.places.len();
+        let first = hash.rem_euclid(count as i32) as usize;
+        let mut places = (first..count).chain(0..first);
+        let varies = varies || self.varies;
+        if varies && key.asks() {
+            let free = places.find(|at| self.places[*at].is_none());
+            return self.ask_all(key, hash).ok_or(free.unwrap_or(first));
+        }
+        for at in places {
+            match &self.places[at] {
+                None => return Err(at),
+                // Whether one with another hash code is on the way is chance.
+                Some(_) if varies && self.hashes[at] != hash => {}
+                Some(pair) if key.equals(&pair.key()) => return Ok(at),
+                Some(_) => {}
+            }
+        }
+        unreachable!("half of the places are free")
+    }
+
+    /// Where `key` is when its `equals` is that of the program and the places
+    /// change from run to run, and with them the keys that Java asks. The
+    /// answer is always the same where the hash codes fit the `equals`.
+    fn ask_all(&self, key: &K, hash: i32) -> Option<usize> {
+        let keys = self.places.iter().enumerate();
+        let keys = keys.filter_map(|(at, pair)| Some((at, pair.as_ref()?)));
+        let mut equal = keys.filter(|(_, pair)| key.equals(&pair.key()));
+        let (at, _) = equal.next()?;
+        if self.hashes[at] != hash || equal.next().is_some() {
+            unsupported(
+                "an equals of the keys of Set.of or Map.of that their hashCode does not fit, where the answer changes from run to run,",
+            );
+        }
+        Some(at)
+    }
+}
 
 struct FixedSet<T> {
     made_by: Fixed,
-    elements: Rc<HashTable<T, ()>>,
+    elements: Probed<T, ()>,
 }
 
 /// `Set.of(elements)`.
 pub(super) fn set_of<T: Object>(elements: Vec<T>) -> Set<T> {
-    let is_long = elements.len() > 2;
-    if !is_long && elements.last().is_some_and(Object::is_null) {
+    set_of_all(elements, false)
+}
+
+/// The same for elements whose order may change from run to run.
+pub(super) fn set_of_all<T: Object>(elements: Vec<T>, varies: bool) -> Set<T> {
+    if elements.len() > 2 {
+        let mut table = Probed::for_entries(elements.len(), varies);
+        for x in elements {
+            if x.is_null() {
+                null_called("hashCode()", "pe");
+            }
+            table.add_new(x, (), "duplicate element: ");
+        }
+        return set(Fixed::Of, table);
+    }
+    if elements.last().is_some_and(Object::is_null) {
         null_pointer();
     }
-    let table = HashTable::new(Order::Bins);
-    if let ([first, second], false) = (&elements[..], is_long) {
+    if let [first, second] = &elements[..] {
         if first.is_null() {
             null_called("equals(Object)", "e0");
         }
@@ -72,18 +175,14 @@ pub(super) fn set_of<T: Object>(elements: Vec<T>) -> Set<T> {
             throw(duplicate("duplicate element: ", first));
         }
     }
-    for x in elements {
-        match (x.is_null(), is_long) {
-            (true, _) => null_called("hashCode()", "pe"),
-            (_, true) => add_new(&table, x, (), "duplicate element: "),
-            _ => _ = table.add(NO_HASH, x, ()),
-        }
-    }
-    set(Fixed::Of, table)
+    set(Fixed::Of, few(elements))
 }
 
-fn set<T: Object>(made_by: Fixed, table: HashTable<T, ()>) -> Set<T> {
-    let elements = Rc::new(table);
+fn few<T: Object>(elements: impl IntoIterator<Item = T>) -> Probed<T, ()> {
+    Probed::few(elements.into_iter().map(|x| (x, ())))
+}
+
+fn set<T: Object>(made_by: Fixed, elements: Probed<T, ()>) -> Set<T> {
     Set(Rc::new(FixedSet { made_by, elements }))
 }
 
@@ -100,19 +199,18 @@ pub(super) fn set_copy_of<T: Object>(c: &Collection<T>) -> Set<T> {
     }
     // In the JDK too the elements go through a `HashSet`.
     let elements = super::HashSet::from(c);
-    set_of(elements.0.in_any_order())
+    let varies = elements.0.varies();
+    set_of_all(elements.0.in_any_order(), varies)
 }
 
 /// `Collections.emptySet()`.
 pub(super) fn empty_set<T: Object>() -> Set<T> {
-    set(Fixed::Empty, HashTable::new(Order::Bins))
+    set(Fixed::Empty, few([]))
 }
 
 /// `Collections.singleton(x)`.
 pub(super) fn singleton<T: Object>(x: T) -> Set<T> {
-    let table = HashTable::new(Order::Bins);
-    table.add(NO_HASH, x, ());
-    set(Fixed::Single, table)
+    set(Fixed::Single, few([x]))
 }
 
 impl<T: Object> FixedSet<T> {
@@ -148,7 +246,7 @@ impl<T: Object> CollectionOps<T> for FixedSet<T> {
 
     fn iterator(self: Rc<Self>) -> Iterator<T> {
         if self.varies() {
-            super::unsupported("the order of this Set.of, which changes from run to run,");
+            unsupported("the order of this Set.of, which changes from run to run,");
         }
         let made_by = self.made_by;
         fixed_iterator(self.in_any_order(), made_by)
@@ -159,8 +257,7 @@ impl<T: Object> CollectionOps<T> for FixedSet<T> {
     }
 
     fn in_any_order(self: Rc<Self>) -> Vec<T> {
-        let pairs = self.elements.pairs().into_iter();
-        pairs.map(|pair| pair.key()).collect()
+        self.elements.pairs().map(|pair| pair.key()).collect()
     }
 
     fn contains(self: Rc<Self>, x: &T) -> bool {
@@ -171,10 +268,9 @@ impl<T: Object> CollectionOps<T> for FixedSet<T> {
             }
         }
         if self.elements.len() > 2 {
-            return self.elements.find(spread(x).0, x) != NONE;
+            return self.elements.find(x).is_some();
         }
-        let elements = self.elements.pairs();
-        let mut elements = elements.iter().map(|pair| pair.key());
+        let mut elements = self.elements.pairs().map(|pair| pair.key());
         elements.next().is_some_and(|first| x.equals(&first))
             || elements.next().is_some_and(|second| second.equals(x))
     }
@@ -382,6 +478,10 @@ impl<T: Object> CollectionOps<T> for ReadOnly<T> {
 
     fn clear(self: Rc<Self>) {
         unsupported_operation()
+    }
+
+    fn source(self: Rc<Self>) -> Start<T> {
+        self.of.0.clone().source()
     }
 
     fn for_each(self: Rc<Self>, action: &mut Action<'_, T>) -> Result<(), Throwable> {

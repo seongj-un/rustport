@@ -9,7 +9,7 @@
 //! that needs it is then written whole by the model.
 
 use std::cell::{RefCell, RefMut};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -23,6 +23,7 @@ use crate::text::{cut, escape_controls};
 mod circles;
 mod refused;
 mod traits;
+pub use traits::FunctionForm;
 mod unused;
 #[cfg(test)]
 pub(super) use circles::OWNED_NOTE;
@@ -417,8 +418,26 @@ pub struct Types<'p> {
     /// Anonymous object and union types already declared: module and key
     /// to path, with the type parameters each uses.
     anon: BTreeMap<(String, String), (RTy, Met)>,
-    /// What they and the refused ones took of [`UNNAMED_BYTES`].
+    /// What they took of `unnamed_most`.
     unnamed_bytes: usize,
+    /// The bytes they may take: [`UNNAMED_BYTES`] unless nothing is built.
+    pub unnamed_most: usize,
+    /// The bytes of what they are made of and the names of their places
+    /// ([`UNNAMED_TEXT`]), the refused ones included.
+    unnamed_text: usize,
+    /// The bytes that may take: [`UNNAMED_TEXT`] but in a test.
+    pub(super) unnamed_text_most: usize,
+    /// Why one did not fit: no other is written after it.
+    unnamed_full: Option<String>,
+    /// The types in the members of the traits: a trait is refused with each
+    /// ([`Types::refused_to_take_back`]).
+    trait_names: Vec<traits::TraitName>,
+    /// What the inherited fields took of [`INHERITED_BYTES`].
+    inherited_bytes: usize,
+    /// What the struct of an error class is without, by (module, Rust
+    /// name): one field above it that the rules cannot type does not refuse
+    /// the class (issue #388).
+    pub left_out: BTreeMap<(String, String), LeftOut>,
     /// A refused declaration named an unnamed type of its own first
     /// ([`Types::refused_to_take_back`]).
     left_behind: bool,
@@ -578,10 +597,146 @@ fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
     keyed
 }
 
-/// A class field for constructors the rules write: the Rust name, the
-/// type, the initializer as written, and whether it is one of the `name`
-/// and `message` fields an error class inherits.
-pub type ClassField = (String, RTy, Option<String>, bool);
+/// A class field for constructors the rules write.
+#[derive(Debug, Clone)]
+pub struct ClassField {
+    /// The name in the source.
+    pub ts_name: String,
+    pub rust_name: String,
+    pub ty: RTy,
+    pub first: FirstValue,
+    /// One of the `name` and `message` fields an error class inherits.
+    pub builtin: bool,
+    /// Only a project class above says it ([`Types::left_out`]).
+    pub above: bool,
+}
+
+/// What gives a field its first value in a class without a constructor.
+#[derive(Debug, Clone)]
+pub enum FirstValue {
+    /// The initializer as written.
+    Written(Option<String>),
+    /// The constructor an error class inherits (issue #388).
+    Above,
+    /// Classes of one line say the field differently, and which of the
+    /// values it has is not known here.
+    Unclear,
+}
+
+/// The project classes the error class `class` extends, the nearest first,
+/// each with its file. `item` finds an item by its file and name.
+pub(super) fn classes_above<'a>(
+    class: &'a ir::Class,
+    item: impl Fn(&str, &str) -> Option<&'a Item>,
+) -> Vec<(&'a str, &'a ir::Class)> {
+    let mut above: Vec<(&str, &ir::Class)> = Vec::new();
+    // A class cannot extend itself; the count ends a broken input.
+    while above.len() < class.error_chain.len() {
+        let below = above.last().map_or(class, |(_, c)| c);
+        let Some(Type::Named { name, file, .. }) = &below.extends else {
+            break;
+        };
+        let Some(Item::Class(parent)) = item(file, name) else {
+            break;
+        };
+        above.push((file, parent));
+    }
+    above
+}
+
+fn is_dataclass(class: &ir::Class) -> bool {
+    class.decorators.iter().any(|d| d == "dataclass")
+}
+
+/// Python: whether `@dataclass` made the constructor of `class` (the
+/// frontend gives it the class's own snippet).
+pub(super) fn made_by_dataclass(class: &ir::Class) -> bool {
+    is_dataclass(class)
+        && (class.constructor.as_ref()).is_some_and(|c| c.snippet.source == class.snippet.source)
+}
+
+/// The class above the error class `class` that the program does not have,
+/// when its line ends in one after the `found` ones: the core of a partial
+/// conversion may leave out the module.
+pub(super) fn missing_above(class: &ir::Class, found: usize) -> Option<&str> {
+    // The class itself and the language's own are not among the found.
+    let missing = class.error_chain.get(found + 1)?;
+    (found + 2 < class.error_chain.len()).then_some(missing)
+}
+
+/// Why nobody has read what the constructor of `class` takes, one of its
+/// own or the one it inherits from the classes `above` it, the nearest
+/// first.
+pub(super) fn constructor_unknown(
+    class: &ir::Class,
+    above: &[(&str, &ir::Class)],
+) -> Option<String> {
+    let mut line = std::iter::once(class).chain(above.iter().map(|(_, c)| *c));
+    let Some(by) = line.find(|c| c.constructor.is_some()) else {
+        let missing = cut(missing_above(class, above.len())?, CAUSE);
+        return Some(format!("상위 클래스 {missing}을(를) 찾지 못함"));
+    };
+    // The generated `__init__` takes the fields of the dataclasses above it
+    // first, and the IR has only its own.
+    let takes = |c: &&ir::Class| is_dataclass(c) && c.fields.iter().any(|f| !f.is_static);
+    let more = made_by_dataclass(by).then(|| line.find(takes)).flatten()?;
+    Some(format!(
+        "dataclass {}의 __init__은 상위 dataclass {}의 필드도 받음",
+        cut(&by.name, CAUSE),
+        cut(&more.name, CAUSE)
+    ))
+}
+
+/// Python: whether the constructor `init` of an error class calls the one
+/// of a project class above it: any `X.__init__(..)` but that of `root`,
+/// the exception of the standard library the line ends in.
+fn calls_init_above(init: &ir::Function, root: &str) -> bool {
+    let mut parts: Vec<&str> = init.snippet.source.split(".__init__(").collect();
+    parts.pop();
+    let named = |c: char| c.is_alphanumeric() || c == '_';
+    (parts.iter()).any(|before| before.rsplit(|c| !named(c)).next() != Some(root))
+}
+
+/// Whether the field is one of `class` alone, which a class that extends it
+/// may have beside its own of that name: `#code`, and Python's `__code`.
+fn of_one_class(class: &ir::Class, field: &ir::ClassField, python: bool) -> bool {
+    field.private
+        && match python {
+            true => field.name.starts_with("__"),
+            false => (class.snippet.source).contains(&format!("#{}", field.name)),
+        }
+}
+
+/// The fields of the classes above it that the struct of an error class is
+/// without.
+#[derive(Debug, Default)]
+pub struct LeftOut {
+    /// The first 20, each with the reason.
+    pub first: Vec<(String, String)>,
+    pub count: usize,
+}
+
+impl LeftOut {
+    fn add(&mut self, name: &str, reason: String) {
+        self.count += 1;
+        if self.first.len() < 20 {
+            (self.first).push((cut(name, CAUSE), cut(&reason, CAUSE)));
+        }
+    }
+}
+
+/// A field of the struct of a class, with what the classes of its line say
+/// of it ([`Pass::fields_of`]).
+struct Given<'c> {
+    /// The place in the line of the class that says it last: 0 is the class
+    /// itself.
+    at: usize,
+    field: &'c ir::ClassField,
+    /// A class below that one has another field of the name.
+    hidden: bool,
+    /// A class above that one has a field of the name too.
+    again: bool,
+}
 
 /// Type names a declaration may not take: Rust's prelude (types, variants
 /// and traits), the names every module header imports (`Rc`, `IndexMap`,
@@ -633,16 +788,50 @@ pub(super) const RESERVED_TYPE_NAMES: &[&str] = &[
     "JsError",
 ];
 
-/// How many bytes the unnamed types of a program may take, each counted
-/// as what it is made of and the name of its place. They are written out
-/// at every place, so an interface that holds the next one in two fields
-/// doubles them per interface: 18 interfaces took more than 2 GB (issue
-/// #137). What is past the limit is refused with the reason.
-pub(super) const UNNAMED_BYTES: usize = 8 << 20;
+/// How many bytes of code the unnamed types of a program may take in the
+/// headers of a crate. They are written out at every place, so an interface
+/// that holds the next one in two fields doubles them per interface: 18
+/// interfaces took more than 2 GB (issue #137). What is past the limit is
+/// refused with the reason.
+///
+/// It is what `cargo check` takes of most shapes: rustc holds up to 2 MiB
+/// per KB of structs, and a build may hold 2 GiB ([`crate::sandbox`]). With
+/// 8 MiB a skeleton within the limit failed there (issue #170: from about 1
+/// MB on with fields of one letter). Structs read from JSON and fields of a
+/// type parameter take more and can still fail within it (docs/convert.md).
+pub(super) const UNNAMED_BYTES: usize = 768 << 10;
+
+/// The same for the survey of a partial conversion, which no compiler
+/// reads: the types of a whole project, of which the functions chosen later
+/// take a few to their crate.
+pub(super) const SURVEY_UNNAMED_BYTES: usize = 8 << 20;
+
+/// How many bytes the texts may take that tell the unnamed types of a
+/// program apart, what each is made of and the name of its place
+/// ([`PLACE_HELD`]). The rules hold them while the code can be short: a
+/// field of 2000 string literals is `String`. In a chain of 240 interfaces,
+/// 27 KB of source, they took 2 GB (review of PR #399). What the types of
+/// the largest known public program are made of is 13 MB.
+pub(super) const UNNAMED_TEXT: usize = 64 << 20;
+
+/// How often the name of a place is held while the type at it is read: in
+/// its key, as the name of the type, among the names in use, in front of the
+/// names of the places inside it. A chain of long names holds little else.
+pub(super) const PLACE_HELD: usize = 8;
+
+/// The least bytes a field takes in a variant of a tagged union:
+/// `        x: f64,` and the end of the line, with a type parameter for the
+/// type.
+const VARIANT_FIELD: usize = "        x: T,\n".len();
+
+/// How many bytes of Rust the fields that error classes inherit may take in
+/// a program. Each class has all the fields of those above it: 2,000 fields
+/// and as many classes below them, 74 KB, were 156 MB (issue #388). What is
+/// past the limit is left out with the reason.
+pub(super) const INHERITED_BYTES: usize = 4 << 20;
 
 /// How many parts the fields of one intersection may be read from, itself
-/// included. `type A = B & C` where B and C hold the same next alias reads
-/// twice as many per level (issue #137).
+/// included.
 pub(super) const INTERSECTION_PARTS: usize = 4096;
 
 /// The tag field of a tagged union and, per member, its tag values, how
@@ -683,6 +872,13 @@ enum Wanted<'c> {
 }
 
 impl<'p> Types<'p> {
+    /// [`classes_above`] by the names of the program.
+    pub fn above(&self, class: &'p ir::Class) -> Vec<(&'p str, &'p ir::Class)> {
+        classes_above(class, |file, name| {
+            self.items.get(&(file, name)).map(|(_, item)| *item)
+        })
+    }
+
     pub fn new(program: &'p Program, modules: BTreeMap<String, String>) -> Types<'p> {
         let mut types = Types {
             program,
@@ -699,6 +895,13 @@ impl<'p> Types<'p> {
             numbers: names::Numbers::default(),
             anon: BTreeMap::new(),
             unnamed_bytes: 0,
+            unnamed_most: UNNAMED_BYTES,
+            unnamed_text: 0,
+            unnamed_text_most: UNNAMED_TEXT,
+            unnamed_full: None,
+            trait_names: Vec::new(),
+            inherited_bytes: 0,
+            left_out: BTreeMap::new(),
             left_behind: false,
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
@@ -844,6 +1047,12 @@ impl<'p> Types<'p> {
     /// ([`Types::close_traits`]), then puts a `Box` where one would hold
     /// itself by value ([`Types::close_circles`]).
     pub fn declare_all(&mut self) {
+        self.declare_within(refused::ROUNDS);
+    }
+
+    /// [`Types::declare_all`]; past `rounds` times again every type left is
+    /// refused.
+    pub(super) fn declare_within(&mut self, rounds: usize) {
         let mut ordered = Vec::new();
         for module in &self.program.modules {
             for item in &module.items {
@@ -852,15 +1061,18 @@ impl<'p> Types<'p> {
                 }
             }
         }
-        loop {
+        for round in 0.. {
             for key in &ordered {
                 let _ = self.resolve(&key.0, &key.1);
             }
             let mut written = self.close_unused_params();
             written.extend(self.close_traits());
-            let Some(refused) = self.refused_to_take_back(written) else {
+            let Some(mut refused) = self.refused_to_take_back(written) else {
                 break;
             };
+            if round >= rounds {
+                self.refuse_the_rest(&mut refused, rounds);
+            }
             self.start_over(refused);
         }
         self.close_circles();
@@ -1132,19 +1344,63 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         self.t().claim(module, names::pascal(hint))
     }
 
-    /// Counts the unnamed type made of `parts` at the place `hint` against
-    /// [`UNNAMED_BYTES`]; `Err` with the reason when it does not fit.
-    fn count_unnamed(&self, parts: &str, hint: &str) -> Result<(), String> {
+    /// Whether an unnamed type of `bytes` bytes of code fits in what is left
+    /// of `unnamed_most`; `Err` with the reason when not, and for every
+    /// one after it. Those are not even read: each interface of a long chain
+    /// went down the whole of it to find that nothing fits (issue #170).
+    fn unnamed_fits(&self, bytes: usize) -> Result<(), String> {
         let mut types = self.t();
-        let bytes = types.unnamed_bytes + parts.len() + hint.len();
-        if bytes > UNNAMED_BYTES {
-            return Err(format!(
-                "이름 없는 타입이 너무 많습니다(구성과 이름을 합쳐 {}MiB까지). 타입에 이름을 지으면 한 번만 씁니다",
-                UNNAMED_BYTES >> 20
+        if types.unnamed_full.is_none() && types.unnamed_bytes + bytes > types.unnamed_most {
+            types.unnamed_full = Some(format!(
+                "이름 없는 타입이 너무 많습니다(코드로 {}KiB까지). 타입에 이름을 지으면 한 번만 씁니다",
+                types.unnamed_most >> 10
             ));
         }
-        types.unnamed_bytes = bytes;
-        Ok(())
+        types.unnamed_full.clone().map_or(Ok(()), Err)
+    }
+
+    /// Counts the unnamed type made of `parts` at the place `hint` against
+    /// [`UNNAMED_TEXT`], before what is inside it is read; `Err` with the
+    /// reason when it does not fit, and for every one after it.
+    fn hold_unnamed(&self, parts: &str, hint: &str) -> Result<(), String> {
+        {
+            let mut types = self.t();
+            types.unnamed_text += parts.len() + PLACE_HELD * hint.len();
+            if types.unnamed_full.is_none() && types.unnamed_text > types.unnamed_text_most {
+                types.unnamed_full = Some(format!(
+                    "이름 없는 타입이 너무 많습니다(구성과 자리 이름의 메모리로 {}MiB까지). 타입에 이름을 지으면 한 번만 씁니다",
+                    types.unnamed_text_most >> 20
+                ));
+            }
+        }
+        self.unnamed_fits(0)
+    }
+
+    /// Why the object type `ty` at the place `hint` is refused before its
+    /// fields are read: no unnamed type fits any more, and none at a place
+    /// of this name was written, which `ty` could be. To read the fields of
+    /// a large type at every place only to refuse it took the square of the
+    /// program (review of PR #399).
+    fn unnamed_left_out(&self, ty: &Type, module: &str, hint: &str) -> Option<String> {
+        let types = self.t();
+        let reason = types.unnamed_full.as_ref()?;
+        if let Type::Intersection { types } = ty
+            && !(types.iter()).all(|t| {
+                matches!(
+                    t,
+                    Type::Object { .. } | Type::Intersection { .. } | Type::Named { .. }
+                )
+            })
+        {
+            // Not an object, which is a reason of its own.
+            return None;
+        }
+        let place = format!("struct:{hint}:");
+        let written = (types.anon)
+            .range((module.to_string(), place.clone())..)
+            .next()
+            .is_some_and(|((m, text), _)| m == module && text.starts_with(&place));
+        (!written).then(|| reason.clone())
     }
 
     /// Declares one item (the first time [`Pass::resolve`] meets it).
@@ -1231,6 +1487,41 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let entry = types.declared.get_mut(&key).expect("present");
         entry.kind = Some(kind);
         entry.result = Some(result);
+    }
+
+    /// Adds the declaration of an unnamed type, with the type parameters it
+    /// met, to the header of `module` if its code fits ([`UNNAMED_BYTES`]).
+    /// Counted as it is written, not by what the type is made of: a union of
+    /// two interfaces is made of two names and writes all of their fields
+    /// once per value of the tag, and an object is made of all that is
+    /// inside it and writes only its own fields (issue #170).
+    fn push_unnamed(
+        &self,
+        module: &str,
+        name: &str,
+        plain: bool,
+        reads: bool,
+        body: DeclBody,
+    ) -> Result<Params, String> {
+        let params = self.params_met();
+        let decl = Decl {
+            name: name.to_string(),
+            type_params: params.names.clone(),
+            bounded: params.bounded.clone(),
+            plain,
+            reads,
+            body,
+        };
+        let bytes = decl.code(self.python).len();
+        self.unnamed_fits(bytes)?;
+        let mut types = self.t();
+        types.unnamed_bytes += bytes;
+        types
+            .decls
+            .entry(module.to_string())
+            .or_default()
+            .push(decl);
+        Ok(params)
     }
 
     /// Adds a declaration to the header of `module`.
@@ -1440,6 +1731,13 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     ///
     /// A loop over the parts still to read, not a function calling itself
     /// per alias: a chain of aliases is as long as the program makes it.
+    ///
+    /// A field of a later part of an intersection replaces an earlier one of
+    /// its name. So the parts are read from the last one, and what was met
+    /// before is done: a field of that name, and a whole alias or interface.
+    /// Read again at every place, `type A = B & C`, where both hold the same
+    /// next alias, took twice as many parts per level (issue #137), and an
+    /// interface of 1000 fields named 4000 times took 63 s (issue #170).
     fn object_fields<'a>(&self, ty: &'a Type) -> Result<Option<Vec<FlatField<'a>>>, String>
     where
         'p: 'a,
@@ -1449,11 +1747,13 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             /// The type of this alias has been read.
             Left((&'p str, &'p str)),
         }
+        // From the last to the first.
         let mut all: Vec<FlatField<'a>> = Vec::new();
-        // A field of a later part of an intersection replaces an earlier
-        // one of its name; an object type alone is taken as it is.
+        let mut names = BTreeSet::new();
+        // An object type alone is taken as it is.
         let mut merging = false;
         let mut inside = BTreeSet::new();
+        let mut done = BTreeSet::new();
         let mut parts = vec![Part::Read(ty)];
         let mut read = 0;
         while let Some(part) = parts.pop() {
@@ -1469,6 +1769,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 }
                 Part::Left(alias) => {
                     inside.remove(&alias);
+                    done.insert(alias);
                     continue;
                 }
             };
@@ -1476,21 +1777,25 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 Type::Object { fields } => fields,
                 Type::Intersection { types } => {
                     merging = true;
-                    parts.extend(types.iter().rev().map(Part::Read));
+                    parts.extend(types.iter().map(Part::Read));
                     continue;
                 }
                 Type::Named { name, file, args } if args.is_empty() => {
                     let item = self.t().items.get(&(file.as_str(), name.as_str())).copied();
                     match item {
-                        Some((_, Item::Interface(i)))
+                        Some((file, Item::Interface(i)))
                             if i.type_params.is_empty() && i.objects.is_none() =>
                         {
+                            if !done.insert((file, i.name.as_str())) {
+                                continue;
+                            }
                             &i.fields
                         }
                         Some((file, Item::TypeAlias(a))) if a.type_params.is_empty() => {
                             let circle = |name: &str| format!("자기 자신을 가리키는 별칭 {name}");
                             match self.alias_end((file, a.name.as_str()), a) {
                                 AliasEnd::Circle(name) => return Err(circle(name)),
+                                AliasEnd::Type(_, last) if done.contains(&last) => continue,
                                 AliasEnd::Type(ty, last) => {
                                     if !inside.insert(last) {
                                         return Err(circle(last.1));
@@ -1506,9 +1811,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 }
                 _ => return Ok(None),
             };
-            for field in fields {
-                if merging {
-                    all.retain(|f| f.name != field.name);
+            for field in fields.iter().rev() {
+                if merging && !names.insert(field.name.as_str()) {
+                    continue;
                 }
                 all.push(FlatField {
                     name: field.name.clone(),
@@ -1517,6 +1822,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 });
             }
         }
+        all.reverse();
         Ok(Some(all))
     }
 
@@ -1619,6 +1925,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         owner: &str,
     ) -> Result<Vec<FieldCode>, String> {
         let mut out: Vec<FieldCode> = Vec::new();
+        let (mut taken, mut numbers) = (HashSet::new(), names::Numbers::default());
         for f in fields {
             let hint = format!("{owner}{}", names::pascal(&f.name));
             let ty = self
@@ -1640,7 +1947,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             } else {
                 name
             };
-            let rust_name = names::unique(name, |n| out.iter().any(|o| o.rust_name == n));
+            let rust_name = numbers.unique(name, (), |n| taken.contains(n));
+            taken.insert(rust_name.clone());
             out.push(FieldCode {
                 ts_name: f.name.clone(),
                 rust_name,
@@ -1670,8 +1978,13 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             sequence: false,
             error: false,
         };
-        let params = params.unwrap_or_else(|| self.params_met());
-        self.push_decl(module, rust_name, &params, plain, reads, body);
+        let params = match params {
+            Some(params) => {
+                self.push_decl(module, rust_name, &params, plain, reads, body);
+                params
+            }
+            None => self.push_unnamed(module, rust_name, plain, reads, body)?,
+        };
         Ok(RTy::Named {
             path: format!("{rust_name}{}", generics(&params.names)),
             args: params.names.into_iter().map(RTy::Param).collect(),
@@ -1691,6 +2004,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         (tag, members): TaggedMembers<'c>,
         file: &str,
     ) -> Result<RTy, String> {
+        if params.is_none() {
+            // Every value of the tag writes the fields again, so a union far
+            // past the limit is refused before it is made.
+            let fields = (members.iter()).map(|(values, _, fields)| values.len() * fields.len());
+            self.unnamed_fits(fields.sum::<usize>() * VARIANT_FIELD)?;
+        }
         let mut variants: Vec<Variant> = Vec::new();
         for (values, tag_at, fields) in &members {
             for value in values {
@@ -1722,8 +2041,13 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             variants,
             tag_enum,
         };
-        let params = params.unwrap_or_else(|| self.params_met());
-        self.push_decl(module, rust_name, &params, plain, reads, body);
+        let params = match params {
+            Some(params) => {
+                self.push_decl(module, rust_name, &params, plain, reads, body);
+                params
+            }
+            None => self.push_unnamed(module, rust_name, plain, reads, body)?,
+        };
         Ok(RTy::Named {
             path: format!("{rust_name}{}", generics(&params.names)),
             args: params.names.into_iter().map(RTy::Param).collect(),
@@ -1837,10 +2161,15 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         // Failure<T> extends Error` is E0107 in `src/thrown.rs`, and the
         // whole crate fails (issue #226).
         // A class that extends one has its fields and takes its arguments.
-        let mut above = class;
-        for _ in 0..class.error_chain.len() {
+        let mut line = vec![class];
+        line.extend(
+            classes_above(class, |file, name| self.item(file, name))
+                .iter()
+                .map(|(_, c)| *c),
+        );
+        for above in line.iter().take(class.error_chain.len()) {
             if !above.type_params.is_empty() {
-                let whose = if std::ptr::eq(above, class) {
+                let whose = if std::ptr::eq(*above, class) {
                     String::new()
                 } else {
                     format!("상위 클래스 {}: ", above.name)
@@ -1850,13 +2179,18 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     class.name
                 ));
             }
-            above = match &above.extends {
-                Some(Type::Named { name, file, .. }) => match self.item(file, name) {
-                    Some(Item::Class(parent)) => parent,
-                    _ => break,
+        }
+        let mut left_out = LeftOut::default();
+        let mut held = Vec::new();
+        for given in self.fields_of(&line, &mut left_out) {
+            let f = given.field;
+            match given.at {
+                0 => held.push(given),
+                _ => match self.holds_above(f, file, module, rust_name).await {
+                    Ok(()) => held.push(given),
+                    Err(reason) => left_out.add(&f.name, reason),
                 },
-                _ => break,
-            };
+            }
         }
         let params = self.params(module, file, &class.name, &class.type_params);
         let (bounded, generics) = (generics(&params.bounded), generics(&params.names));
@@ -1868,39 +2202,61 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         } else {
             &["name", "message"]
         };
+        let mut firsts = Vec::new();
+        let inherits =
+            class.constructor.is_none() && line[1..].iter().any(|c| c.constructor.is_some());
         if !class.error_chain.is_empty() {
             for &name in inherited {
-                if !class.fields.iter().any(|f| f.name == name) {
+                if !held.iter().any(|given| given.field.name == name) {
                     flat.push(FlatField {
                         name: name.into(),
                         ty: &Type::String,
                         optional: false,
                     });
+                    firsts.push(match inherits {
+                        true => FirstValue::Above,
+                        false => FirstValue::Written(None),
+                    });
                 }
             }
         }
-        flat.extend(
-            class
-                .fields
-                .iter()
-                .filter(|f| !f.is_static)
-                .map(|f| FlatField {
-                    name: f.name.clone(),
-                    ty: &f.ty,
-                    optional: f.optional,
-                }),
-        );
+        for given in &held {
+            let (at, f) = (given.at, given.field);
+            flat.push(FlatField {
+                name: f.name.clone(),
+                ty: &f.ty,
+                optional: f.optional,
+            });
+            let init = &f.initializer;
+            // A class attribute of Python hides the one above it, but not
+            // what an `__init__` sets. In TypeScript the value written last
+            // counts, and `code: number` without one may clear the field,
+            // as the program is compiled. An inherited constructor sets
+            // `name` and `message` without a word of them.
+            let again = given.again || inherits && inherited.contains(&f.name.as_str());
+            let again = again && (init.is_none() || self.python && inherits);
+            firsts.push(if given.hidden {
+                FirstValue::Unclear
+            } else if at > 0 && inherits {
+                FirstValue::Above
+            } else if again {
+                FirstValue::Unclear
+            } else {
+                FirstValue::Written(init.clone())
+            });
+        }
         let mut fields = self.fields_code(&flat, file, module, rust_name).await?;
         // Only `#name` fields are private at run time; TypeScript's
         // `private` keyword is erased, and JSON.stringify prints those.
         // The IR marks both as private; the class source tells them apart.
-        for field in fields.iter_mut() {
-            field.skip = class.fields.iter().any(|f| {
-                f.name == field.ts_name
-                    && f.private
-                    && class.snippet.source.contains(&format!("#{}", f.name))
-            });
+        let builtins = fields.len() - held.len();
+        for (field, given) in fields[builtins..].iter_mut().zip(&held) {
+            let f = given.field;
+            field.skip =
+                f.private && (line[given.at].snippet.source).contains(&format!("#{}", f.name));
         }
+        let mut above: Vec<bool> = vec![false; builtins];
+        above.extend(held.iter().map(|given| given.at > 0));
         if let Some(base) = &runtime_base {
             let rust_name = names::unique("base".to_string(), |n| {
                 fields.iter().any(|f| f.rust_name == n)
@@ -1915,24 +2271,26 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     skip: true,
                 },
             );
+            firsts.insert(0, FirstValue::Written(None));
+            above.insert(0, false);
+        }
+        if left_out.count > 0 {
+            (self.t().left_out).insert((module.to_string(), rust_name.to_string()), left_out);
         }
         let plain = fields.iter().all(|f| f.ty.is_plain());
         self.t().class_fields.insert(
             (module.to_string(), rust_name.to_string()),
             fields
                 .iter()
-                .map(|f| {
-                    let init = class
-                        .fields
-                        .iter()
-                        .find(|c| c.name == f.ts_name)
-                        .and_then(|c| c.initializer.clone());
-                    (
-                        f.rust_name.clone(),
-                        f.ty.clone(),
-                        init,
-                        inherited.contains(&f.ts_name.as_str()),
-                    )
+                .zip(firsts)
+                .zip(above)
+                .map(|((f, first), above)| ClassField {
+                    ts_name: f.ts_name.clone(),
+                    rust_name: f.rust_name.clone(),
+                    ty: f.ty.clone(),
+                    first,
+                    builtin: inherited.contains(&f.ts_name.as_str()),
+                    above,
                 })
                 .collect(),
         );
@@ -1975,6 +2333,91 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             hashable: false,
             class: true,
         })
+    }
+
+    /// The fields of the first class of `line`, which holds an error class
+    /// and the project classes above it, or one other class (issue #388).
+    /// Those of the classes above come first, and one that is said again
+    /// keeps its place, as in the original. `left_out`: those no struct can
+    /// hold beside another of the name, with the reasons.
+    fn fields_of(&self, line: &[&'c ir::Class], left_out: &mut LeftOut) -> Vec<Given<'c>> {
+        // In Python an attribute that `__init__` sets is there once that has
+        // run: above a class whose own does not call it, only class
+        // attributes are left. The one of a dataclass sets the fields of the
+        // dataclasses above it.
+        let root = line[0].error_chain.last().map_or("", String::as_str);
+        let ends = line
+            .iter()
+            .position(|c| {
+                let init = c.constructor.as_ref().filter(|_| self.python);
+                init.is_some_and(|init| !calls_init_above(init, root))
+            })
+            .unwrap_or(line.len());
+        let generated = line.get(ends).is_some_and(|c| made_by_dataclass(c));
+        let mut given: Vec<Given> = Vec::new();
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        let mut said: HashSet<&str> = HashSet::new();
+        for (at, by) in line.iter().enumerate().rev() {
+            let set = at <= ends || generated && is_dataclass(by);
+            for field in &by.fields {
+                let place = places.get(field.name.as_str()).copied();
+                if field.is_static || !set && field.initializer.is_none() {
+                    if let Some(place) = place {
+                        given[place].hidden = true;
+                    }
+                    continue;
+                }
+                let new = Given {
+                    at,
+                    field,
+                    hidden: false,
+                    again: said.contains(field.name.as_str()),
+                };
+                match place {
+                    Some(place) if given[place].at != at => {
+                        let above = &given[place];
+                        if of_one_class(line[above.at], above.field, self.python)
+                            || of_one_class(by, field, self.python)
+                        {
+                            let name = cut(&by.name, CAUSE / 2);
+                            left_out.add(
+                                &field.name,
+                                format!("{name}에도 같은 이름이 있고 한쪽이 비공개임"),
+                            );
+                        }
+                        given[place] = new;
+                    }
+                    _ => {
+                        places.entry(&field.name).or_insert(given.len());
+                        given.push(new);
+                    }
+                }
+            }
+            said.extend(by.fields.iter().map(|field| field.name.as_str()));
+        }
+        given
+    }
+
+    /// Whether the struct `owner` can have the field `f` of a class above
+    /// it: a type the rules know, within [`INHERITED_BYTES`].
+    async fn holds_above(
+        &self,
+        f: &'c ir::ClassField,
+        file: &str,
+        module: &str,
+        owner: &str,
+    ) -> Result<(), String> {
+        if self.t().inherited_bytes > INHERITED_BYTES {
+            return Err(format!(
+                "프로그램의 물려받은 필드가 너무 많음({}MiB까지)",
+                INHERITED_BYTES >> 20
+            ));
+        }
+        let hint = format!("{owner}{}", names::pascal(&f.name));
+        let ty = self.value(&f.ty, file, module, &hint).await?;
+        // Its line in the struct and the one in the constructor.
+        self.t().inherited_bytes += 40 + 3 * f.name.len() + ty.owned().len();
+        Ok(())
     }
 
     /// A Python `Enum` as a `Copy` enum (`Color.RED` is `Color::Red`).
@@ -2237,6 +2680,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             }
             Type::Union { types } => self.union(types, file, module, hint).await?,
             Type::Intersection { .. } | Type::Object { .. } => {
+                if let Some(reason) = self.unnamed_left_out(ty, module, hint) {
+                    return Err(reason);
+                }
                 let fields = self
                     .object_fields(ty)?
                     .ok_or_else(|| "객체가 아닌 타입의 교차 타입".to_string())?;
@@ -2479,7 +2925,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             if let Some(name) = self.unnamed(&parts) {
                 return Err(format!("자기 자신을 담는 이름 없는 유니언 {name}"));
             }
-            self.count_unnamed(&parts, hint)?;
+            self.hold_unnamed(&parts, hint)?;
             let name = self.claim_unnamed(module, hint);
             self.begin_unnamed(&parts, &name);
             let ty = self
@@ -2503,7 +2949,10 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     ) -> Result<RTy, String> {
         let shape: Vec<String> = fields
             .iter()
-            .map(|f| format!("{}{}:{:?}", f.name, if f.optional { "?" } else { "" }, f.ty))
+            .map(|f| {
+                let optional = if f.optional { "?" } else { "" };
+                format!("{}{optional}:{:?}", part_name(&f.name), f.ty)
+            })
             .collect();
         let shape = shape.join(",");
         let key = (module.to_string(), format!("struct:{hint}:{shape}"));
@@ -2516,7 +2965,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         if let Some(name) = self.unnamed(&parts) {
             return Err(format!("자기 자신을 담는 이름 없는 객체 타입 {name}"));
         }
-        self.count_unnamed(&parts, hint)?;
+        self.hold_unnamed(&parts, hint)?;
         let name = self.claim_unnamed(module, hint);
         self.begin_unnamed(&parts, &name);
         let ty = self.declare_struct(module, &name, None, fields, file).await;
@@ -2528,11 +2977,32 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     }
 }
 
+/// The name of a field in the text an unnamed object type is told apart by
+/// ([`Pass::anonymous_struct`]): `name:type`, `name?:type` for an optional
+/// one, with `,` between two. Those three letters in a name get a `\` in
+/// front, and so does a `\`: the one field `"a:String,b": number` read as
+/// the two fields `a: string; b: number`, and at a place of the same name
+/// took the struct declared for them (issue #170).
+fn part_name(name: &str) -> std::borrow::Cow<'_, str> {
+    const MARKS: [char; 4] = [':', ',', '?', '\\'];
+    if !name.contains(MARKS) {
+        return name.into();
+    }
+    let mut escaped = String::with_capacity(name.len() + 2);
+    for c in name.chars() {
+        if MARKS.contains(&c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped.into()
+}
+
 /// How many bytes of the program's text a reason shows at its end, so that
 /// the cause is whole in what [`on_the_way`] keeps of a long way (issue
 /// #151: of a union with 250 members only the last ones were left, not
 /// that it was a union).
-const CAUSE: usize = 300;
+pub(super) const CAUSE: usize = 300;
 
 /// The members of a union the rules cannot move: the first ones that fit
 /// in [`CAUSE`], and how many more there are.

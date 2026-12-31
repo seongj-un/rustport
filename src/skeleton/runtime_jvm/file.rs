@@ -145,13 +145,13 @@ impl File {
     }
 
     /// `f.createNewFile()`: `false` when there is one already.
-    pub fn create_new_file(&self) -> Result<bool, Throwable> {
+    pub fn rt_create_new_file(&self) -> Result<bool, Throwable> {
         let failed = |reason: &str| Err(Throwable::new("java.io.IOException", reason));
         let Some(place) = disk::place(&self.0) else {
             return failed("Invalid file path");
         };
         let mut new = fs::OpenOptions::new();
-        match disk::open(&place, new.write(true).create_new(true), true)? {
+        match disk::rt_open(&place, new.write(true).create_new(true), true)? {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => failed(&system_text(&e)),
@@ -159,20 +159,19 @@ impl File {
     }
 
     /// `f.mkdir()`: whether it made the folder.
-    pub fn mkdir(&self) -> bool {
-        disk::place(&self.0).is_some_and(|place| disk::make_folder(&place).or_throw().is_ok())
+    pub fn rt_mkdir(&self) -> bool {
+        disk::place(&self.0).is_some_and(|place| disk::rt_mkdir(&place).or_throw().is_ok())
     }
 
     /// `f.mkdirs()`: whether it made the folder, and those above it that
     /// were not there.
-    pub fn mkdirs(&self) -> bool {
-        !self.exists() && (self.mkdir() || self.make_with_parents().is_some())
-    }
-
-    fn make_with_parents(&self) -> Option<()> {
-        let whole = disk::canonical(&disk::place(&self.0)?).ok()?;
-        disk::make_folders(whole.parent()?).or_throw().ok()?;
-        disk::make_folder(&whole).or_throw().ok()
+    pub fn rt_mkdirs(&self) -> bool {
+        let with_parents = || {
+            let whole = disk::canonical(&disk::place(&self.0)?).ok()?;
+            disk::rt_mkdirs(whole.parent()?).or_throw().ok()?;
+            disk::rt_mkdir(&whole).or_throw().ok()
+        };
+        !self.exists() && (self.rt_mkdir() || with_parents().is_some())
     }
 }
 

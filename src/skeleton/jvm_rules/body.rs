@@ -41,11 +41,10 @@ impl<'p> Gen<'p> {
         let name = self.names.methods[id][at].clone();
         let seen = self.seen(id, (id, at))?;
         let Some(f) = m.func else {
-            let field = m.field.unwrap_or_default();
+            let fields = self.field_names(id, &mut names::Given::default());
+            let (member, field) = &fields[m.field.unwrap_or_default()];
             let java = format!("{}.{}", decl.name, m.java);
-            let ty = &decl.fields()[field].ty;
-            let copied = self.at(id).is_copy(ty);
-            let member = naming::value(&decl.fields()[field].name);
+            let copied = self.at(id).is_copy(&field.ty);
             let body = if copied {
                 format!("self.{member}")
             } else {
@@ -94,12 +93,12 @@ impl<'p> Gen<'p> {
             );
         }
         if is_abstract {
-            return Ok(());
+            return self.super_calls(id, (id, at));
         }
         let guarded = is_static && self.guards(id);
         let code = match (asks, guarded) {
             (true, _) => self.code_name((id, at)),
-            (_, true) => format!("{}_body", names::bare(&name)),
+            (_, true) => self.body_name(id, &name),
             _ => name.clone(),
         };
         let public = !guarded;
@@ -131,7 +130,28 @@ impl<'p> Gen<'p> {
                 ),
             );
         }
-        self.super_calls(id, at)
+        self.super_calls(id, (id, at))
+    }
+
+    /// A name for the code of the function `name`, which another one of that
+    /// name runs after the static initialiser.
+    pub(super) fn body_name(&mut self, id: Id, name: &str) -> String {
+        let name = format!("{}_body", names::bare(name));
+        self.functions(id).give(name, |_| Vec::new())
+    }
+
+    /// The names that the functions of a type have.
+    pub(super) fn functions(&mut self, id: Id) -> &mut names::Given {
+        let (decls, names) = (&self.decls, &self.names);
+        self.functions.entry(id).or_insert_with(|| {
+            let mut given = names::Given::default();
+            let methods = names.of_type(decls, id);
+            methods.iter().for_each(|n| given.reserve(n.to_string()));
+            let late = names.late[id].iter().filter(|_| decls[id].late);
+            let constructors = names.constructors[id].iter().chain(late);
+            constructors.for_each(|n| given.reserve(n.clone()));
+            given
+        })
     }
 
     /// `Main.add`, with the parameter types of one of several.
@@ -450,18 +470,35 @@ impl<'p> Gen<'p> {
     }
 }
 
+/// The most characters of the exceptions that are named at one function. The
+/// front end gives up to 64, and each function that calls one has them too.
+const MOST_NAMED: usize = 1_000;
+
+/// The names that fit, and how many more there are.
+fn named(names: &[String]) -> String {
+    let mut text = String::new();
+    let mut long = 0;
+    for (i, name) in names.iter().enumerate() {
+        let comma = if i == 0 { "" } else { ", " };
+        let next = format!("{comma}`{}`", crate::text::escape_controls(name));
+        long += next.chars().count();
+        if long > MOST_NAMED {
+            let rest = names.len() - i;
+            return match i {
+                0 => format!("exceptions with long names ({rest})"),
+                _ => format!("{text} and {rest} more"),
+            };
+        }
+        text.push_str(&next);
+    }
+    text
+}
+
 /// What the prompt says about the code of a method or constructor of a type
 /// with the parameters `around`, a sentence each: only what the code itself
 /// does not show.
 pub(super) fn facts(f: &Function, around: &[String]) -> Vec<String> {
     let mut facts = Vec::new();
-    let list = |names: &[String]| {
-        let names: Vec<String> = names
-            .iter()
-            .map(|n| format!("`{}`", crate::text::escape_controls(n)))
-            .collect();
-        names.join(", ")
-    };
     if !f.raises.is_empty() {
         let because = match f.throws_because.is_empty() {
             true => String::new(),
@@ -469,7 +506,7 @@ pub(super) fn facts(f: &Function, around: &[String]) -> Vec<String> {
         };
         facts.push(format!(
             "A call can end in {}{}: give it back as the `Err`.",
-            list(&f.raises),
+            named(&f.raises),
             crate::text::escape_controls(&because)
         ));
     }
@@ -477,7 +514,7 @@ pub(super) fn facts(f: &Function, around: &[String]) -> Vec<String> {
     if !traps.is_empty() {
         facts.push(format!(
             "Its own code can also end in {}, which nothing in the program catches: end such a call of the runtime with `.or_throw()`.",
-            list(traps)
+            named(traps)
         ));
     }
     let words = source::tokens(&f.snippet.source, 1);
@@ -491,3 +528,50 @@ pub(super) fn facts(f: &Function, around: &[String]) -> Vec<String> {
 
 /// The class's code for methods of a JDK interface: the Rust name, and where.
 type Answers = Vec<(String, (Id, usize))>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What stands between `can end in ` and `: give it back`.
+    fn told(raises: &[String]) -> String {
+        let f = serde_json::json!({
+            "name": "f", "exported": true, "type_params": [], "params": [],
+            "returns": { "kind": "void" },
+            "generator": false, "is_async": false, "arrow": false, "throws": true,
+            "snippet": { "span": { "line": 1, "column": 1, "end_line": 1 }, "source": "void f() {}" },
+            "raises": raises,
+        });
+        let facts = facts(&serde_json::from_value(f).unwrap(), &[]);
+        let [fact] = &facts[..] else {
+            panic!("{facts:?}");
+        };
+        let names = fact.strip_prefix("A call can end in ").unwrap();
+        let names = names.strip_suffix(": give it back as the `Err`.");
+        names.unwrap().to_string()
+    }
+
+    /// As many as fit are named, up to the last character. The longest list
+    /// of the public programs has 18.
+    #[test]
+    fn a_function_names_the_exceptions_that_fit_and_counts_the_others() {
+        let names = |n: usize, long: usize| vec!["x".repeat(long); n];
+        let shown = |raises: &[String]| told(raises).matches('`').count() / 2;
+        assert_eq!(told(&names(2, 3)), "`xxx`, `xxx`");
+        assert_eq!(shown(&names(18, 50)), 18);
+        // 48 for each with its marks, 2 for each comma, and 2 more.
+        let mut full = names(20, 46);
+        full[0].push_str("xx");
+        assert_eq!(told(&full).chars().count(), 1_000);
+        assert_eq!(shown(&full), 20);
+        full[19].push('x');
+        assert_eq!(shown(&full), 19);
+        assert!(told(&full).ends_with("x` and 1 more"), "{}", told(&full));
+        full.extend(names(40, 500));
+        assert_eq!(shown(&full), 19);
+        assert!(told(&full).ends_with("x` and 41 more"), "{}", told(&full));
+        // A name is there as a whole or not at all.
+        assert_eq!(shown(&names(1, 998)), 1);
+        assert_eq!(told(&names(3, 999)), "exceptions with long names (3)");
+    }
+}

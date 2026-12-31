@@ -5,9 +5,11 @@ use std::fmt;
 use std::ops::Deref;
 use std::rc::Rc;
 
+use super::collection::Action;
 use super::exceptions::{illegal_argument, stream_closed};
+use super::pipeline::{self, Facts, Pipe, Step};
 use super::reader::Source;
-use super::{JString, Object, Reader, Throwable};
+use super::{JString, Object, Reader, Stream, Throwable};
 
 /// A Java `BufferedReader`: a [`Reader`], whose methods it has too, that
 /// gives lines. Copies are the same one, and take turns.
@@ -86,30 +88,73 @@ impl BufferedReader {
     }
 }
 
+impl BufferedReader {
+    /// `r.lines()`: the lines that `readLine` gives, each read when the
+    /// stream asks for it. `UncheckedIOException` when it cannot be read.
+    pub fn lines(&self) -> Stream<'static, JString> {
+        Stream(Pipe::of(LineByLine(self.clone()), Facts::default()))
+    }
+
+    /// The same as a stream that calls `on_close` when it is closed.
+    pub(super) fn lines_closing(&self, on_close: impl Fn() + 'static) -> Stream<'static, JString> {
+        Stream(Pipe::closing(LineByLine(self.clone()), on_close))
+    }
+}
+
+/// The lines of a reader as a stream takes them.
+struct LineByLine(BufferedReader);
+
+impl pipeline::Source<JString> for LineByLine {
+    fn size(&mut self) -> Option<i64> {
+        None
+    }
+
+    fn all(&mut self, to: &mut Action<'_, JString>) -> Step {
+        while self.one(to)? {}
+        Ok(())
+    }
+
+    fn one(&mut self, to: &mut Action<'_, JString>) -> Result<bool, Throwable> {
+        let line = self.0.read_line().map_err(|e| match e.is_instance(IO) {
+            true => Throwable::from_cause("java.io.UncheckedIOException", e),
+            false => e,
+        })?;
+        let Some(line) = line else {
+            return Ok(false);
+        };
+        to(line)?;
+        Ok(true)
+    }
+}
+
+const IO: &str = "java.io.IOException";
+
 impl Lines {
     /// Whether there is a unit to give, which it reads when there is none.
     fn fill(&self, state: &mut State) -> Result<bool, Throwable> {
-        loop {
-            if state.at == state.units.len() {
+        while self.pass_newline(state)? {}
+        Ok(state.at < state.units.len())
+    }
+
+    /// Whether the next unit was the `\n` of a line that is given, which is
+    /// passed then. It reads at most once, when there is no next unit.
+    fn pass_newline(&self, state: &mut State) -> Result<bool, Throwable> {
+        if state.at == state.units.len() {
+            state.units.clear();
+            state.at = 0;
+            let read = self.from.0.fetch(&mut state.units, self.size);
+            if read.is_err() {
+                // What came before the exception is lost.
                 state.units.clear();
-                state.at = 0;
-                let read = self.from.0.fetch(&mut state.units, self.size);
-                if read.is_err() {
-                    // What came before the exception is lost.
-                    state.units.clear();
-                }
-                read?;
             }
-            let first = state.units.get(state.at);
-            let skip = state.skip_newline && first == Some(&NEWLINE);
-            if first.is_some() {
-                state.skip_newline = false;
-            }
-            if !skip {
-                return Ok(first.is_some());
-            }
-            state.at += 1;
+            read?;
         }
+        let Some(&first) = state.units.get(state.at) else {
+            return Ok(false);
+        };
+        let passed = std::mem::take(&mut state.skip_newline) && first == NEWLINE;
+        state.at += usize::from(passed);
+        Ok(passed)
     }
 }
 
@@ -156,7 +201,8 @@ impl Source for Lines {
             if state.at == state.units.len() && !self.from.0.ready()? {
                 return Ok(false);
             }
-            self.fill(state)?;
+            // What is wrong after the `\n` is for the next read to say.
+            self.pass_newline(state)?;
         }
         Ok(state.at < state.units.len() || self.from.0.ready()?)
     }

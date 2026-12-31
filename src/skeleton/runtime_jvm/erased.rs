@@ -7,7 +7,7 @@ use std::any::Any;
 use std::rc::Rc;
 
 use super::collection::{Sort, Walked, equal, equal_walks, walk_objects};
-use super::{Collection, Entry, HashMap, HashSet, Map, Object, V, unsupported};
+use super::{Collection, Entry, HashMap, HashSet, Map, Object, V, enum_map, unsupported};
 
 /// What decides which others it can equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,10 @@ trait Held {
     fn family(&self) -> Family;
     fn class(&self) -> String;
     fn is_sorted(&self) -> bool;
+    /// What the `equals` of an entry asks of its key and its value.
+    fn asks_for(&self) -> fn(&V, &V) -> bool {
+        V::equals
+    }
     fn size(&self) -> i32;
     /// The elements, or the keys and the values.
     fn items(&self) -> Vec<(V, V)>;
@@ -82,6 +86,12 @@ impl Erased {
         ))
     }
 
+    /// Whether one of the elements, keys or values is so.
+    pub(super) fn any(&self, is_so: fn(&V) -> bool) -> bool {
+        let items = self.0.items();
+        items.iter().any(|(x, value)| is_so(x) || is_so(value))
+    }
+
     /// `a == b`.
     pub(super) fn same(&self, other: &Erased) -> bool {
         self.0.same(other.0.as_any()).unwrap_or(false)
@@ -104,8 +114,8 @@ impl Erased {
         }
         if a.family() == Family::Entry {
             let (a, b) = (a.items(), b.items());
-            let mut pairs = a.iter().zip(&b);
-            return pairs.all(|(x, y)| x.0.equals(&y.0) && x.1.equals(&y.1));
+            let (mut pairs, equal) = (a.iter().zip(&b), self.0.asks_for());
+            return pairs.all(|(x, y)| equal(&x.0, &y.0) && equal(&x.1, &y.1));
         }
         // The one that is asked for the elements of the other. A sorted one
         // compares them, which may differ from what they are equal to.
@@ -125,11 +135,21 @@ impl Erased {
             }
             return items.all(|(x, _)| set.contains(&x));
         }
-        let map = HashMap::new();
-        for (key, value) in asked.items() {
-            map.put(key, value);
+        let map = |items: Vec<(V, V)>| {
+            let map = HashMap::new();
+            for (key, value) in items {
+                map.put(key, value);
+            }
+            map
+        };
+        let theirs = map(asked.items());
+        if a.class() == enum_map::CLASS && b.class() == enum_map::CLASS {
+            let ours = map(from.items());
+            let equal = |(key, x)| enum_map::equal_at(ours.get(&key).as_ref(), Some(&x));
+            return asked.items().into_iter().all(equal)
+                && items.all(|(key, _)| theirs.contains_key(&key));
         }
-        items.all(|(key, value)| map.get(&key).is_some_and(|x| value.equals(&x)))
+        items.all(|(key, value)| theirs.get(&key).is_some_and(|x| value.equals(&x)))
     }
 }
 
@@ -223,6 +243,10 @@ impl<K: Object, W: Object> Held for Entry<K, W> {
 
     fn is_sorted(&self) -> bool {
         false
+    }
+
+    fn asks_for(&self) -> fn(&V, &V) -> bool {
+        Entry::asks_for(self)
     }
 
     fn size(&self) -> i32 {

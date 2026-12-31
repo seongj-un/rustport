@@ -7,6 +7,7 @@
 //! the type before it (`shape_describe`). A type below that does not
 //! override it hands the call on.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ir::{ClassField, Function, JvmKind, Type};
@@ -14,8 +15,8 @@ use crate::skeleton::names;
 
 use super::decls::{Form, Id, Leaf, has, substitute};
 use super::items::{indented, matching};
-use super::types::{Sig, angle};
-use super::{Gen, Put};
+use super::types::{Sig, Types, angle};
+use super::{Gen, Put, naming};
 
 /// A class behind a [`Form::Closed`] type.
 pub(super) struct Variant {
@@ -95,21 +96,7 @@ impl<'p> Gen<'p> {
             );
         }
         let equals = match self.special(id, "equals(java.lang.Object)") {
-            Some(at) => {
-                let wrapped = matches!(
-                    self.decls[at.0].methods[at.1]
-                        .func
-                        .and_then(|f| f.params.first())
-                        .map(|p| &p.ty),
-                    Some(Type::JvmNullable { .. })
-                );
-                let other = if wrapped {
-                    "&Some(jvm::v(other))"
-                } else {
-                    "&jvm::v(other)"
-                };
-                self.closed_call(id, at, other)
-            }
+            Some(at) => self.closed_call(id, at, &self.other(id, "", at)),
             None => "self.to_v().equals(&other.to_v())".into(),
         };
         let _ = write!(
@@ -119,16 +106,7 @@ impl<'p> Gen<'p> {
             indented(&arms(&|_| "x.to_v()".into()), 8),
         );
         if let Some(at) = self.comparison(id) {
-            let ty = self.decls[at.0].methods[at.1]
-                .func
-                .and_then(|f| f.params.first())
-                .map(|p| &p.ty);
-            let other = match ty.and_then(|ty| self.decls.named(ty)) {
-                Some((named, _)) if named == id => "other",
-                Some(_) => "&other.clone().into()",
-                None => "&jvm::v(other)",
-            };
-            let call = self.closed_call(id, at, other);
+            let call = self.closed_call(id, at, &self.other(id, "", at));
             let _ = write!(
                 text,
                 "\n    fn compare_to(&self, other: &Self) -> Option<i32> {{\n        Some({call})\n    }}\n"
@@ -137,6 +115,9 @@ impl<'p> Gen<'p> {
             self.comparison(v.leaf.id).is_some() || self.decls[v.leaf.id].form == Form::Enum
         }) {
             text.push_str("\n    fn compare_to(&self, other: &Self) -> Option<i32> {\n        self.to_v().compare_to(&other.to_v())\n    }\n");
+        }
+        if self.decls[id].asks {
+            text.push_str("\n    fn asks(&self) -> bool {\n        self.to_v().asks()\n    }\n");
         }
         text.push_str("}\n");
         self.header(id).push_str(&text);
@@ -394,17 +375,8 @@ impl<'p> Gen<'p> {
             };
             return Ok(Seen { name, sig, returns });
         };
-        let mut f: Function = f.clone();
-        for p in &mut f.params {
-            p.ty = with(&p.ty);
-        }
-        f.returns = with(&f.returns);
-        let sig = types.signature(&f, false, None, Vec::new())?;
-        Ok(Seen {
-            name,
-            sig,
-            returns: f.returns,
-        })
+        let (sig, returns) = with_types(&types, f, &with)?;
+        Ok(Seen { name, sig, returns })
     }
 
     /// The name of the function with the method's own code: a longer one
@@ -415,11 +387,11 @@ impl<'p> Gen<'p> {
         if m.is_static || m.private || !self.decls.overridden(at.0, m.group) {
             return name.clone();
         }
-        let long = format!(
+        let long = naming::apart(format!(
             "{}_{}",
             names::snake_plain(&self.names.types[at.0]),
             names::bare(name)
-        );
+        ));
         let of_type = self.names.of_type(&self.decls, at.0);
         names::unique(long, |n| of_type.contains(n))
     }
@@ -508,15 +480,18 @@ impl<'p> Gen<'p> {
         let int = Type::JvmInt { bits: 32 };
         let (call, gives) = match signature {
             "getMessage()" if is_exception => (
-                "self.throwable.get_message()",
+                "self.throwable.as_ref().get_message()",
                 Type::JvmNullable {
                     target: Box::new(Type::String),
                 },
             ),
-            "toString()" if is_exception => {
-                ("jvm::Object::to_jstring(&self.throwable)", Type::String)
+            "toString()" if is_exception => (
+                "jvm::Object::to_jstring(self.throwable.as_ref())",
+                Type::String,
+            ),
+            "hashCode()" if is_exception => {
+                ("jvm::Object::hash_code(self.throwable.as_ref())", int)
             }
-            "hashCode()" if is_exception => ("jvm::Object::hash_code(&self.throwable)", int),
             "name()" if is_enum => ("jvm::JString::from(jvm::Enum::name(self))", Type::String),
             "ordinal()" if is_enum => ("jvm::Enum::ordinal(self)", int),
             "toString()" => ("jvm::Object::to_jstring(self)", Type::String),
@@ -597,10 +572,8 @@ impl<'p> Gen<'p> {
                 continue;
             };
             let names = self.names.methods[at].iter().map(|m| {
-                given.give(
-                    format!("{}_{}", names::snake_plain(&variant), names::bare(m)),
-                    |_| vec![],
-                )
+                let long = format!("{}_{}", names::snake_plain(&variant), names::bare(m));
+                given.give(naming::apart(long), |_| vec![])
             });
             let names: Vec<String> = names.collect();
             if at == body {
@@ -611,17 +584,26 @@ impl<'p> Gen<'p> {
     }
 
     /// The method of `group` that an object of the class `id` answers to:
-    /// where it is declared, nearest first, or the one of a superclass that
-    /// answers for an interface's without saying so.
+    /// where it is declared, nearest first. That of a superclass and that of
+    /// an interface it knows nothing of can be one function of `id`, by their
+    /// name: then it has the parameters of the nearest.
     fn reached(&self, id: Id, group: usize) -> Option<(Id, usize)> {
         let mut ids = vec![id];
         ids.extend(self.decls.above(id));
-        ids.into_iter().find_map(|d| {
-            let at = self.decls[d]
-                .methods
-                .iter()
-                .position(|m| m.group == group)?;
-            Some((d, at))
+        let nearest = |is: &dyn Fn(Id, usize) -> bool| {
+            ids.iter().find_map(|d| {
+                let mut all = 0..self.decls[*d].methods.len();
+                Some((*d, all.find(|at| is(*d, *at))?))
+            })
+        };
+        let found = nearest(&|d, at| self.decls[d].methods[at].group == group)?;
+        if self.decls.superclass(id).is_none() {
+            return Some(found);
+        }
+        let name = &self.names.methods[found.0][found.1];
+        nearest(&|d, at| {
+            let m = &self.decls[d].methods[at];
+            !m.is_static && !m.private && self.names.methods[d][at] == *name
         })
     }
 
@@ -649,17 +631,9 @@ impl<'p> Gen<'p> {
         let m = &self.decls[at.0].methods[at.1];
         let above = self.decls.args_above(leaf, at.0).unwrap_or_default();
         if let Some(f) = m.func {
-            let mut f: Function = f.clone();
-            for p in &mut f.params {
-                p.ty = with(&substitute(&p.ty, self.decls[at.0].type_params(), &above));
-            }
-            f.returns = with(&substitute(
-                &f.returns,
-                self.decls[at.0].type_params(),
-                &above,
-            ));
-            seen.sig = types.signature(&f, false, None, Vec::new())?;
-            seen.returns = f.returns;
+            let params = self.decls[at.0].type_params();
+            let with = |ty: &Type| with(&substitute(ty, params, &above));
+            (seen.sig, seen.returns) = with_types(&types, f, &with)?;
         } else {
             seen.returns = with(&seen.returns);
             seen.sig.returns = types.owned(&seen.returns)?;
@@ -671,13 +645,25 @@ impl<'p> Gen<'p> {
     /// code that the object has for it.
     pub(super) fn inherited(&mut self, id: Id) -> Result<(), String> {
         let ty = self.names.types[id].clone();
-        let mut given: Vec<String> = self.names.methods[id].clone();
+        if let Some(two) = self.apart(id) {
+            let [one, other] = two.map(|(of, at)| &self.decls[of].methods[at]);
+            let what = match one.signature == other.signature {
+                true => "give",
+                false => "take",
+            };
+            let [of, by] = two.map(|(of, _)| &self.decls[of].name);
+            return Err(format!(
+                "the class {} with the method {} of {of} and that of {by}, which differ in what they {what}",
+                self.decls[id].name, one.java
+            ));
+        }
+        let mut given: BTreeSet<String> = self.names.methods[id].iter().cloned().collect();
         let form = self.decls[id].form;
         for at in self.decls.inherited(id) {
             let m = &self.decls[at.0].methods[at.1];
             let (group, java) = (m.group, format!("{}.{}", self.decls[at.0].name, m.java));
             let seen = self.seen(id, at)?;
-            if given.contains(&seen.name) {
+            if !given.insert(seen.name.clone()) {
                 continue;
             }
             let body = match form {
@@ -700,27 +686,133 @@ impl<'p> Gen<'p> {
                 }
                 _ => self.own_code(id, group, &seen)?,
             };
-            given.push(seen.name.clone());
             let signature = seen.sig.text(true, &seen.name, true);
             self.put(id, Put::rule(&ty, &seen.name, &java, signature, &body));
+            self.super_calls(id, at)?;
         }
         Ok(())
     }
 
-    /// `super.describe()` of a class that overrides it: `super_describe`.
-    pub(super) fn super_calls(&mut self, id: Id, at: usize) -> Result<(), String> {
-        let m = &self.decls[id].methods[at];
-        let (group, java) = (m.group, m.java);
-        if m.is_static || !self.decls[id].of_super.contains(java) {
-            return Ok(());
+    /// Two methods for which the class `id` has one function, as they have one
+    /// name, though the JVM runs other code for each: the nearest one of a
+    /// class, its own or one above it, and another one or that of an
+    /// interface. In a `Named<String>` its `Object who(T)` is not the `String
+    /// who(Object)` of a superclass, also where the class next to it is a
+    /// `Named<Object>` and overrides the two together.
+    fn apart(&self, id: Id) -> Option<[(Id, usize); 2]> {
+        let decls = &self.decls;
+        let classes: Vec<Id> =
+            std::iter::successors(Some(id), |class| decls.superclass(*class)).collect();
+        if classes.len() == 1 {
+            return None;
         }
-        let Some(code) = self.decls.above(id).into_iter().find_map(|a| {
-            let found = self.decls.implementation(a, group)?;
-            (found.0 != id).then_some(found)
-        }) else {
+        let name = |(of, at): (Id, usize)| &self.names.methods[of][at];
+        let method = |(of, at): (Id, usize)| &decls[of].methods[at];
+        let methods = |of: Id| {
+            let all = (0..decls[of].methods.len()).map(move |at| (of, at));
+            all.filter(|at| !method(*at).is_static && !method(*at).private)
+        };
+        let own: Vec<(Id, usize)> = classes.into_iter().flat_map(methods).collect();
+        let mut nearest = BTreeMap::new();
+        for at in &own {
+            nearest.entry(name(*at)).or_insert(*at);
+        }
+        let is_interface = |of: &Id| decls[*of].jvm.kind == JvmKind::Interface;
+        let asked = decls.above(id).into_iter().filter(is_interface);
+        let mut all = own.iter().copied().chain(asked.flat_map(methods));
+        all.find_map(|other| {
+            let taken = *nearest.get(name(other))?;
+            let runs = |at: &(Id, usize)| {
+                *at == taken || decls.overrides(method(taken), at.0, method(*at))
+            };
+            let one = if method(taken).is_abstract {
+                // It never runs: a class below has the code.
+                true
+            } else if is_interface(&other.0) {
+                let mut answers = own.iter().filter(|at| decls.same_in(id, **at, other));
+                answers.any(runs)
+            } else {
+                // One of the same signature that is not overridden is of
+                // another package: its class calls it whatever the object is.
+                let hidden = method(other).signature == method(taken).signature;
+                hidden || method(other).is_abstract || runs(&other)
+            };
+            (!one).then_some([taken, other])
+        })
+    }
+
+    /// `super.describe()` in the class `id`: `super_describe`. The method is
+    /// its own or, at `at`, that of a class above: then a class below can have
+    /// another one, which `self.describe()` is. `Shape.super.describe()` has
+    /// that name too, unless the class also calls the method of another one
+    /// above it: then it is `shape_super_describe`.
+    ///
+    /// The plain `super` in a method of an enum is `java.lang.Enum`, of which
+    /// it can override `toString()` alone: that gives the name of the
+    /// constant. In the body of a constant `super` is the enum. With both
+    /// there are `enum_super_to_string` and `shape_super_to_string`.
+    pub(super) fn super_calls(&mut self, id: Id, at: (Id, usize)) -> Result<(), String> {
+        let m = &self.decls[at.0].methods[at.1];
+        let (own, java, signature) = (m.group, m.java, &m.signature);
+        let named = self.decls[id].of_super.get(java);
+        let Some(named) = named.filter(|_| !m.is_static) else {
             return Ok(());
         };
-        let seen = self.seen(id, (id, at))?;
+        let is_enum = self.decls[id].jvm.kind == JvmKind::Enum;
+        let constants = &self.decls[id].subs;
+        let of_enum = is_enum && constants.iter().any(|c| self.decls[*c].asks_super(java));
+        let of_java = is_enum
+            && signature == "toString()"
+            && (self.decls[id].asks_super(java) || named.iter().any(|n| !n.is_empty()));
+        // Whose `super` it is, and where the code of its method is.
+        let mut calls: BTreeMap<Option<Id>, (Id, usize)> = BTreeMap::new();
+        for name in named {
+            let interface = self.decls.super_interface(id, name)?;
+            let there = interface.and_then(|i| self.decls.group_in(i, signature));
+            let group = there.unwrap_or(own);
+            // The plain `super` is the superclass and never an interface.
+            let class = match is_enum {
+                true => (of_enum && name.is_empty()).then_some(id),
+                false => self.decls.superclass(id),
+            };
+            let above = interface.or(class);
+            let code = above.and_then(|a| self.decls.implementation(a, group));
+            calls.extend(code.map(|code| (interface, code)));
+        }
+        // One without code here is the `super` of another overload.
+        let all = calls.len() == named.len();
+        let one = all && calls.values().collect::<BTreeSet<_>>().len() == 1;
+        for (interface, code) in calls {
+            let interface = interface.filter(|_| !one);
+            let whose = interface.or(of_java.then_some(id));
+            self.super_call(id, at, whose, code)?;
+            if one {
+                break;
+            }
+        }
+        if of_java {
+            let sig = self.seen(id, at)?.sig;
+            let sig = Sig {
+                returns: "jvm::JString".into(),
+                raises: false,
+                ..sig
+            };
+            let whose = of_enum.then_some("Enum");
+            self.put_super(id, at, whose, &sig, "jvm::Enum::name(self).into()");
+        }
+        Ok(())
+    }
+
+    /// One of the functions of [`Gen::super_calls`], which runs `code`; it has
+    /// the name of the type `whose` when that is there.
+    fn super_call(
+        &mut self,
+        id: Id,
+        at: (Id, usize),
+        whose: Option<Id>,
+        code: (Id, usize),
+    ) -> Result<(), String> {
+        let seen = self.seen(id, at)?;
         let to = self.seen(id, code)?;
         let up = self.names.path(&self.decls, &self.module(id), code.0, "");
         let of = format!("{up}::from(self.clone())");
@@ -735,17 +827,34 @@ impl<'p> Gen<'p> {
             returns: to.returns.clone(),
         };
         let body = self.hand_on(id, &of, &self.code_name(code), &from, &to)?;
+        let whose = whose.and_then(|i| self.decls[i].simple());
+        self.put_super(id, at, whose, &from.sig, &body);
+        Ok(())
+    }
+
+    /// `super_describe` in `id`, or `shape_super_describe` when it says
+    /// `whose` it is.
+    fn put_super(&mut self, id: Id, at: (Id, usize), whose: Option<&str>, sig: &Sig, body: &str) {
+        let java = self.decls[at.0].methods[at.1].java;
+        let named = &self.names.methods[at.0][at.1];
         let of_type = self.names.of_type(&self.decls, id);
-        let name = names::unique(format!("super_{}", names::bare(&seen.name)), |n| {
-            of_type.contains(n)
-        });
+        let (before, java) = match whose {
+            Some(whose) => (
+                format!("{}_", names::snake_plain(whose)),
+                format!("{}: {whose}.super.{java}", self.decls[id].name),
+            ),
+            None => (
+                String::new(),
+                format!("{}.super.{java}", self.decls[id].name),
+            ),
+        };
+        let name = format!("{before}super_{}", names::bare(named));
+        let name = names::unique(name, |n| of_type.contains(n));
         let ty = self.names.types[id].clone();
-        let java = format!("{}.super.{java}", self.decls[id].name);
         self.put(
             id,
-            Put::rule(&ty, &name, &java, from.sig.text(true, &name, true), &body),
+            Put::rule(&ty, &name, &java, sig.text(true, &name, true), body),
         );
-        Ok(())
     }
 
     /// A type that a lambda can be, or a class with type arguments of its
@@ -767,7 +876,11 @@ impl<'p> Gen<'p> {
         text.push_str("}\n");
         let _ = write!(
             text,
-            "\nimpl{bounds} jvm::Object for {name}{plain} {{\n    fn class_name(&self) -> &str {{\n        self.1.class_name()\n    }}\n\n    fn equals(&self, other: &Self) -> bool {{\n        self.1.equals(&other.1)\n    }}\n\n    fn hash_code(&self) -> i32 {{\n        self.1.hash_code()\n    }}\n\n    fn to_jstring(&self) -> jvm::JString {{\n        self.1.to_jstring()\n    }}\n\n    fn compare_to(&self, other: &Self) -> Option<i32> {{\n        self.1.compare_to(&other.1)\n    }}\n\n    fn same(&self, other: &Self) -> bool {{\n        self.1.same(&other.1)\n    }}\n\n    fn to_v(&self) -> jvm::V {{\n        self.1.clone()\n    }}\n}}\n"
+            "\nimpl{bounds} jvm::Object for {name}{plain} {{\n    fn class_name(&self) -> &str {{\n        self.1.class_name()\n    }}\n\n    fn equals(&self, other: &Self) -> bool {{\n        self.1.equals(&other.1)\n    }}\n\n    fn hash_code(&self) -> i32 {{\n        self.1.hash_code()\n    }}\n\n    fn to_jstring(&self) -> jvm::JString {{\n        self.1.to_jstring()\n    }}\n\n    fn compare_to(&self, other: &Self) -> Option<i32> {{\n        self.1.compare_to(&other.1)\n    }}\n\n    fn same(&self, other: &Self) -> bool {{\n        self.1.same(&other.1)\n    }}\n\n    fn to_v(&self) -> jvm::V {{\n        self.1.clone()\n    }}\n{}}}\n",
+            match self.decls[id].asks {
+                true => "\n    fn asks(&self) -> bool {\n        self.1.asks()\n    }\n",
+                false => "",
+            }
         );
         self.header(id).push_str(&text);
         for below in self.decls.below(id) {
@@ -836,7 +949,7 @@ impl<'p> Gen<'p> {
     }
 
     /// `v`, any object, as a type of the program: an `Option`.
-    fn downcast(&self, id: Id, of: Id, path: &str) -> String {
+    pub(super) fn downcast(&self, id: Id, of: Id, path: &str) -> String {
         match self.decls[of].form {
             Form::Closed | Form::Open => format!(
                 "{}::from_v(v)",
@@ -925,17 +1038,8 @@ impl<'p> Gen<'p> {
             };
             return Ok(Seen { name, sig, returns });
         };
-        let mut f: Function = f.clone();
-        for p in &mut f.params {
-            p.ty = with(&p.ty);
-        }
-        f.returns = with(&f.returns);
-        let sig = types.signature(&f, false, None, Vec::new())?;
-        Ok(Seen {
-            name,
-            sig,
-            returns: f.returns,
-        })
+        let (sig, returns) = with_types(&types, f, &with)?;
+        Ok(Seen { name, sig, returns })
     }
 
     /// The handle of a lambda for the functional interface `id`, whose one
@@ -995,6 +1099,33 @@ impl<'p> Gen<'p> {
     }
 }
 
+/// The signature of `f`, and what it gives, where `with` says what its types
+/// are there. A parameter of the type `T` is a `&T` where the method is
+/// declared, so it is a `&i32` for an `Integer`.
+fn with_types(
+    types: &Types,
+    f: &Function,
+    with: &dyn Fn(&Type) -> Type,
+) -> Result<(Sig, Type), String> {
+    let is_param = |ty: &Type| match ty {
+        Type::JvmNullable { target } => matches!(**target, Type::TypeParam { .. }),
+        ty => matches!(ty, Type::TypeParam { .. }),
+    };
+    let looked_at: Vec<bool> = f.params.iter().map(|p| is_param(&p.ty)).collect();
+    let mut f = f.clone();
+    for p in &mut f.params {
+        p.ty = with(&p.ty);
+    }
+    f.returns = with(&f.returns);
+    let mut sig = types.signature(&f, false, None, Vec::new())?;
+    for ((_, text), looked_at) in sig.params.iter_mut().zip(looked_at) {
+        if looked_at && !text.starts_with('&') {
+            text.insert(0, '&');
+        }
+    }
+    Ok((sig, f.returns))
+}
+
 /// The parameter `name`, whose type is written `have`, for one written
 /// `want`.
 pub(super) fn argument(name: &str, have: &str, want: &str) -> Result<String, String> {
@@ -1006,30 +1137,38 @@ pub(super) fn argument(name: &str, have: &str, want: &str) -> Result<String, Str
             .and_then(|t| t.strip_suffix('>'))
             .map(str::to_string)
     };
+    // One type, or two names of one type parameter.
+    let is_param = |ty: &str| ty.len() <= 2 && ty.chars().all(char::is_alphanumeric);
+    let same = |have: &str, want: &str| have == want || is_param(have) && is_param(want);
     match (have.strip_prefix('&'), want.strip_prefix('&')) {
-        (Some(have), Some(want)) => match optional(want) {
-            Some(inner) if inner == have => Ok(format!("&Some({name}.clone())")),
-            _ if optional(have).as_deref() == Some(want) => Err(format!(
+        (Some(have), Some(want)) => match (optional(have), optional(want)) {
+            (Some(have), Some(want)) if same(&have, &want) => Ok(name.into()),
+            (None, None) if same(have, want) => Ok(name.into()),
+            (None, Some(inner)) if same(have, &inner) => Ok(format!("&Some({name}.clone())")),
+            (Some(inner), None) if same(&inner, want) || want == "jvm::V" => Err(format!(
                 "a method whose parameter {name} may be null for one whose may not"
             )),
-            // Two names of one type parameter, or a wider type.
-            _ if have.chars().all(char::is_alphanumeric)
-                && want.chars().all(char::is_alphanumeric)
-                && have.len() <= 2
-                && want.len() <= 2 =>
-            {
-                Ok(name.into())
+            // Anything is an `Object`.
+            (_, None) if want == "jvm::V" => Ok(format!("&jvm::v({name})")),
+            (Some(_), Some(inner)) if inner == "jvm::V" => {
+                Ok(format!("&{name}.as_ref().map(jvm::v)"))
             }
+            (None, Some(inner)) if inner == "jvm::V" => Ok(format!("&Some(jvm::v({name}))")),
+            _ if super::types::differ_in_null(have, want) => Err(format!(
+                "a method whose parameter {name} is a {have} for one whose is a {want}"
+            )),
+            // A wider type.
             _ => Ok(format!("&{name}.clone().into()")),
         },
         (None, None) => match optional(want) {
             Some(inner) if inner == have => Ok(format!("Some({name})")),
             _ => Err(format!(
-                "a method whose parameter {name} is a {have} for one whose is a {want}"
+                "a method whose parameter {} is a {have} for one whose is a {want}",
+                name.trim_start_matches('*')
             )),
         },
-        _ => Err(format!(
-            "a method whose parameter {name} is a {have} for one whose is a {want}"
-        )),
+        // A number is one itself but where it stands for a type parameter.
+        (Some(have), None) => argument(&format!("*{name}"), have, want),
+        (None, Some(want)) => Ok(format!("&{}", argument(name, have, want)?)),
     }
 }

@@ -1,0 +1,10 @@
+name = "tally"
+lang = "java"
+description = "stdin의 이름=수를 더해 해시 맵 순서로 쓰는 시험용 CLI(Java 본문 채우기의 convert 시험용)"
+
+[original]
+build = ["javac", "-J-Xmx512m", "-J-XX:+UseSerialGC", "-J-XX:ActiveProcessorCount=2", "-J-XX:-UsePerfData", "--release", "25", "-d", "{bin}", "-sourcepath", "{src}", "{src}/tally/Main.java"]
+run = ["java", "-Xmx256m", "-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2", "-XX:-UsePerfData", "-cp", "{bin}", "tally.Main"]
+
+[rust]
+bin = "tally"

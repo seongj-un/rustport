@@ -42,11 +42,20 @@ include!("expected.rs");
 #[path = "tests_collections.rs"]
 mod collections;
 
+#[path = "tests_collectors.rs"]
+mod collectors;
+
 #[path = "tests_files.rs"]
 mod files;
 
 #[path = "tests_io.rs"]
 mod io;
+
+#[path = "tests_lines.rs"]
+mod lines;
+
+#[path = "tests_streams.rs"]
+mod streams;
 
 /// A string of the tables: U+10D800 to U+10DFFF stand for the unpaired
 /// surrogates, which a Rust string cannot hold.
@@ -801,7 +810,12 @@ fn about(s: &JString) -> String {
         rs(&s.to_upper_case()),
         rs(&s.to_lower_case()),
         rs(&reversed.to_jstring()),
-        s.code_points().len().to_string(),
+        s.code_points()
+            .boxed()
+            .to_list()
+            .unwrap()
+            .size()
+            .to_string(),
         rs(&s.repeat(2).unwrap()),
     ];
     parts.join("|")
@@ -872,7 +886,7 @@ fn strings_match_the_jdk() {
                     .collect();
                 ok(JString::join(js(by), &parts))
             }
-            ("lines", [S(s)]) => ok(Array::from(js(s).lines())),
+            ("lines", [S(s)]) => ok(js(s).lines().to_array().unwrap()),
             other => panic!("{other:?}"),
         };
         fails.check((op, args), &got, want);

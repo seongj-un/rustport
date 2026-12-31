@@ -33,6 +33,7 @@ public class JvmFiles extends JvmIo {
             group("FILE_CASES", JvmFiles::files);
             group("DENIED_CASES", JvmFiles::denied);
             group("PROGRAM_CASES", JvmFiles::programs);
+            group("NAME_CASES", JvmFiles::names);
         }
         remove(base);
         PrintStream stdout = new PrintStream(new FileOutputStream(FileDescriptor.out), false, StandardCharsets.UTF_8);
@@ -53,6 +54,33 @@ public class JvmFiles extends JvmIo {
     /** Without the name of the folder. */
     static String shown(Call c) {
         return result(c).replace(base.toString(), "~");
+    }
+
+    // ------------------------------------------------- names of a path
+
+    static void names() {
+        for (String s : new String[] {"", "/", "a", "/a", "a/b/c", "a//b/", "../.", "\uCEE4\uD53C/ 2"}) {
+            kase(s, () -> {
+                Path p = Path.of(s);
+                StringBuilder b = new StringBuilder();
+                for (Path q : p) b.append(q).append(q.isAbsolute()).append(q.getNameCount()).append(' ');
+                b.append(result(() -> {
+                    p.forEach(q -> {
+                        b.append(q).append(';');
+                        if (q.toString().equals("b")) throw new IllegalStateException("b");
+                    });
+                    return "all";
+                }));
+                Iterator<Path> it = p.iterator(), other = p.iterator();
+                while (it.hasNext()) b.append(result(it::next));
+                b.append(result(it::next));
+                b.append(result(() -> {
+                    it.remove();
+                    return "";
+                }));
+                return b.append(other.hasNext()).append(it.equals(other)).append(it.equals(it)).toString();
+            });
+        }
     }
 
     // --------------------------------------------------------- writing
@@ -551,6 +579,8 @@ public class JvmFiles extends JvmIo {
     }
 
     /** The files that the cases begin with. */
+    static boolean withLoop;
+
     static void again() {
         try {
             if (Files.exists(base)) remove(base);
@@ -560,6 +590,7 @@ public class JvmFiles extends JvmIo {
             Files.createSymbolicLink(base.resolve("link"), base.resolve("ok"));
             Files.createSymbolicLink(base.resolve("broken"), base.resolve("nothing"));
             Files.createSymbolicLink(base.resolve("dirlink"), base.resolve("dir"));
+            if (withLoop) Files.createSymbolicLink(base.resolve("loop"), base.resolve("loop"));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -579,6 +610,11 @@ public class JvmFiles extends JvmIo {
             }
             kase(name, () -> reads(name) + "\n" + writes(name));
         }
+        withLoop = true;
+        again();
+        for (String name : List.of("loop", "loop/x", "loop/x/y")) kase(name, () -> reads(name) + "\n" + writes(name));
+        withLoop = false;
+        again();
         kase("wrong UTF-8", () -> {
             StringBuilder b = new StringBuilder();
             Path file = base.resolve("wrong");
@@ -610,6 +646,15 @@ public class JvmFiles extends JvmIo {
                         b.append(' ');
                     }
                 }
+            }
+            return b.toString();
+        });
+        kase("wrong UTF-8 after a carriage return and a newline", () -> {
+            StringBuilder b = new StringBuilder();
+            for (String wrong : WRONG) {
+                InputStream in = new ByteArrayInputStream(HexFormat.of().parseHex("410D0A" + wrong));
+                BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder()), 2);
+                b.append(result(r::readLine)).append(result(r::ready)).append(result(r::readLine)).append(' ');
             }
             return b.toString();
         });
@@ -770,10 +815,11 @@ public class JvmFiles extends JvmIo {
                     for (String s : List.of("NAME", "EMPTY", "NONE", "KOREAN", "", "A=B", "NAME=x", "A\0B")) show("[" + System.getenv(s) + "]");
                 }
                 case "nothing is flushed" -> {
-                    PrintWriter small = new PrintWriter("small"), large = new PrintWriter(new FileWriter("large")), direct = new PrintWriter(new OutputStreamWriter(new FileOutputStream("direct")));
+                    PrintWriter small = new PrintWriter("small"), large = new PrintWriter(new FileWriter("large")), direct = new PrintWriter(new OutputStreamWriter(new FileOutputStream("direct"))), wide = new PrintWriter(new FileWriter("wide"));
                     BufferedWriter lines = Files.newBufferedWriter(Path.of("lines"));
                     for (int i = 0; i < 3000; i++) {
                         if (i < 100) small.println("line " + i);
+                        if (i < 9) wide.printf("%200d%-600s%0300d", i, "x", i);
                         large.println("line " + i);
                         direct.printf("%d,", i);
                         lines.write("line " + i);

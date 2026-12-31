@@ -1,12 +1,15 @@
 //! `java.nio.file.Path`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::vec;
 
-use super::exceptions::illegal_argument;
-use super::{File, JString, Object, Throwable};
+use super::exceptions::{illegal_argument, no_such_element};
+use super::iterator::Elements;
+use super::{File, Iterate, Iterator, JString, Object, Throwable};
 
 /// A Java `Path`: names with `/` between them, whether there is a file or
-/// not. It never changes.
+/// not. It never changes. `for (Path name : p)` is `for name in &p`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Path(Rc<str>);
 
@@ -104,6 +107,22 @@ impl Path {
         }
     }
 
+    /// `p.iterator()`: the names, each as a path; the empty path has one,
+    /// which is empty, and `/` has none.
+    pub fn iterator(&self) -> Iterator<Path> {
+        let names = self.names().into_iter();
+        let names: Vec<Path> = names.map(|name| Path::made(false, &[name])).collect();
+        Iterator::new(Names(RefCell::new(names.into_iter())))
+    }
+
+    /// `p.forEach(action)`.
+    pub fn for_each(
+        &self,
+        action: impl FnMut(Path) -> Result<(), Throwable>,
+    ) -> Result<(), Throwable> {
+        self.into_iter().try_for_each(action)
+    }
+
     /// The names without `.` and, where a name stands before it, `..`.
     fn normal_names(&self) -> Vec<&str> {
         let mut kept: Vec<&str> = Vec::new();
@@ -171,6 +190,37 @@ impl Path {
     /// `p.toFile()`.
     pub fn to_file(&self) -> File {
         File::new(&*self.0)
+    }
+}
+
+/// The names that are left.
+struct Names(RefCell<vec::IntoIter<Path>>);
+
+impl Iterate<Path> for Names {
+    fn has_next(&self) -> bool {
+        !self.0.borrow().as_slice().is_empty()
+    }
+
+    fn next(&self) -> Result<Path, Throwable> {
+        self.0.borrow_mut().next().ok_or_else(no_such_element)
+    }
+}
+
+impl IntoIterator for &Path {
+    type Item = Path;
+    type IntoIter = Elements<Path>;
+
+    fn into_iter(self) -> Elements<Path> {
+        self.iterator().into_iter()
+    }
+}
+
+impl IntoIterator for Path {
+    type Item = Path;
+    type IntoIter = Elements<Path>;
+
+    fn into_iter(self) -> Elements<Path> {
+        self.iterator().into_iter()
     }
 }
 

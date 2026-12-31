@@ -1,0 +1,3 @@
+# A line without `=`: the message of the exception, exit 2.
+args = []
+stdin = "stdin.txt"

@@ -2,12 +2,15 @@
 
 use std::rc::Rc;
 
-use super::entry::Pair;
+use super::entry::{Pair, SetValue};
 use super::exceptions::concurrent_modification;
-use super::hash_table::{Cursor, HashTable, Order, spread};
-use super::map::{Change, Each, MapOps, View, When, not_null};
+use super::hash_table::{Cursor, HashTable, Order, Streamed, spread};
+use super::map::{By, Change, Each, Groups, MapOps, View, When, not_null};
+use super::object::is_one;
+use super::pipeline::Facts;
 use super::red_black::NONE;
-use super::{Entry, Iterator, Map, Object, Throwable, unsupported};
+use super::stream_sources::{self, Start};
+use super::{Entry, Iterator, Map, Object, Throwable, objects, unsupported};
 
 /// Makes a `Map<K, V>` in the JDK's order of hash codes: `HashMap::new()`.
 pub struct HashMap;
@@ -203,12 +206,27 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
         Some(self.take(at, true).value())
     }
 
+    /// A value that is in the map itself is not asked, here and below.
+    fn contains_value(self: Rc<Self>, value: &V) -> bool {
+        let is_it = |pair: Rc<Pair<K, V>>| objects::equals(value, &pair.value());
+        if self.varies() {
+            return self.pairs().into_iter().any(is_it);
+        }
+        let found = self.follow(&mut |pair| if is_it(pair) { Err(()) } else { Ok(()) });
+        found.is_err()
+    }
+
+    fn contains_entry(&self, entry: &Entry<K, V>) -> bool {
+        let pair = MapOps::find(self, &entry.get_key());
+        pair.is_some_and(|pair| objects::equals(&pair.value(), &entry.get_value()))
+    }
+
     fn remove_entry(&self, entry: &Entry<K, V>) -> bool {
         let Ok(at) = self.seek(&entry.get_key()) else {
             return false;
         };
         let changes = self.changes();
-        let is = entry.get_value().equals(&self.value(at));
+        let is = objects::equals(&entry.get_value(), &self.value(at));
         if is {
             if self.changes() != changes {
                 unsupported("an equals that changes the map which asks it");
@@ -250,7 +268,7 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
             return Err(concurrent_modification());
         }
         match &new {
-            Some(value) if at == NONE => self.add_computed(hash, key, value.clone()),
+            Some(value) if at == NONE => _ = self.add_computed(hash, key, value.clone()),
             Some(value) => self.use_entry(at, Some(value.clone())),
             None if at != NONE && when != When::Absent => {
                 self.take(at, true);
@@ -262,6 +280,17 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
 
     fn clear(self: Rc<Self>) {
         self.remove_all_entries();
+    }
+
+    fn set_value(&self) -> SetValue {
+        SetValue::WorksInTable
+    }
+
+    fn source(self: Rc<Self>, _view: View) -> Start<Rc<Pair<K, V>>> {
+        match self.order {
+            Order::Bins => (Box::new(Streamed::new(self)), Facts::default()),
+            _ => stream_sources::of_map(self),
+        }
     }
 
     fn each_of_view(self: Rc<Self>, action: &mut Each<'_, K, V>) -> Result<(), Throwable> {
@@ -276,18 +305,39 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
         self.pairs()
     }
 
-    fn put_in_any_order(&self, pairs: Vec<(K, V)>) -> bool {
-        if self.order != Order::Bins {
+    fn groups(self: Rc<Self>) -> Option<Groups<K, V>> {
+        let table = Rc::new(self.start_filling());
+        Some(Groups {
+            numbers: Map(table.clone()),
+            fill: Box::new(move |came, value| self.take_all_of(&table, came, value)),
+        })
+    }
+
+    fn put_in_any_order(&self, pairs: Vec<(K, V)>, by: By) -> bool {
+        if self.order == Order::Used && pairs.len() > 1 {
             return false;
         }
-        let mut added = Vec::new();
+        let (mut added, mut met) = (Vec::new(), Vec::new());
         for (key, value) in pairs {
-            match self.seek(&key) {
-                Ok(at) => self.use_entry(at, Some(value)),
-                Err(hash) => added.push(self.add(hash, key, value)),
+            if by == By::Merge {
+                self.make_room();
+            }
+            match (self.seek(&key), by) {
+                (Ok(at), _) => {
+                    if !is_one(&key, &self.key(at)) {
+                        met.push(at);
+                    }
+                    self.use_entry(at, Some(value));
+                }
+                (Err(hash), By::Put) => added.push(self.add(hash, key, value)),
+                (Err(hash), By::Merge) => added.push(self.add_computed(hash, key, value)),
             }
         }
+        added.sort_unstable();
+        if met.iter().any(|at| added.binary_search(at).is_ok()) {
+            return false;
+        }
         self.came_in_any_order(&added);
-        true
+        self.order == Order::Bins || added.len() < 2
     }
 }

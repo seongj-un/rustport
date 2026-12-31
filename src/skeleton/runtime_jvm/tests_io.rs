@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::{Cases, Digest, Fails, Rng, js, jvm, ok, res, rs};
 use jvm::{
     Array, BufferedReader, InputStream, InputStreamReader, JString, PrintStream, Reader, Scanner,
-    StringReader, Throwable,
+    StringReader, Throwable, for_tests,
 };
 
 include!("expected_io.rs");
@@ -45,7 +45,7 @@ fn source(all: impl Into<Vec<u8>>, most: usize) -> (InputStream, Rc<Cell<usize>>
         most,
         at: at.clone(),
     };
-    (InputStream::over(source), at)
+    (for_tests::input(source), at)
 }
 
 fn input(all: &str) -> InputStream {
@@ -99,10 +99,17 @@ impl Pipe {
 }
 
 /// `System.in` as such a pipe, and how many parts have come.
-fn pipe(all: impl Into<Vec<u8>>, sizes: &[usize]) -> (InputStream, Rc<Cell<usize>>) {
+pub(super) fn pipe(all: impl Into<Vec<u8>>, sizes: &[usize]) -> (InputStream, Rc<Cell<usize>>) {
     let pipe = Pipe::new(all, sizes);
     let came = pipe.came.clone();
-    (InputStream::waited(pipe), came)
+    (for_tests::piped_input(pipe), came)
+}
+
+/// One that breaks at its end.
+pub(super) fn broken_pipe(all: &str, sizes: &[usize]) -> InputStream {
+    let mut pipe = Pipe::new(all, sizes);
+    pipe.fails = true;
+    for_tests::piped_input(pipe)
 }
 
 /// What is out.
@@ -183,7 +190,7 @@ pub(super) fn units(r: &mut Rng) -> JString {
 
 fn print_run(r: &mut Rng, d: &mut Digest) {
     let sink = Sink::default();
-    let p = PrintStream::over(sink.clone());
+    let p = for_tests::output(sink.clone());
     for _ in 0..20 {
         let (before, op) = (sink.len(), r.below(14));
         let mut got = String::new();
@@ -221,7 +228,7 @@ fn printing_matches_the_jdk() {
 /// What is out after the program, without a flush of its own.
 fn printed(body: impl FnOnce(&PrintStream)) -> String {
     let sink = Sink::default();
-    body(&PrintStream::over(sink.clone()));
+    body(&for_tests::output(sink.clone()));
     sink.from(0)
 }
 
@@ -311,7 +318,7 @@ fn printed_text_is_out_as_in_the_jdk() {
         })
     });
     c.case("no array of char on a closed stream", || {
-        let p = PrintStream::over(Sink::default());
+        let p = for_tests::output(Sink::default());
         p.close();
         let print = res(caught(|| p.print_chars(&none)));
         print + &res(caught(|| p.println_chars(&none)))
@@ -342,7 +349,7 @@ fn printed_text_is_out_as_in_the_jdk() {
         out + " ok"
     });
     c.case("checkError", || {
-        let p = PrintStream::over(Sink::default());
+        let p = for_tests::output(Sink::default());
         p.print("a");
         let mut b = p.check_error().to_string();
         p.close();
@@ -353,8 +360,8 @@ fn printed_text_is_out_as_in_the_jdk() {
     });
     c.case("what is out before the program waits", || {
         let screen = Sink::default();
-        let p = PrintStream::over(screen.clone());
-        let s = Scanner::new(InputStream::over(Asked {
+        let p = for_tests::output(screen.clone());
+        let s = Scanner::new(for_tests::input(Asked {
             lines: vec!["Ann\n", "x\n", "7\n", "y\n"].into_iter(),
             screen: screen.clone(),
         }));
@@ -398,7 +405,7 @@ fn a_failed_write_is_only_seen_by_check_error() {
         }
     }
 
-    let p = PrintStream::over(Broken);
+    let p = for_tests::output(Broken);
     assert!(!p.check_error());
     p.println("a");
     p.printf("%d", &jvm::values!(1)).unwrap();
@@ -957,7 +964,7 @@ fn small_inputs_are_read_as_by_the_jdk() {
             // A file that breaks: the read before has filled its room.
             let mut file = Pipe::new([b'a'; 8192], &[8192]);
             file.fails = true;
-            let from = InputStream::over(file);
+            let from = for_tests::input(file);
             let to = Array::<i8>::new(length).unwrap();
             b += &res(from.read());
             b += &res(from.read_into(&to));
@@ -1035,7 +1042,7 @@ fn a_failed_read_is_an_io_exception() {
         }
     }
 
-    let from = InputStream::over(Folder);
+    let from = for_tests::input(Folder);
     let message = "!java.io.IOException: Is a directory";
     assert_eq!(res(from.read()), message);
     assert_eq!(res(from.read_all_bytes().map(|_| "")), message);

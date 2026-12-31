@@ -252,7 +252,7 @@ final class LibraryTable {
         add(Object) order ClassCastException
         = java.util.EnumSet
         noneOf(Class) refuses; allOf(Class) refuses; of(*) nonnull refuses; range(Enum,Enum) nonnull refuses IllegalArgumentException
-        copyOf(Collection) refuses IllegalArgumentException
+        copyOf(Collection) refuses IllegalArgumentException; copyOf(EnumSet) refuses
         = java.util.Map
         size(); isEmpty(); get(Object) null hash order; getOrDefault(Object,Object) hash order; containsKey(Object) hash order
         containsValue(Object) equals; put(Object,Object) null changes hash order; putAll(Map) changes hash order
@@ -566,7 +566,7 @@ final class LibraryTable {
         print(boolean); print(char); print(int); print(long); print(float); print(double); print(char[]); print(String); print(Object) text
         println(); println(boolean); println(char); println(int); println(long); println(float); println(double); println(char[])
         println(String); println(Object) text; printf(String,Object[]) format text; format(String,Object[]) format text
-        printf(Locale,String,Object[]) format text; checkError()
+        printf(Locale,String,Object[]) format text; format(Locale,String,Object[]) format text; checkError()
         = java.io.File outside
         new(String); new(String,String); new(File,String); separator; getName(); getPath(); getParent() null; toString(); toPath()
         exists(); isFile(); isDirectory(); length(); mkdir() folder; mkdirs() folder; createNewFile() file

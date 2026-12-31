@@ -1,11 +1,13 @@
 //! `java.util.Map`.
 
+use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 
 use super::entry::{Pair, SetValue};
 use super::erased::{Erased, Family};
 use super::exceptions::{null_pointer, unsupported_operation};
+use super::stream_sources::{self, Start};
 use super::views;
 use super::{
     Collection, Comparator, Entry, Iterator, JString, Object, OrThrow, Set, Throwable, attempt,
@@ -79,10 +81,10 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
         self.remove(key).is_some()
     }
 
-    /// `contains` of the entry set.
+    /// `contains` of the entry set. It is the value in the map that is asked.
     fn contains_entry(&self, entry: &Entry<K, V>) -> bool {
         let pair = self.find(&entry.get_key());
-        pair.is_some_and(|pair| entry.get_value().equals(&pair.value()))
+        pair.is_some_and(|pair| pair.value().equals(&entry.get_value()))
     }
 
     /// `remove` of the entry set: when the key has that value.
@@ -101,11 +103,38 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
     }
 
     fn contains_value(self: Rc<Self>, value: &V) -> bool {
-        let is_it = |pair: Rc<Pair<K, V>>| value.equals(&pair.value());
+        self.has_value(&|there| value.equals(there))
+    }
+
+    /// `equals`, for a map that does not have that of `AbstractMap`.
+    fn own_equals(&self, _other: &Map<K, V>) -> Option<bool> {
+        None
+    }
+
+    /// Whether `is_it` is so for a value.
+    fn has_value(self: Rc<Self>, is_it: &dyn Fn(&V) -> bool) -> bool {
+        let is_it = |pair: Rc<Pair<K, V>>| is_it(&pair.value());
         match self.varies() {
             true => self.in_any_order().into_iter().any(is_it),
             false => self.walk().into_iter().any(is_it),
         }
+    }
+
+    /// `remove` of the values: the first entry with the value.
+    fn remove_value(self: Rc<Self>, value: &V) -> bool {
+        self.remove_first(&|there| value.equals(there))
+    }
+
+    /// Removes the first entry for whose value `is_it` is so.
+    fn remove_first(self: Rc<Self>, is_it: &dyn Fn(&V) -> bool) -> bool {
+        let it = self.walk();
+        for pair in &it {
+            if is_it(&pair.value()) {
+                it.remove().or_throw();
+                return true;
+            }
+        }
+        false
     }
 
     fn put_if_absent(&self, key: K, value: V) -> Option<V> {
@@ -124,7 +153,7 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
         if other.0.varies() {
             let pairs = other.0.clone().in_any_order().into_iter();
             let entries = pairs.map(|pair| (pair.key(), pair.value()));
-            if self.put_in_any_order(entries.collect()) {
+            if self.put_in_any_order(entries.collect(), By::Put) {
                 return;
             }
         }
@@ -185,6 +214,11 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
         self.for_each(change)
     }
 
+    /// What a stream of a view takes its entries from.
+    fn source(self: Rc<Self>, _view: View) -> Start<Rc<Pair<K, V>>> {
+        stream_sources::of_map(self)
+    }
+
     /// `forEach` of a view.
     fn each_of_view(self: Rc<Self>, action: &mut Each<'_, K, V>) -> Result<(), Throwable> {
         super::collection::each(&self.walk(), action)
@@ -206,9 +240,15 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
         self.walk().into_iter().collect()
     }
 
-    /// Puts entries whose order changes from run to run. `false` when the
-    /// order of this map would show it.
-    fn put_in_any_order(&self, _entries: Vec<(K, V)>) -> bool {
+    /// What a `groupingBy` needs to fill this map, which is empty; `None`
+    /// for a kind it cannot fill.
+    fn groups(self: Rc<Self>) -> Option<Groups<K, V>> {
+        None
+    }
+
+    /// Puts entries whose order changes from run to run. `false` when this
+    /// map would show it.
+    fn put_in_any_order(&self, _entries: Vec<(K, V)>, _by: By) -> bool {
         false
     }
 
@@ -260,6 +300,64 @@ pub(super) trait MapOps<K: Object, V: Object>: 'static {
     /// `Map.of()`.
     fn is_shared(&self) -> bool {
         false
+    }
+}
+
+/// What puts entries into a map. A `HashMap` grows after a `put` and before
+/// a `merge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum By {
+    Put,
+    Merge,
+}
+
+/// A `groupingBy` knows the value of a key only at its end, and the JDK's
+/// map has something else in its place until then. So the keys go to another
+/// map of the same kind first, and at the end to the same places in the real
+/// one, which is [`Unfilled`] until then.
+pub(super) struct Groups<K: Object, V: Object> {
+    /// The keys, with a number for each.
+    pub(super) numbers: Map<K, i32>,
+    /// Gives the real map its entries. It asks for the value of each number
+    /// in the order of a walk.
+    pub(super) fill: Box<Fill<V>>,
+}
+
+pub(super) type Fill<V> =
+    dyn FnOnce(Came, &mut dyn FnMut(i32) -> Result<V, Throwable>) -> Result<(), Throwable>;
+
+/// How the elements of a `groupingBy` came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Came {
+    InOrder,
+    /// In an order that changes from run to run.
+    InAnyOrder {
+        /// Whether one of them had a key that was there.
+        again: bool,
+    },
+}
+
+/// Whether a `groupingBy` is at work on a map. The JDK's map shows the groups
+/// that there are so far, also after an exception, and this one has none. So
+/// the program stops when it asks.
+#[derive(Debug, Default)]
+pub(super) struct Unfilled(Cell<bool>);
+
+impl Unfilled {
+    pub(super) fn start(&self) {
+        self.check();
+        self.0.set(true);
+    }
+
+    pub(super) fn end(&self) {
+        self.0.set(false);
+    }
+
+    /// For whatever looks at the map or changes it.
+    pub(super) fn check(&self) {
+        if self.0.get() {
+            unsupported("a map that is used before a groupingBy has filled it");
+        }
     }
 }
 
@@ -535,6 +633,9 @@ impl<K: Object, V: Object> Object for Map<K, V> {
         }
         if let Some(map) = self.0.viewed() {
             return map.equals(other);
+        }
+        if let Some(equal) = self.0.own_equals(other) {
+            return equal;
         }
         let is_there = |pair: Rc<Pair<K, V>>| {
             let (key, value) = (pair.key(), pair.value());

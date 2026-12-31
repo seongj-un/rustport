@@ -2761,6 +2761,173 @@ fn a_field_that_starts_as_an_int_and_took_floats_is_a_number() {
     );
 }
 
+/// Issue #388: a program makes only the classes below its base exception,
+/// and an object is recorded by its own class, so the type of a field that
+/// the base class sets was not known, and every class below was refused with
+/// it. What was seen in the objects of the classes below counts for it, all
+/// of them together; a name that a class sets itself is its own. The class
+/// with a field of a type no struct can have keeps what its own objects
+/// showed.
+#[test]
+fn a_field_of_an_exception_has_the_type_seen_in_the_classes_below_it() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "class AppError(Exception):
+    def __init__(self, message, code, hint=None):
+        super().__init__(message)
+        self.code = code
+        self.hint = hint
+
+
+class NotFound(AppError):
+    pass
+
+
+class NoPage(NotFound):
+    pass
+
+
+class Invalid(AppError):
+    def __init__(self, name):
+        super().__init__(f\"bad name: {name}\", 400)
+
+
+class Own(AppError):
+    def __init__(self):
+        super().__init__(\"own\", 1)
+        self.code = \"E1\"
+
+
+class Held(Exception):
+    def __init__(self, what):
+        super().__init__(\"held\")
+        self.what = what
+
+
+class HeldError(Held):
+    pass
+",
+    )
+    .unwrap();
+    let app = |code: &str, hint: &str| serde_json::json!({"code": [code], "hint": [hint]});
+    let init =
+        |params: serde_json::Value| serde_json::json!({"params": params, "returns": ["None"]});
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {
+                "main.py:AppError.__init__": init(serde_json::json!({
+                    "message": ["str"], "code": ["int"], "hint": ["None", "str"]})),
+                "main.py:Invalid.__init__": init(serde_json::json!({"name": ["str"]})),
+                "main.py:Held.__init__": init(serde_json::json!({
+                    "what": ["int", "main.NotFound"]})),
+            },
+            "classes": {
+                "main.py:NoPage": app("int", "str"),
+                "main.py:Invalid": app("int", "None"),
+                "main.py:Own": app("str", "None"),
+                "main.py:Held": {"what": ["int"]},
+                "main.py:HeldError": {"what": ["main.NotFound"]},
+            }
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(dir.path(), Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let code = &skeleton.modules[0].header;
+    for (name, fields) in [
+        ("AppError", "code: i64,\n    pub hint: Option<String>"),
+        ("NotFound", "code: i64,\n    pub hint: Option<String>"),
+        ("NoPage", "code: i64,\n    pub hint: Option<String>"),
+        ("Invalid", "code: i64,\n    pub hint: Option<String>"),
+        ("Own", "code: String,\n    pub hint: Option<String>"),
+        ("Held", "what: i64"),
+        ("HeldError", "what: i64"),
+    ] {
+        let expect =
+            format!("pub struct {name} {{\n    pub message: String,\n    pub {fields},\n}}");
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+    let new = skeleton.slot("main_py::NoPage::new").unwrap();
+    assert_eq!(
+        new.signature.as_deref(),
+        Some("pub fn new(message: &str, code: i64, hint: Option<&str>) -> Self")
+    );
+    assert_eq!(
+        new.rule_body.as_deref(),
+        Some(
+            "{\n    let base = NotFound::new(message, code, hint);\n    NoPage {\n        message: base.message,\n        code: base.code,\n        hint: base.hint,\n    }\n}"
+        )
+    );
+    assert_eq!(
+        program.notes,
+        [
+            "main.py: Held.what: 상속한 클래스의 객체에서 본 타입까지 합치면(int, main.NotFound) 옮길 수 없어 이 클래스의 객체에서 본 타입만 씁니다"
+        ]
+    );
+}
+
+/// Review of PR #393: one field of a base exception whose type nothing says
+/// (`details or {}`, `len(message)`, a `dict` hint without its values) took
+/// every class below it out of the program, where each had been there
+/// without the field. They are there again, and say what they are without.
+#[test]
+fn the_classes_below_an_exception_stay_without_a_field_that_has_no_type() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "class AppError(Exception):
+    def __init__(self, message: str, code: int, details=None, extra: dict = None):
+        super().__init__(message)
+        self.code = code
+        self.details = details or {}
+        self.size = len(message)
+        self.extra = extra
+
+
+class NotFound(AppError):
+    pass
+
+
+class Invalid(AppError):
+    def __init__(self, name: str):
+        super().__init__(name, 400)
+        self.name = name
+",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let code = &skeleton.modules[0].header;
+    for expect in [
+        "pub struct NotFound {\n    pub message: String,\n    pub code: i64,\n}",
+        "pub struct Invalid {\n    pub message: String,\n    pub code: i64,\n    pub name: String,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let new = skeleton.slot("main_py::Invalid::new").unwrap();
+    assert_eq!(
+        new.signature.as_deref(),
+        Some("pub fn new(name: &str) -> Self")
+    );
+    let unknown = "타입 힌트도 실행 중 관찰한 타입도 없음";
+    for name in ["NotFound", "Invalid"] {
+        let note = format!(
+            "main.py: {name}: 상위 클래스의 필드를 struct에 넣지 못했습니다: details({unknown}), size({unknown}), extra({unknown})"
+        );
+        assert!(skeleton.notes.contains(&note), "{:?}", skeleton.notes);
+        let slot = skeleton.slot(&format!("main_py::{name}::new")).unwrap();
+        let hints = slot.hints.join("\n");
+        assert!(
+            hints.ends_with("The struct has no place for `details`, `size`, `extra`."),
+            "{hints}"
+        );
+    }
+}
+
 /// Issue #280: `rate = 0` in a class body stays the constant `0` that the
 /// rules write, also when an object got a float of that name. The report
 /// says so, where it said that the attribute took the number type.
@@ -3180,6 +3347,264 @@ fn the_version_of_the_cases_python_is_one_plain_line() {
     assert_eq!(
         observed.python.as_deref(),
         Some("3.\\u{1b}[2J\\u{202e}12.3\\n")
+    );
+}
+
+/// What `convert` reads of a sample with these source files, after its one
+/// case ran with `args` under the observer.
+fn read_sample(files: &[(&str, &str)], args: &str) -> rustport::convert::Input {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("made");
+    let write = |rel: &str, text: &str| {
+        let path = sample.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "sample.toml",
+        "name = \"made\"\nlang = \"python\"\ndescription = \"made\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{src}/main.py\"]\n\n[rust]\nbin = \"made\"\n",
+    );
+    write("cases/basic/case.toml", &format!("args = {args}\n"));
+    for (file, text) in files {
+        write(&format!("src/{file}"), text);
+    }
+    let input = rustport::convert::read_input(&sample, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let observed = input.observed.as_ref().unwrap();
+    assert!(observed.missing.is_empty(), "{:?}", observed.missing);
+    input
+}
+
+/// The base exception of the programs of issue #402, in a file of its own.
+const APP_ERROR: &str = "class AppError(Exception):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+";
+
+/// The classes in the record of a run of these files and `errors.py`, and
+/// the types the rules wrote, by file.
+fn observed_classes(
+    files: &[(&str, &str)],
+) -> (
+    serde_json::Value,
+    std::collections::BTreeMap<String, String>,
+) {
+    let input = read_sample(&[&[("errors.py", APP_ERROR)], files].concat(), "[]");
+    let skeleton = rustport::skeleton::generate(&input.program, "app");
+    let headers = skeleton.modules.into_iter().map(|m| (m.ts_file, m.header));
+    (
+        input.observed.unwrap().json["classes"].clone(),
+        headers.collect(),
+    )
+}
+
+/// The struct of an exception with a `code` of type `ty`.
+fn with_code(name: &str, ty: &str) -> String {
+    format!("pub struct {name} {{\n    pub message: String,\n    pub code: {ty},\n}}")
+}
+
+/// Issue #402: the observer kept an attribute only when the file of the
+/// object's class spells it, and `self.code = code` is in the file of the
+/// parent: neither class had a `code`.
+#[test]
+fn a_field_that_only_the_file_of_the_parent_exception_spells_is_observed() {
+    let (classes, code) = observed_classes(&[
+        (
+            "web.py",
+            "from errors import AppError\n\n\nclass NotFound(AppError):\n    pass\n",
+        ),
+        (
+            "main.py",
+            "from web import NotFound\n\ntry:\n    raise NotFound(\"no page\", 404)\nexcept NotFound as e:\n    print(e, e.code)\n",
+        ),
+    ]);
+    assert_eq!(
+        classes,
+        serde_json::json!({"web.py:NotFound": {"code": ["int"]}})
+    );
+    for (file, name) in [("errors.py", "AppError"), ("web.py", "NotFound")] {
+        assert!(code[file].contains(&with_code(name, "i64")), "{code:?}");
+    }
+}
+
+/// Issue #402: of two classes below one parent only `NotFound` showed its
+/// `code`, for the word is in a comment of its file. `code` became an `i64`,
+/// and nothing said that `Named` gives it `"E9"`.
+#[test]
+fn a_field_has_the_types_that_classes_of_every_file_give_it() {
+    let (classes, code) = observed_classes(&[
+        (
+            "web.py",
+            "from errors import AppError\n\n\nclass NotFound(AppError):\n    pass  # The code is a number.\n",
+        ),
+        (
+            "named.py",
+            "from errors import AppError\n\n\nclass Named(AppError):\n    pass\n",
+        ),
+        (
+            "main.py",
+            "from errors import AppError\nfrom named import Named\nfrom web import NotFound\n\nfor error in (NotFound(\"no page\", 404), Named(\"no name\", \"E9\")):\n    try:\n        raise error\n    except AppError as e:\n        print(e, e.code)\n",
+        ),
+    ]);
+    assert_eq!(
+        classes,
+        serde_json::json!({
+            "named.py:Named": {"code": ["str"]},
+            "web.py:NotFound": {"code": ["int"]},
+        })
+    );
+    for (file, name) in [
+        ("errors.py", "AppError"),
+        ("web.py", "NotFound"),
+        ("named.py", "Named"),
+    ] {
+        assert!(
+            code[file].contains(&with_code(name, "py::Value")),
+            "{code:?}"
+        );
+    }
+}
+
+/// Issue #402: more files are read for the names of a class, and a name that
+/// came from data stays out as before: one that no file of the project
+/// spells, one that is only a part of a word there (`ota` of `total`), and
+/// one that the file of a class outside the project spells (`metavar`).
+#[test]
+fn an_attribute_that_data_named_is_not_in_the_record() {
+    let input = read_sample(
+        &[
+            (
+                "base.py",
+                "import argparse
+
+
+class Row:
+    def __init__(self, pairs):
+        self.total = len(pairs)
+        for key, value in pairs:
+            setattr(self, key, value)
+
+
+class Options(argparse.Namespace):
+    depth = 1
+",
+            ),
+            (
+                "main.py",
+                "import sys
+
+from base import Options, Row
+
+
+class Line(Row):
+    pass
+
+
+class Chosen(Options):
+    pass
+
+
+pairs = [pair.split(\"=\") for pair in sys.argv[1:]]
+line = Line(pairs)
+chosen = Chosen(**dict(pairs), depth=2)
+
+
+def count(*held):
+    return sum(len(vars(one)) for one in held)
+
+
+print(count(line, chosen))
+",
+            ),
+        ],
+        r#"["marker_7c1e=1", "ota=2", "metavar=3"]"#,
+    );
+    let observed = input.observed.unwrap();
+    assert_eq!(
+        observed.json["classes"],
+        serde_json::json!({
+            "main.py:Chosen": {"depth": ["int"]},
+            "main.py:Line": {"total": ["int"]},
+        })
+    );
+    let record = observed.json.to_string();
+    for name in ["marker_7c1e", "ota\"", "metavar"] {
+        assert!(!record.contains(name), "{name}: {record}");
+    }
+}
+
+/// Issue #402: the observer runs inside the program, so what it asks of a
+/// class must not run the program's own code: here a metaclass has its own
+/// `__mro__`, `__hash__` and `__getattribute__`, and what they were asked
+/// for shows as the type of `asked`. A class without the name of its module,
+/// or with something else there, is passed over.
+#[test]
+fn the_observer_does_not_run_a_metaclass_to_find_the_parents() {
+    let input = read_sample(
+        &[
+            (
+                "base.py",
+                "asked = []
+
+
+class Loud(type):
+    def __getattribute__(cls, name):
+        if name == \"__mro__\" or type.__getattribute__(cls, \"__name__\") == \"Base\":
+            asked.append(name)
+        return super().__getattribute__(name)
+
+    def __hash__(cls):
+        asked.append(\"hash\")
+        return 1
+
+    @property
+    def __mro__(cls):
+        asked.append(\"line\")
+        return (cls,)
+
+
+class Base(metaclass=Loud):
+    def __init__(self, code):
+        self.code = code
+
+
+space = {}
+exec(\"Bare = type('Bare', (), {})\", space)
+Bare = space[\"Bare\"]
+
+
+class Odd:
+    __module__ = [\"no\", \"name\"]
+",
+            ),
+            (
+                "main.py",
+                "import base
+
+
+class Below(base.Base, base.Bare, base.Odd):
+    pass
+
+
+class Seen:
+    def __init__(self, asked):
+        self.asked = asked
+
+
+for number in range(3):
+    Below(number)
+Seen(\" \".join(base.asked) or None)
+",
+            ),
+        ],
+        "[]",
+    );
+    assert_eq!(
+        input.observed.unwrap().json["classes"],
+        serde_json::json!({
+            "main.py:Below": {"code": ["int"]},
+            "main.py:Seen": {"asked": ["None"]},
+        })
     );
 }
 

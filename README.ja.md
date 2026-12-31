@@ -33,6 +33,7 @@ rustport は Python、TypeScript、C、Go のプログラムを Rust に変換�
 
 - **全体変換:** Claude が 2026 年 12 月に返した回答の記録（`tests/replay/`）を CI が再生した結果です。変換後のコードは人が修正していません。その後ルールとプロンプトが変わっており、現在のバージョンでモデルがほかのプログラムをどの程度変換できるかは試していません。
 - **部分変換:** 関数の本体は人が書いた Rust です（`reference-partial/`）。2 つの言語をつなぐコードが正しく動くことを示す数字で、モデルが本体を書けることを示すものではありません。
+- **Java:** `convert` は Java のプログラムも受け取りますが、変換できるのは全体だけです。関数の本体は手書きの回答で埋めて試しただけで（`tests/convert_java.rs`）、実際のモデルに書かせたことはまだありません。`samples/java/tabbook` は、正規表現が必要な `split` でまだ止まります。
 - **モデルが本体を書く部分変換:** Python、TypeScript、C で、用意した回答を返す偽のモデルを使って試しただけです（`tests/partial_fill.rs`）。実際のモデルに部分変換の本体を書かせたことはまだありません。
 
 まだ対応していないもの:
@@ -53,6 +54,7 @@ v1 の目標は、標準ライブラリだけを使う小さなコマンドラ�
 | Python | `python3` 3.12 以降 |
 | C | `cc`、および `clang-18` または `clang` |
 | Go | `go` 1.27 |
+| Java | `java`、`javac` 17 以降 |
 
 - 実際のモデルで変換する場合は、Claude のサブスクリプションでログインした `claude` CLI
 
@@ -138,8 +140,8 @@ target/debug/rustport convert wordcount --out wordcount-rs
 | `compare <サンプル> --rust <クレート>` | クレートを実行し、保存した結果と比較 | なし |
 | `convert <プロジェクト> --out <フォルダー>` | プログラム全体を変換 | あり |
 | `convert <プロジェクト> --out <フォルダー> --skeleton-only` | 型とシグネチャだけを作成 | なし |
-| `suggest <プロジェクト>` | 変換に向く関数を提案（Go は未対応） | なし |
-| `convert <サンプル> --partial <関数> --out <フォルダー>` | 選んだ関数だけを変換（Go は未対応） | あり |
+| `suggest <プロジェクト>` | 変換に向く関数を提案（Go と Java は未対応） | なし |
+| `convert <サンプル> --partial <関数> --out <フォルダー>` | 選んだ関数だけを変換（Go と Java は未対応） | あり |
 
 終了コードは、すべて合格なら 0、結果の違い、実行の失敗、変換の未完了があれば 1、使い方の誤りやサンドボックスが使えない場合は 2 です。すべてのオプションは `rustport --help` で確認できます。
 
@@ -153,7 +155,7 @@ rustport はモデルが書いたコードをビルドして実行します。�
 
 ドキュメントは今のところ韓国語のみです。
 
-- 全体変換: [共通の流れ、オプション、レポート、TypeScript](docs/convert.md)、[Python](docs/convert-python.md)、[C](docs/convert-c.md)、[Go](docs/convert-go.md)
+- 全体変換: [共通の流れ、オプション、レポート、TypeScript](docs/convert.md)、[Python](docs/convert-python.md)、[C](docs/convert-c.md)、[Go](docs/convert-go.md)、[Java](docs/convert-java.md)
 - 部分変換: [共通の流れ、Python](docs/partial.md)、[TypeScript](docs/partial-ts.md)、[C](docs/partial-c.md)
 - [サンプルの形式と判定ルール](docs/samples.md)
 - [サンドボックス](docs/sandbox.md)

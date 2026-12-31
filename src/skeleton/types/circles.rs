@@ -157,25 +157,30 @@ impl Decl {
         }
     }
 
-    /// The fields that can take a `Box`, by the name a note shows: the
-    /// one in the source, after `owner`, the source's name of the type
-    /// (`Node.left`; `Expr.left` for each variant of a union; `Pair` for the
-    /// alias `type Pair = [number, Pair | null]`). An alias that stays one
-    /// has none: every circle has a struct or an enum too.
-    fn held_mut(&mut self, owner: &str) -> Vec<(String, &mut RTy)> {
-        fn named<'f>(owner: &str, fields: &'f mut [FieldCode]) -> Vec<(String, &'f mut RTy)> {
+    /// The fields that can take a `Box`, each with its name in the source
+    /// (`left` of `Node`, and of each variant of the union `Expr`); `None`
+    /// for the type of an alias (`type Pair = [number, Pair | null]`),
+    /// which has no field. An alias that stays one has none: every circle
+    /// has a struct or an enum too.
+    ///
+    /// The name a note shows ([`field_shown`]) is not made here: with the
+    /// name of the type in front of every field, a type with a name of 60
+    /// KB and 2000 fields held 120 MB of names for a note that shows six
+    /// (issue #200).
+    fn held_mut(&mut self) -> Vec<(Option<&str>, &mut RTy)> {
+        fn named(fields: &mut [FieldCode]) -> Vec<(Option<&str>, &mut RTy)> {
             fields
                 .iter_mut()
-                .map(|f| (format!("{owner}.{}", f.ts_name), &mut f.ty))
+                .map(|f| (Some(f.ts_name.as_str()), &mut f.ty))
                 .collect()
         }
         match &mut self.body {
             DeclBody::Text(_) | DeclBody::Alias(_) => Vec::new(),
-            DeclBody::Wrapper { ty, .. } => vec![(owner.to_string(), ty)],
-            DeclBody::Struct { fields, .. } => named(owner, fields),
+            DeclBody::Wrapper { ty, .. } => vec![(None, ty)],
+            DeclBody::Struct { fields, .. } => named(fields),
             DeclBody::Tagged { variants, .. } => variants
                 .iter_mut()
-                .flat_map(|v| named(owner, &mut v.fields))
+                .flat_map(|v| named(&mut v.fields))
                 .collect(),
         }
     }
@@ -247,7 +252,7 @@ impl<'d> Held<'d> {
                 .enumerate()
                 .map(|(position, param)| (param.as_str(), position))
                 .collect();
-            let mut ways = Vec::new();
+            let mut ways = BTreeSet::new();
             for ty in decl.held() {
                 self.ways_to_params(ty, module, &mut Vec::new(), &mut ways);
             }
@@ -281,13 +286,14 @@ impl<'d> Held<'d> {
     /// Every type parameter in `ty` that a value of it may hold by value,
     /// with the parameters of other declarations it is handed to on the
     /// way: `T` in `One<Pair<T, f64>>` with `One`'s first and `Pair`'s
-    /// first.
+    /// first. Each way once: `One<[T, T, .. ]>` held it per `T` (issue
+    /// #200).
     fn ways_to_params<'t>(
         &self,
         ty: &'t RTy,
         module: &str,
         way: &mut Vec<(usize, usize)>,
-        ways: &mut Vec<(&'t str, Vec<(usize, usize)>)>,
+        ways: &mut BTreeSet<(&'t str, Vec<(usize, usize)>)>,
     ) {
         match ty {
             RTy::Option(t, _) => self.ways_to_params(t, module, way, ways),
@@ -296,7 +302,9 @@ impl<'d> Held<'d> {
                     self.ways_to_params(t, module, way, ways);
                 }
             }
-            RTy::Param(name) => ways.push((name, way.clone())),
+            RTy::Param(name) => {
+                ways.insert((name, way.clone()));
+            }
             RTy::Named { path, args, .. } => {
                 if let Some(number) = self.number(path, module) {
                     let params = self.by_value[number].len();
@@ -515,8 +523,9 @@ impl Types<'_> {
             .map(|((_, source), d)| ((d.module.as_str(), d.name.as_str()), source.as_str()))
             .collect();
         // Per circle, in the order of its first declaration: the file, the
-        // name of that declaration, the fields and how many types have one.
-        let mut notes: Vec<(String, String, Vec<String>, usize)> = Vec::new();
+        // name of that declaration, the first fields ([`FIELDS_SHOWN`] of
+        // them), how many fields there are and how many types have one.
+        let mut notes: Vec<(String, String, Vec<String>, usize, usize)> = Vec::new();
         let mut note_of = BTreeMap::new();
         let files: BTreeMap<&str, &str> = (self.modules.iter())
             .map(|(file, module)| (module.as_str(), file.as_str()))
@@ -533,33 +542,38 @@ impl Types<'_> {
             let source = source.map_or_else(|| decl.name.clone(), |s| s.to_string());
             let note = *note_of.entry(circle).or_insert_with(|| {
                 let file = files.get(module.as_str()).copied().unwrap_or(module);
-                notes.push((file.to_string(), source.clone(), Vec::new(), 0));
+                notes.push((file.to_string(), source.clone(), Vec::new(), 0, 0));
                 notes.len() - 1
             });
             // The constructors the rules write take the fields' types.
             let class = (module.clone(), decl.name.clone());
             if let Some(class) = self.class_fields.get_mut(&class) {
-                for ((_, ty, ..), own) in class.iter_mut().zip(&fields) {
+                for (field, own) in class.iter_mut().zip(&fields) {
                     if *own {
-                        boxed(ty);
+                        boxed(&mut field.ty);
                     }
                 }
             }
             let mut shown = BTreeSet::new();
-            for ((name, ty), own) in decl.held_mut(&source).into_iter().zip(fields) {
+            let (_, _, first, count, types) = &mut notes[note];
+            for ((name, ty), own) in decl.held_mut().into_iter().zip(fields) {
                 if own {
                     boxed(ty);
-                    if shown.insert(name.clone()) {
-                        notes[note].2.push(name);
+                    if shown.insert(name) {
+                        *count += 1;
+                        if first.len() < FIELDS_SHOWN {
+                            first.push(field_shown(&source, name));
+                        }
                     }
                 }
             }
             // An alias on the circle has no field.
-            notes[note].3 += usize::from(!shown.is_empty());
+            *types += usize::from(!shown.is_empty());
         }
         self.decls = decls;
-        for (file, name, fields, types) in &notes {
-            self.boxed.push(circle_note(file, name, fields, *types));
+        for (file, name, first, count, types) in &notes {
+            self.boxed
+                .push(circle_note(file, name, first, *count, *types));
         }
         if !notes.is_empty() {
             self.boxed.push(OWNED_NOTE.to_string());
@@ -586,16 +600,29 @@ impl Types<'_> {
 /// source languages two holders can share one node.
 pub(in crate::skeleton) const OWNED_NOTE: &str = "원본에서 한 노드를 두 곳이 가리키면(부모를 가리키는 필드, 이중 연결 리스트) Rust에서는 저마다의 사본이 되어 한쪽을 바꿔도 다른 쪽에 보이지 않습니다. 위 필드에 그런 노드가 있으면 결과가 달라질 수 있으니 확인하세요";
 
-/// The note on a circle of types: the fields that got a `Box`. With one
-/// per type a value is a list, and dropping or copying a long one takes
-/// more stack than a program has (measured in docs/convert.md).
-fn circle_note(file: &str, name: &str, fields: &[String], types: usize) -> String {
-    const SHOWN: usize = 6;
-    let mut shown = fields[..fields.len().min(SHOWN)].join(", ");
-    if fields.len() > SHOWN {
-        shown.push_str(&format!(" 외 {}개", fields.len() - SHOWN));
+/// How many of the fields with a `Box` the note on a circle names.
+const FIELDS_SHOWN: usize = 6;
+
+/// A field with a `Box` as a note shows it: the name in the source after
+/// `owner`, the source's name of its type (`Node.left`; `Expr.left` for each
+/// variant of a union), and `owner` alone for the type of an alias (`Pair`).
+fn field_shown(owner: &str, field: Option<&str>) -> String {
+    match field {
+        Some(field) => format!("{owner}.{field}"),
+        None => owner.to_string(),
     }
-    if fields.len() == types {
+}
+
+/// The note on a circle of types: the fields that got a `Box`, the `first`
+/// of `count` by name. With one per type a value is a list, and dropping or
+/// copying a long one takes more stack than a program has (measured in
+/// docs/convert.md).
+fn circle_note(file: &str, name: &str, first: &[String], count: usize, types: usize) -> String {
+    let mut shown = first.join(", ");
+    if count > first.len() {
+        shown.push_str(&format!(" 외 {}개", count - first.len()));
+    }
+    if count == types {
         shown.push_str(
             ". 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
         );

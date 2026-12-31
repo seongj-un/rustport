@@ -24,6 +24,10 @@ use crate::ir::Type;
 /// carry the file it is in (`string_of@mod`), and `-` is a member that needs
 /// no function (`intValue()` is a cast). `new` stands for every constructor
 /// that is not listed, and `*` for every other member.
+///
+/// Of one name with several types of arguments, each that the runtime has
+/// another function for is listed: `write(String) write_text`. The others are
+/// found under the name alone.
 const TABLE: &str = "
 = java.lang.Object | V | object
 new() -; toString() to_jstring; getClass() class_name
@@ -95,13 +99,54 @@ format(Locale,String,Object[]) out_printf; flush() -; write(int) write@print_str
 append(CharSequence) append@print_stream; append(char) append@print_stream; * out_*
 = java.io.InputStream | InputStream | input_stream
 read(byte[]) read_into
+= java.io.FileInputStream | InputStream | file_input_stream
+new(String) open; new(File) open
 = java.io.Reader | Reader | reader
 read(char[]) read_into
 = java.io.InputStreamReader | Reader | input_stream_reader
 new(InputStream,Charset) new
+= java.io.FileReader | Reader | file_reader
+new(String) open; new(File) open
 = java.io.StringReader | Reader | string_reader
 = java.io.BufferedReader | BufferedReader | buffered_reader
 new(Reader,int) with_size
+= java.io.OutputStream | OutputStream | output_stream
+write(byte[]) write_bytes; write(byte[],int,int) write_part
+= java.io.FileOutputStream | OutputStream | file_output_stream
+new(String) rt_open; new(File) rt_open; new(String,boolean) rt_open_with; new(File,boolean) rt_open_with
+= java.io.Writer | Writer | writer
+write(String) write_text; write(String,int,int) write_part; write(char[]) write_chars
+= java.io.OutputStreamWriter | Writer | output_stream_writer
+new(OutputStream,Charset) new
+= java.io.FileWriter | Writer | file_writer
+new(String) rt_open; new(File) rt_open; new(String,boolean) rt_open_with; new(File,boolean) rt_open_with
+= java.io.StringWriter | StringWriter | string_writer
+toString() to_jstring
+= java.io.BufferedWriter | BufferedWriter | buffered_writer
+new(Writer,int) with_size
+= java.io.PrintWriter | PrintWriter | print_writer
+new(Writer,boolean) with_flush; new(OutputStream,boolean) with_flush; new(String) rt_open; new(File) rt_open
+print(char[]) print_chars; println(char[]) println_chars; format(String,Object[]) printf
+printf(Locale,String,Object[]) printf; format(Locale,String,Object[]) printf
+= java.io.File | File | file
+new(String,String) within; new(File,String) within; toString() to_jstring; length() file_length
+createNewFile() rt_create_new_file; mkdir() rt_mkdir; mkdirs() rt_mkdirs
+= java.nio.file.Path | Path | path
+resolve(Path) resolve_path; startsWith(Path) starts_with_path; endsWith(Path) ends_with_path; toString() to_jstring
+= java.nio.file.Paths | - | path
+get(String,String[]) of
+= java.nio.file.Files | files | files
+write(Path,byte[],OpenOption[]) rt_write
+write(Path,Iterable,OpenOption[]) rt_write_lines; write(Path,Iterable,Charset,OpenOption[]) rt_write_lines
+writeString(Path,CharSequence,OpenOption[]) rt_write_string; writeString(Path,CharSequence,Charset,OpenOption[]) rt_write_string
+newBufferedWriter(Path,OpenOption[]) rt_new_buffered_writer; newBufferedWriter(Path,Charset,OpenOption[]) rt_new_buffered_writer
+createFile(Path,FileAttribute[]) rt_create_file; createDirectory(Path,FileAttribute[]) rt_create_directory
+createDirectories(Path,FileAttribute[]) rt_create_directories
+= java.nio.file.OpenOption | StandardOpenOption | standard_open_option
+= java.nio.file.StandardOpenOption | StandardOpenOption | standard_open_option
+READ Read; WRITE Write; APPEND Append; TRUNCATE_EXISTING TruncateExisting; CREATE Create; CREATE_NEW CreateNew
+= java.nio.file.LinkOption | - |
+= java.nio.charset.Charset | - |
 = java.util.Scanner | Scanner | scanner
 new(InputStream,Charset) new; new(String) from_text; new(File) from_file; new(Path) from_file
 = java.nio.charset.StandardCharsets | - |
@@ -141,7 +186,7 @@ headSet(Object,boolean) head_set_to; tailSet(Object,boolean) tail_set_from
 subSet(Object,boolean,Object,boolean) sub_set_between
 = java.util.TreeSet | TreeSet<$0> | tree_set collection
 new(Comparator) with_comparator; new(Collection) from
-= java.util.EnumSet | Set<$0> | enum_map
+= java.util.EnumSet | Set<$0> | enum_set
 = java.util.Map | Map<$0, $1> | map
 = java.util.HashMap | Map<$0, $1> | hash_map
 new(int) with_capacity; new(int,float) with_load_factor; new(Map) from
@@ -169,6 +214,8 @@ reverseOrder() reverse_order@comparator; reverseOrder(Comparator) reversed@compa
 = java.util.Arrays | arrays | arrays
 sort(int[],int,int) sort_range; sort(Object[],int,int) sort_range; sort(Object[],Comparator) sort_with
 fill(int[],int,int,int) fill_range; fill(char[],int,int,char) fill_range
+stream(int[]) int_stream; stream(long[]) long_stream; stream(double[]) double_stream
+stream(int[],int,int) int_stream_range; stream(Object[],int,int) stream_range
 = java.util.Objects | objects | objects
 hash(Object[]) of_values@hash; toString(Object,String) to_string_or; requireNonNull(Object,String) require_non_null_message
 = java.util.Optional | Optional<$0> | optional
@@ -257,6 +304,33 @@ nextInt(int) next_int_below; nextInt(int,int) next_int_in
 * -
 = java.util.function.DoubleToLongFunction | Func1<f64, i64> | function
 * -
+= java.util.stream.Stream | Stream<'static, $0> | stream stages collector
+iterate(Object,Predicate,UnaryOperator) iterate_while; sorted(Comparator) sorted_by
+reduce(BinaryOperator) reduce_all; reduce(Object,BiFunction,BinaryOperator) fold
+= java.util.stream.IntStream | IntStream<'static> | int_stream number_stream stages
+iterate(int,IntPredicate,IntUnaryOperator) iterate_while; reduce(IntBinaryOperator) reduce_all
+= java.util.stream.LongStream | LongStream<'static> | long_stream number_stream stages
+iterate(long,LongPredicate,LongUnaryOperator) iterate_while; reduce(LongBinaryOperator) reduce_all
+= java.util.stream.DoubleStream | DoubleStream<'static> | double_stream number_stream stages
+reduce(DoubleBinaryOperator) reduce_all
+= java.util.stream.Collector | Collector<'static, $0, $2> | collector
+= java.util.stream.Collectors | collectors | collectors
+toMap(Function,Function,BinaryOperator) to_map_merging; toMap(Function,Function,BinaryOperator,Supplier) to_map_in
+groupingBy(Function,Collector) grouping_by_with; groupingBy(Function,Supplier,Collector) grouping_by_in
+partitioningBy(Predicate,Collector) partitioning_by_with
+joining(CharSequence,CharSequence,CharSequence) joining_between; reducing(BinaryOperator) reducing_all
+= java.util.OptionalInt | OptionalInt | optional_int
+getAsInt() -; orElseThrow(Supplier) or_else_throw_with; toString() to_jstring
+= java.util.OptionalLong | OptionalLong | optional_long optional_int
+getAsLong() -; orElseThrow(Supplier) or_else_throw_with; toString() to_jstring
+= java.util.OptionalDouble | OptionalDouble | optional_double optional_int
+getAsDouble() -; orElseThrow(Supplier) or_else_throw_with; toString() to_jstring
+= java.util.IntSummaryStatistics | IntSummaryStatistics | int_summary_statistics
+toString() to_jstring
+= java.util.LongSummaryStatistics | LongSummaryStatistics | long_summary_statistics int_summary_statistics
+toString() to_jstring
+= java.util.DoubleSummaryStatistics | DoubleSummaryStatistics | double_summary_statistics int_summary_statistics
+toString() to_jstring
 = java.io.Serializable | - |
 = java.io.Closeable | - |
 * -
@@ -343,8 +417,26 @@ pub(super) fn has_parameters(java: &str) -> bool {
 /// `String`, an `Integer`, and no interface.
 pub(super) fn is_exact(java: &str) -> bool {
     let rust = row(java).and_then(|row| row.rust);
-    java == "java.lang.Boolean" || rust.is_some_and(|_| !has_parameters(java) && !is_function(java))
+    let exact = |rust| {
+        let behind = BEHIND.contains(&rust) || java == "java.io.FileInputStream";
+        !has_parameters(java) && !is_function(java) && !behind
+    };
+    java == "java.lang.Boolean" || rust.is_some_and(exact)
 }
+
+/// The types of the runtime with an object of Java that is of another one too:
+/// a `BufferedReader` behind a `Reader` is a `Reader`, and so is a
+/// `FileReader`.
+const BEHIND: [&str; 8] = [
+    "Reader",
+    "BufferedReader",
+    "OutputStream",
+    "PrintStream",
+    "Writer",
+    "BufferedWriter",
+    "StringWriter",
+    "PrintWriter",
+];
 
 /// Whether a lambda can be an object of the JDK type.
 pub(super) fn is_function(java: &str) -> bool {
@@ -399,20 +491,45 @@ fn has_type(java: &str) -> bool {
         RUNTIME_JVM
             .iter()
             .any(|(_, text)| defines(text, word, name))
+    }) || row.files.iter().any(|f| in_macro(f, name))
+}
+
+/// Whether a macro makes the type in the file: `optional_number!(OptionalInt,`.
+/// What the call names first is what it makes.
+fn in_macro(name: &str, made: &str) -> bool {
+    file(name).is_some_and(|text| {
+        text.lines()
+            .zip(text.lines().skip(1).chain([""]))
+            .filter_map(|(line, next)| {
+                let (name, rest) = line.split_once("!(")?;
+                let is_name = name.chars().all(|c| c.is_alphanumeric() || c == '_');
+                is_name.then_some(if rest.is_empty() { next.trim() } else { rest })
+            })
+            .any(|given| given.split(',').next() == Some(made))
     })
 }
 
 /// Whether the runtime has the JDK member `member`, written as
 /// [`crate::ir::Program::library_calls`] does.
 pub(super) fn has(member: &str) -> bool {
-    let Some((java, name)) = split(member) else {
-        return false;
-    };
-    let Some(row) = row(java) else { return false };
-    let place = match row.members.get(name).or_else(|| row.members.get("*")) {
-        Some(&"-") => return row.rust.is_none() || row.files.is_empty() || in_files(row),
-        Some(&"out_*") => "out_",
-        Some(place) => place,
+    place(member).is_some()
+}
+
+/// Where the runtime has the JDK member: the file and the name of its
+/// function, both empty when it needs none.
+pub(super) fn place(member: &str) -> Option<(&'static str, String)> {
+    let (java, name) = split(member)?;
+    let row = row(java)?;
+    let (name, file) = match row.members.get(name).or_else(|| row.members.get("*")) {
+        Some(&"-") => {
+            let there = row.rust.is_none() || row.files.is_empty() || in_files(row);
+            return there.then(Default::default);
+        }
+        Some(&"out_*") => ("out_".to_string(), None),
+        Some(given) => match given.split_once('@') {
+            Some((name, file)) => (name.to_string(), Some(file)),
+            None => (given.to_string(), None),
+        },
         None => {
             let word = name.split('(').next().unwrap_or(name);
             let constant = !name.contains('(');
@@ -421,13 +538,12 @@ pub(super) fn has(member: &str) -> bool {
             } else {
                 names::snake(word)
             };
-            return row.files.iter().any(|f| in_file(f, names::bare(&rust)));
+            (names::bare(&rust).to_string(), None)
         }
     };
-    match place.split_once('@') {
-        Some((name, file)) => in_file(file, name),
-        None => row.files.iter().any(|f| in_file(f, place)),
-    }
+    let files = file.map_or_else(|| row.files.clone(), |file| vec![file]);
+    let file = files.into_iter().find(|f| in_file(f, &name))?;
+    Some((file, name))
 }
 
 /// Every file of the row is there.
@@ -456,7 +572,15 @@ fn in_file(name: &str, item: &str) -> bool {
         ["const", "type"]
             .iter()
             .any(|word| defines(text, word, item))
+            || is_constant(text, item)
     }) || WORKING.contains(&(name, item))
+}
+
+/// Whether an enum in `text` has the constant `name`, which has a line to
+/// itself.
+fn is_constant(text: &str, name: &str) -> bool {
+    let mut lines = text.lines().map(str::trim);
+    name.starts_with(|c: char| c.is_uppercase()) && lines.any(|l| l.strip_suffix(',') == Some(name))
 }
 
 /// Whose function a call in the runtime is.
@@ -657,6 +781,30 @@ pub(super) fn is_fixed_text(regex: &str) -> bool {
     true
 }
 
+/// The front end's list of what a program may use: each member with its words,
+/// as `library_calls` names it.
+#[cfg(test)]
+pub(super) fn allowed() -> Vec<(String, Vec<&'static str>)> {
+    let list = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/frontends/java/LibraryTable.java"
+    ));
+    let (mut of, mut all) = ("", Vec::new());
+    let texts = list.split(r#"""""#).skip(1).step_by(2);
+    for line in texts.flat_map(str::lines).map(str::trim) {
+        if let Some(name) = line.strip_prefix("= ") {
+            of = name.split(' ').next().unwrap();
+            continue;
+        }
+        for member in line.split(';').map(str::trim).filter(|m| !m.is_empty()) {
+            let mut words = member.split(' ');
+            let name = words.next().unwrap();
+            all.push((format!("{of}.{name}"), words.collect()));
+        }
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,6 +818,7 @@ mod tests {
             "java.lang.Integer.MAX_VALUE",
             "java.lang.Integer.max(int,int)",
             "java.lang.Double.NaN",
+            "java.lang.String.chars()",
             "java.lang.String.valueOf(int)",
             "java.lang.Number.intValue()",
             "java.lang.IllegalStateException.new(String)",
@@ -683,6 +832,7 @@ mod tests {
             "java.util.Scanner.new(String)",
             "java.util.Scanner.new(File)",
             "java.util.Scanner.nextInt()",
+            "java.lang.System.getenv(String)",
         ] {
             assert!(has(member), "{member}");
         }
@@ -694,9 +844,9 @@ mod tests {
             "java.lang.Math.sin(double)",
             "java.lang.Math.exp(double)",
             "java.lang.Math.log(double)",
-            "java.lang.String.chars()",
             "java.lang.String.replaceAll(String,String)",
-            "java.util.stream.Stream.map(Function)",
+            "java.util.stream.Stream.parallel()",
+            "java.util.stream.Collectors.teeing(Collector,Collector,BiFunction)",
             "java.lang.IndexOutOfBoundsException.new(int)",
             "nothing",
         ] {
@@ -751,7 +901,9 @@ mod tests {
                 // Declared is enough: its body may come later.
                 let there = files.iter().any(|f| {
                     file(f).is_some_and(|text| {
-                        ["fn", "const"].iter().any(|word| defines(text, word, name))
+                        let words = ["fn", "const"];
+                        words.iter().any(|word| defines(text, word, name))
+                            || is_constant(text, name)
                     })
                 });
                 if !there {
@@ -772,6 +924,251 @@ mod tests {
         );
     }
 
+    /// Which function each member for files, streams of bytes and texts goes
+    /// to. A `write` for other arguments than the function takes would write
+    /// something else, so every one of the front end's list is here. What
+    /// stops has no function.
+    #[test]
+    fn a_member_for_files_goes_to_the_function_for_its_arguments() {
+        let ours = |java: &str| {
+            let package = ["java.io.", "java.nio."]
+                .iter()
+                .any(|p| java.starts_with(p));
+            package || java == "java.util.Scanner" || java == "java.util.Locale"
+        };
+        let mut found = String::new();
+        for (member, _) in allowed() {
+            let (java, name) = split(&member).unwrap();
+            if !ours(java) {
+                continue;
+            }
+            let at = match place(&member) {
+                None => "stops".to_string(),
+                Some(("", _)) => "-".to_string(),
+                Some((file, function)) => format!("{file}::{function}"),
+            };
+            found.push_str(&format!("{java}.{name} {at}\n"));
+        }
+        assert_eq!(found, WHERE);
+    }
+
+    const WHERE: &str = "\
+java.util.Scanner.new(InputStream) scanner::new
+java.util.Scanner.new(InputStream,Charset) scanner::new
+java.util.Scanner.new(String) scanner::from_text
+java.util.Scanner.new(File) scanner::from_file
+java.util.Scanner.new(Path) scanner::from_file
+java.util.Scanner.hasNext() scanner::has_next
+java.util.Scanner.hasNextLine() scanner::has_next_line
+java.util.Scanner.hasNextInt() scanner::has_next_int
+java.util.Scanner.hasNextLong() scanner::has_next_long
+java.util.Scanner.hasNextDouble() scanner::has_next_double
+java.util.Scanner.next() scanner::next
+java.util.Scanner.nextLine() scanner::next_line
+java.util.Scanner.nextInt() scanner::next_int
+java.util.Scanner.nextLong() scanner::next_long
+java.util.Scanner.nextDouble() scanner::next_double
+java.util.Scanner.nextBoolean() scanner::next_boolean
+java.util.Scanner.close() scanner::close
+java.util.Locale.ROOT -
+java.util.Locale.US -
+java.util.Locale.ENGLISH -
+java.io.Closeable.close() -
+java.io.InputStream.read() input_stream::read
+java.io.InputStream.read(byte[]) input_stream::read_into
+java.io.InputStream.readAllBytes() input_stream::read_all_bytes
+java.io.InputStream.close() input_stream::close
+java.io.FileInputStream.new(String) file_input_stream::open
+java.io.FileInputStream.new(File) file_input_stream::open
+java.io.Reader.read() reader::read
+java.io.Reader.read(char[]) reader::read_into
+java.io.Reader.ready() reader::ready
+java.io.Reader.close() reader::close
+java.io.InputStreamReader.new(InputStream) input_stream_reader::new
+java.io.InputStreamReader.new(InputStream,Charset) input_stream_reader::new
+java.io.FileReader.new(String) file_reader::open
+java.io.FileReader.new(File) file_reader::open
+java.io.StringReader.new(String) string_reader::new
+java.io.BufferedReader.new(Reader) buffered_reader::new
+java.io.BufferedReader.new(Reader,int) buffered_reader::with_size
+java.io.BufferedReader.readLine() buffered_reader::read_line
+java.io.BufferedReader.lines() buffered_reader::lines
+java.io.OutputStream.write(int) output_stream::write
+java.io.OutputStream.write(byte[]) output_stream::write_bytes
+java.io.OutputStream.write(byte[],int,int) output_stream::write_part
+java.io.OutputStream.flush() output_stream::flush
+java.io.OutputStream.close() output_stream::close
+java.io.FileOutputStream.new(String) file_output_stream::rt_open
+java.io.FileOutputStream.new(String,boolean) file_output_stream::rt_open_with
+java.io.FileOutputStream.new(File) file_output_stream::rt_open
+java.io.FileOutputStream.new(File,boolean) file_output_stream::rt_open_with
+java.io.PrintStream.print(boolean) system::out_print
+java.io.PrintStream.print(char) system::out_print
+java.io.PrintStream.print(int) system::out_print
+java.io.PrintStream.print(long) system::out_print
+java.io.PrintStream.print(float) system::out_print
+java.io.PrintStream.print(double) system::out_print
+java.io.PrintStream.print(char[]) system::out_print_chars
+java.io.PrintStream.print(String) system::out_print
+java.io.PrintStream.print(Object) system::out_print
+java.io.PrintStream.println() system::out_println
+java.io.PrintStream.println(boolean) system::out_println
+java.io.PrintStream.println(char) system::out_println
+java.io.PrintStream.println(int) system::out_println
+java.io.PrintStream.println(long) system::out_println
+java.io.PrintStream.println(float) system::out_println
+java.io.PrintStream.println(double) system::out_println
+java.io.PrintStream.println(char[]) system::out_println_chars
+java.io.PrintStream.println(String) system::out_println
+java.io.PrintStream.println(Object) system::out_println
+java.io.PrintStream.printf(String,Object[]) system::out_printf
+java.io.PrintStream.format(String,Object[]) system::out_printf
+java.io.PrintStream.printf(Locale,String,Object[]) system::out_printf
+java.io.PrintStream.format(Locale,String,Object[]) system::out_printf
+java.io.PrintStream.append(CharSequence) print_stream::append
+java.io.PrintStream.append(char) print_stream::append
+java.io.PrintStream.write(int) print_stream::write
+java.io.PrintStream.flush() -
+java.io.PrintStream.close() print_stream::close
+java.io.Writer.write(int) writer::write
+java.io.Writer.write(String) writer::write_text
+java.io.Writer.write(String,int,int) writer::write_part
+java.io.Writer.write(char[]) writer::write_chars
+java.io.Writer.append(CharSequence) writer::append
+java.io.Writer.append(char) writer::append
+java.io.Writer.flush() writer::flush
+java.io.Writer.close() writer::close
+java.io.OutputStreamWriter.new(OutputStream) output_stream_writer::new
+java.io.OutputStreamWriter.new(OutputStream,Charset) output_stream_writer::new
+java.io.FileWriter.new(String) file_writer::rt_open
+java.io.FileWriter.new(String,boolean) file_writer::rt_open_with
+java.io.FileWriter.new(File) file_writer::rt_open
+java.io.FileWriter.new(File,boolean) file_writer::rt_open_with
+java.io.StringWriter.new() string_writer::new
+java.io.StringWriter.toString() string_writer::to_jstring
+java.io.BufferedWriter.new(Writer) buffered_writer::new
+java.io.BufferedWriter.new(Writer,int) buffered_writer::with_size
+java.io.BufferedWriter.newLine() buffered_writer::new_line
+java.io.PrintWriter.new(Writer) print_writer::new
+java.io.PrintWriter.new(Writer,boolean) print_writer::with_flush
+java.io.PrintWriter.new(OutputStream) print_writer::new
+java.io.PrintWriter.new(OutputStream,boolean) print_writer::with_flush
+java.io.PrintWriter.new(String) print_writer::rt_open
+java.io.PrintWriter.new(File) print_writer::rt_open
+java.io.PrintWriter.print(boolean) print_writer::print
+java.io.PrintWriter.print(char) print_writer::print
+java.io.PrintWriter.print(int) print_writer::print
+java.io.PrintWriter.print(long) print_writer::print
+java.io.PrintWriter.print(float) print_writer::print
+java.io.PrintWriter.print(double) print_writer::print
+java.io.PrintWriter.print(char[]) print_writer::print_chars
+java.io.PrintWriter.print(String) print_writer::print
+java.io.PrintWriter.print(Object) print_writer::print
+java.io.PrintWriter.println() print_writer::println
+java.io.PrintWriter.println(boolean) print_writer::println
+java.io.PrintWriter.println(char) print_writer::println
+java.io.PrintWriter.println(int) print_writer::println
+java.io.PrintWriter.println(long) print_writer::println
+java.io.PrintWriter.println(float) print_writer::println
+java.io.PrintWriter.println(double) print_writer::println
+java.io.PrintWriter.println(char[]) print_writer::println_chars
+java.io.PrintWriter.println(String) print_writer::println
+java.io.PrintWriter.println(Object) print_writer::println
+java.io.PrintWriter.printf(String,Object[]) print_writer::printf
+java.io.PrintWriter.format(String,Object[]) print_writer::printf
+java.io.PrintWriter.printf(Locale,String,Object[]) print_writer::printf
+java.io.PrintWriter.format(Locale,String,Object[]) print_writer::printf
+java.io.PrintWriter.checkError() print_writer::check_error
+java.io.File.new(String) file::new
+java.io.File.new(String,String) file::within
+java.io.File.new(File,String) file::within
+java.io.File.separator file::SEPARATOR
+java.io.File.getName() file::get_name
+java.io.File.getPath() file::get_path
+java.io.File.getParent() file::get_parent
+java.io.File.toString() file::to_jstring
+java.io.File.toPath() file::to_path
+java.io.File.exists() file::exists
+java.io.File.isFile() file::is_file
+java.io.File.isDirectory() file::is_directory
+java.io.File.length() file::file_length
+java.io.File.mkdir() file::rt_mkdir
+java.io.File.mkdirs() file::rt_mkdirs
+java.io.File.createNewFile() file::rt_create_new_file
+java.io.IOException.new() throwable::without_message
+java.io.IOException.new(String) throwable::new
+java.io.IOException.new(String,Throwable) throwable::with_cause
+java.io.IOException.new(Throwable) throwable::from_cause
+java.io.FileNotFoundException.new() throwable::without_message
+java.io.FileNotFoundException.new(String) throwable::new
+java.io.EOFException.new() throwable::without_message
+java.io.EOFException.new(String) throwable::new
+java.io.UncheckedIOException.new(IOException) throwable::from_cause
+java.io.UncheckedIOException.new(String,IOException) throwable::with_cause
+java.nio.charset.StandardCharsets.UTF_8 -
+java.nio.file.Path.of(String,String[]) path::of
+java.nio.file.Path.resolve(String) path::resolve
+java.nio.file.Path.resolve(Path) path::resolve_path
+java.nio.file.Path.getFileName() path::get_file_name
+java.nio.file.Path.getParent() path::get_parent
+java.nio.file.Path.normalize() path::normalize
+java.nio.file.Path.relativize(Path) path::relativize
+java.nio.file.Path.startsWith(String) path::starts_with
+java.nio.file.Path.startsWith(Path) path::starts_with_path
+java.nio.file.Path.endsWith(String) path::ends_with
+java.nio.file.Path.endsWith(Path) path::ends_with_path
+java.nio.file.Path.getName(int) path::get_name
+java.nio.file.Path.getNameCount() path::get_name_count
+java.nio.file.Path.isAbsolute() path::is_absolute
+java.nio.file.Path.toFile() path::to_file
+java.nio.file.Path.toString() path::to_jstring
+java.nio.file.Path.compareTo(Path) path::compare_to
+java.nio.file.Path.equals(Object) path::equals
+java.nio.file.Path.hashCode() path::hash_code
+java.nio.file.Paths.get(String,String[]) path::of
+java.nio.file.StandardOpenOption.CREATE standard_open_option::Create
+java.nio.file.StandardOpenOption.CREATE_NEW standard_open_option::CreateNew
+java.nio.file.StandardOpenOption.APPEND standard_open_option::Append
+java.nio.file.StandardOpenOption.TRUNCATE_EXISTING standard_open_option::TruncateExisting
+java.nio.file.StandardOpenOption.WRITE standard_open_option::Write
+java.nio.file.StandardOpenOption.READ standard_open_option::Read
+java.nio.file.Files.exists(Path,LinkOption[]) files::exists
+java.nio.file.Files.notExists(Path,LinkOption[]) files::not_exists
+java.nio.file.Files.isDirectory(Path,LinkOption[]) files::is_directory
+java.nio.file.Files.isRegularFile(Path,LinkOption[]) files::is_regular_file
+java.nio.file.Files.size(Path) files::size
+java.nio.file.Files.readString(Path) files::read_string
+java.nio.file.Files.readString(Path,Charset) files::read_string
+java.nio.file.Files.readAllLines(Path) files::read_all_lines
+java.nio.file.Files.readAllLines(Path,Charset) files::read_all_lines
+java.nio.file.Files.readAllBytes(Path) files::read_all_bytes
+java.nio.file.Files.lines(Path) files::lines
+java.nio.file.Files.lines(Path,Charset) files::lines
+java.nio.file.Files.newBufferedReader(Path) files::new_buffered_reader
+java.nio.file.Files.newBufferedReader(Path,Charset) files::new_buffered_reader
+java.nio.file.Files.writeString(Path,CharSequence,OpenOption[]) files::rt_write_string
+java.nio.file.Files.writeString(Path,CharSequence,Charset,OpenOption[]) files::rt_write_string
+java.nio.file.Files.write(Path,byte[],OpenOption[]) files::rt_write
+java.nio.file.Files.write(Path,Iterable,OpenOption[]) files::rt_write_lines
+java.nio.file.Files.write(Path,Iterable,Charset,OpenOption[]) files::rt_write_lines
+java.nio.file.Files.newBufferedWriter(Path,OpenOption[]) files::rt_new_buffered_writer
+java.nio.file.Files.newBufferedWriter(Path,Charset,OpenOption[]) files::rt_new_buffered_writer
+java.nio.file.Files.createFile(Path,FileAttribute[]) files::rt_create_file
+java.nio.file.Files.createDirectory(Path,FileAttribute[]) files::rt_create_directory
+java.nio.file.Files.createDirectories(Path,FileAttribute[]) files::rt_create_directories
+java.nio.file.FileSystemException.new(String) throwable::new
+java.nio.file.FileSystemException.new(String,String,String) throwable::for_files
+java.nio.file.FileSystemException.getFile() throwable::get_file
+java.nio.file.FileSystemException.getReason() throwable::get_reason
+java.nio.file.NoSuchFileException.new(String) throwable::new
+java.nio.file.NoSuchFileException.new(String,String,String) throwable::for_files
+java.nio.file.FileAlreadyExistsException.new(String) throwable::new
+java.nio.file.FileAlreadyExistsException.new(String,String,String) throwable::for_files
+java.nio.file.AccessDeniedException.new(String) throwable::new
+java.nio.file.AccessDeniedException.new(String,String,String) throwable::for_files
+java.nio.file.NotDirectoryException.new(String) throwable::new
+";
+
     #[test]
     fn a_jdk_type_takes_its_arguments() {
         let ty = |java: &str, args: &[&str]| {
@@ -791,7 +1188,38 @@ mod tests {
         );
         assert_eq!(ty("java.lang.Exception", &[]).unwrap(), "jvm::Throwable");
         assert_eq!(ty("java.util.Scanner", &[]).unwrap(), "jvm::Scanner");
-        for java in ["java.lang.Integer", "java.lang.CharSequence"] {
+        assert_eq!(
+            ty("java.util.stream.Stream", &["i32"]).unwrap(),
+            "jvm::Stream<'static, i32>"
+        );
+        assert_eq!(
+            ty("java.util.stream.LongStream", &[]).unwrap(),
+            "jvm::LongStream<'static>"
+        );
+        // What a collector keeps on the way has no part in it.
+        assert_eq!(
+            ty("java.util.stream.Collector", &["i32", "jvm::V", "bool"]).unwrap(),
+            "jvm::Collector<'static, i32, bool>"
+        );
+        // A macro makes these.
+        for name in [
+            "OptionalInt",
+            "OptionalLong",
+            "OptionalDouble",
+            "IntSummaryStatistics",
+            "LongSummaryStatistics",
+            "DoubleSummaryStatistics",
+        ] {
+            assert_eq!(
+                ty(&format!("java.util.{name}"), &[]).unwrap(),
+                format!("jvm::{name}")
+            );
+        }
+        for java in [
+            "java.lang.Integer",
+            "java.lang.CharSequence",
+            "java.util.stream.Collectors",
+        ] {
             assert_eq!(
                 ty(java, &[]).unwrap_err(),
                 format!("the JVM runtime has no {java}")
@@ -800,6 +1228,88 @@ mod tests {
         assert_eq!(function_arity("java.lang.Runnable"), Some(0));
         assert_eq!(function_arity("java.util.function.IntPredicate"), Some(1));
         assert_eq!(function_arity("java.util.List"), None);
+    }
+
+    #[test]
+    fn a_macro_makes_the_type_that_it_names_first() {
+        assert!(in_macro("optional_int", "OptionalInt"));
+        assert!(in_macro(
+            "double_summary_statistics",
+            "DoubleSummaryStatistics"
+        ));
+        for (file, name) in [
+            ("optional_int", "i32"),
+            ("optional_int", "OptionalLong"),
+            // It makes the stream, and names what the stream gives.
+            ("int_stream", "OptionalInt"),
+            ("no_such_file", "OptionalInt"),
+        ] {
+            assert!(!in_macro(file, name), "{file} {name}");
+        }
+    }
+
+    /// The members of a stream with one name and other arguments: each has a
+    /// function of its own.
+    #[test]
+    fn a_member_of_a_stream_goes_to_the_function_for_its_arguments() {
+        for (member, name) in [
+            ("java.util.Arrays.stream(int[])", "int_stream"),
+            ("java.util.Arrays.stream(long[])", "long_stream"),
+            ("java.util.Arrays.stream(double[])", "double_stream"),
+            ("java.util.Arrays.stream(int[],int,int)", "int_stream_range"),
+            ("java.util.Arrays.stream(Object[],int,int)", "stream_range"),
+            (
+                "java.util.stream.Stream.iterate(Object,Predicate,UnaryOperator)",
+                "iterate_while",
+            ),
+            ("java.util.stream.Stream.sorted(Comparator)", "sorted_by"),
+            (
+                "java.util.stream.Stream.reduce(BinaryOperator)",
+                "reduce_all",
+            ),
+            (
+                "java.util.stream.Stream.reduce(Object,BiFunction,BinaryOperator)",
+                "fold",
+            ),
+            (
+                "java.util.stream.IntStream.reduce(IntBinaryOperator)",
+                "reduce_all",
+            ),
+            (
+                "java.util.stream.Collectors.toMap(Function,Function,BinaryOperator)",
+                "to_map_merging",
+            ),
+            (
+                "java.util.stream.Collectors.groupingBy(Function,Supplier,Collector)",
+                "grouping_by_in",
+            ),
+            (
+                "java.util.stream.Collectors.reducing(BinaryOperator)",
+                "reducing_all",
+            ),
+        ] {
+            let (java, called) = split(member).unwrap();
+            assert_eq!(row(java).unwrap().members.get(called), Some(&name));
+            assert!(has(member), "{member}");
+        }
+        // The rest is found by the name alone.
+        for member in [
+            "java.util.Arrays.stream(Object[])",
+            "java.util.List.stream()",
+            "java.util.Optional.stream()",
+            "java.lang.String.lines()",
+            "java.util.stream.Stream.map(Function)",
+            "java.util.stream.Stream.reduce(Object,BinaryOperator)",
+            "java.util.stream.IntStream.average()",
+            "java.util.stream.DoubleStream.sum()",
+            "java.util.stream.LongStream.rangeClosed(long,long)",
+            "java.util.stream.Collectors.groupingBy(Function)",
+            "java.util.OptionalInt.getAsInt()",
+            "java.util.OptionalDouble.orElse(double)",
+            "java.util.LongSummaryStatistics.getAverage()",
+        ] {
+            assert!(has(member), "{member}");
+        }
     }
 
     /// The runtime itself says which patterns it takes.

@@ -4,11 +4,11 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::ir::{ClassField, Function, InitStep, JvmKind, Param, Type};
+use crate::ir::{ClassField, FileMode, Function, InitStep, JvmKind, Param, Type};
 use crate::skeleton::{SlotKind, names};
 
 use super::decls::{Form, Id, leaks_this};
-use super::source::{self, Kind};
+use super::source;
 use super::statics::constant;
 use super::types::{Sig, angle, default_value, literal};
 use super::{Gen, Put, naming};
@@ -105,6 +105,7 @@ impl<'p> Gen<'p> {
             JvmKind::Record => "record",
             JvmKind::Enum => "enum",
             JvmKind::Interface => "interface",
+            JvmKind::Data => "data class",
         };
         let name = crate::text::escape_controls(&decl.jvm.binary_name);
         format!("\n/// Java {kind} `{name}`{more}\n")
@@ -127,6 +128,18 @@ impl<'p> Gen<'p> {
         Ok((bounds, plain))
     }
 
+    /// The fields that a class has in Java, each with its name in Rust.
+    pub(super) fn field_names(
+        &self,
+        id: Id,
+        given: &mut names::Given,
+    ) -> Vec<(String, &'p ClassField)> {
+        let fields = self.decls[id].fields().into_iter();
+        fields
+            .map(|f| (given.give(naming::value(&f.name), |_| vec![]), f))
+            .collect()
+    }
+
     /// The fields of the Rust struct for the objects of a class.
     pub(super) fn members(&self, id: Id) -> Result<Vec<Member<'p>>, String> {
         let decl = &self.decls[id];
@@ -134,11 +147,7 @@ impl<'p> Gen<'p> {
         let mut members = Vec::new();
         let mut given = names::Given::default();
         // The Java fields keep their names; the others make way.
-        let own: Vec<(String, &'p ClassField)> = decl
-            .fields()
-            .into_iter()
-            .map(|f| (given.give(naming::value(&f.name), |_| vec![]), f))
-            .collect();
+        let own = self.field_names(id, &mut given);
         let mut add = |given: &mut names::Given, name: &str, ty: String, what| {
             let name = given.give(naming::value(name), |_| vec![]);
             members.push(Member {
@@ -354,10 +363,18 @@ impl<'p> Gen<'p> {
         None
     }
 
-    /// The `compareTo` that answers for `java.lang.Comparable`.
+    /// The `compareTo` that answers for `java.lang.Comparable`, of a type that
+    /// is one: a class below can be `Comparable` with the method of a class
+    /// that is not.
     pub(super) fn comparison(&self, id: Id) -> Option<(Id, usize)> {
         let mut ids = vec![id];
         ids.extend(self.decls.above(id));
+        let is_comparable =
+            |ty: &Type| matches!(ty, Type::Runtime { name, .. } if name == "java.lang.Comparable");
+        let mut said = ids.iter().flat_map(|id| &self.decls[*id].jvm.implements);
+        if !said.any(is_comparable) {
+            return None;
+        }
         ids.into_iter().find_map(|id| {
             let at = self.decls[id].methods.iter().position(|m| {
                 let jvm = m.func.and_then(|f| f.jvm.as_ref());
@@ -371,9 +388,9 @@ impl<'p> Gen<'p> {
         })
     }
 
-    /// `other`, a reference to a `from`, as the one parameter of the method
-    /// at `at` wants it.
-    fn other(&self, id: Id, at: (Id, usize)) -> String {
+    /// `other`, a reference to an object of `id`, as the one parameter of the
+    /// method at `at` wants it. `suffix` is that of its Rust type.
+    pub(super) fn other(&self, id: Id, suffix: &str, at: (Id, usize)) -> String {
         let param = self.decls[at.0].methods[at.1]
             .func
             .and_then(|f| f.params.first());
@@ -382,10 +399,15 @@ impl<'p> Gen<'p> {
             other => (false, other),
         };
         let value = match ty.and_then(|ty| self.decls.named(ty)) {
-            Some((named, _)) if named == id && !nullable => return "other".into(),
-            Some((named, _)) if named == id => "other.clone()",
-            Some(_) => "other.clone().into()",
-            None => "jvm::v(other)",
+            Some((named, _)) if named == id && suffix.is_empty() => match nullable {
+                true => "other.clone()".into(),
+                false => return "other".into(),
+            },
+            Some((named, _)) if named == id => {
+                format!("{}::from(other.clone())", self.names.types[id])
+            }
+            Some(_) => "other.clone().into()".into(),
+            None => "jvm::v(other)".to_string(),
         };
         match nullable {
             true => format!("&Some({value})"),
@@ -412,6 +434,62 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// The `equals(Object)` of the program that an object of the class has,
+    /// for the runtime to ask about any object.
+    fn asked_equals(&self, id: Id, suffix: &str) -> String {
+        let Some(at) = self.special(id, "equals(java.lang.Object)") else {
+            return String::new();
+        };
+        let param = self.decls[at.0].methods[at.1]
+            .func
+            .and_then(|f| f.params.first());
+        let (other, args) = match param.map(|p| &p.ty) {
+            Some(Type::JvmNullable { .. }) => (
+                "        let other = (!other.is_null()).then(|| other.clone());\n",
+                "&other",
+            ),
+            _ => ("", "other"),
+        };
+        let call = self.special_call(id, suffix, at, args);
+        format!(
+            "\n    fn equals_v(&self, other: &jvm::V) -> bool {{\n{other}        {call}\n    }}\n\n    fn asks(&self) -> bool {{\n        true\n    }}\n"
+        )
+    }
+
+    /// The method at `at` that answers for `Comparable`, for the runtime to
+    /// ask about any object: a class has it from the one above it with that
+    /// one's objects.
+    fn compared(&self, id: Id, suffix: &str, at: (Id, usize)) -> String {
+        let param = self.decls[at.0].methods[at.1]
+            .func
+            .and_then(|f| f.params.first());
+        let (nullable, ty) = match param.map(|p| &p.ty) {
+            Some(Type::JvmNullable { target }) => (true, Some(&**target)),
+            other => (false, other),
+        };
+        let named = ty.and_then(|ty| self.decls.named(ty)).map(|(up, _)| up);
+        let up = match named {
+            Some(up) if up == id && suffix.is_empty() => return String::new(),
+            Some(up) if self.decls[up].type_params().is_empty() => {
+                let path = self.names.path(&self.decls, &self.module(id), up, "");
+                format!("{}?", self.downcast(id, up, &path))
+            }
+            // The type arguments of the other are not known here.
+            Some(up) => {
+                let what = format!("a comparison with another {}", self.decls[up].name);
+                return format!(
+                    "\n    fn compare_v(&self, v: &jvm::V) -> Option<i32> {{\n        match v.downcast::<Self>() {{\n            Some(other) => jvm::Object::compare_to(self, &other),\n            None => jvm::unsupported({what:?}),\n        }}\n    }}\n"
+                );
+            }
+            None => return String::new(),
+        };
+        let args = if nullable { "&Some(other)" } else { "&other" };
+        let call = self.special_call(id, suffix, at, args);
+        format!(
+            "\n    fn compare_v(&self, v: &jvm::V) -> Option<i32> {{\n        let other = {up};\n        Some({call})\n    }}\n"
+        )
+    }
+
     /// What Java gives every object, as the runtime asks for it.
     fn object(&mut self, id: Id, suffix: &str) -> Result<(), String> {
         let decl = &self.decls[id];
@@ -430,15 +508,20 @@ impl<'p> Gen<'p> {
             .collect();
         let handle = decl.form != Form::Value;
         let equals = match self.special(id, "equals(java.lang.Object)") {
-            Some(at) => self.special_call(id, suffix, at, &self.other(id, at)),
+            Some(at) => self.special_call(id, suffix, at, &self.other(id, suffix, at)),
             None if record && own.is_empty() => "true".into(),
             None if record => {
                 let one =
-                    |(_, n): &(&str, &str)| format!("jvm::Object::equals(&self.{n}, &other.{n})");
-                own.iter()
-                    .map(one)
-                    .collect::<Vec<_>>()
-                    .join("\n            && ")
+                    |(_, n): &(&str, &str)| format!("jvm::objects::equals(&self.{n}, &other.{n})");
+                // JDK 25 looks at the last field first, and at no field of a
+                // record that is the same object.
+                let fields: Vec<String> = own.iter().rev().map(one).collect();
+                let same = if handle {
+                    "Rc::ptr_eq(&self.0, &other.0)\n            || "
+                } else {
+                    ""
+                };
+                format!("{same}{}", fields.join("\n            && "))
             }
             None => "Rc::ptr_eq(&self.0, &other.0)".into(),
         };
@@ -494,19 +577,30 @@ impl<'p> Gen<'p> {
             text.push_str("\n    fn same(&self, other: &Self) -> bool {\n        Rc::ptr_eq(&self.0, &other.0)\n    }\n");
         }
         if let Some(at) = self.comparison(id) {
-            let other = match suffix {
-                "" => self.other(id, at),
-                _ => match self.other(id, at) {
-                    same if same == "other" => {
-                        format!("&{}::from(other.clone())", self.names.types[id])
-                    }
-                    other => other,
-                },
-            };
+            let other = self.other(id, suffix, at);
             let call = self.special_call(id, suffix, at, &other);
             let _ = write!(
                 text,
                 "\n    fn compare_to(&self, other: &Self) -> Option<i32> {{\n        Some({call})\n    }}\n"
+            );
+            text.push_str(&self.compared(id, suffix, at));
+        }
+        text.push_str(&self.asked_equals(id, suffix));
+        if record && decl.asks && self.special(id, "equals(java.lang.Object)").is_none() {
+            let asked = members.iter().filter_map(|m| match m.what {
+                What::Own(f) => Some((self.decls.field_asks(&f.ty), m.name.as_str())),
+                _ => None,
+            });
+            let asked: Vec<_> = asked.collect();
+            let one = |(_, n): &(_, &str)| format!("jvm::Object::asks(&self.{n})");
+            let told: Vec<String> = asked.iter().filter(|a| a.0.is_none()).map(one).collect();
+            let asks = match asked.iter().any(|a| a.0 == Some(true)) {
+                true => "true".into(),
+                false => told.join(" || "),
+            };
+            let _ = write!(
+                text,
+                "\n    fn asks(&self) -> bool {{\n        {asks}\n    }}\n"
             );
         }
         text.push_str("}\n");
@@ -630,11 +724,14 @@ impl<'p> Gen<'p> {
             return self.late_constructor(id, at, f);
         }
         let parts = matches!(decl.form, Form::Closed | Form::Enum);
-        if parts && leaks_this(f) {
-            let why = if decl.form == Form::Enum {
-                "an enum"
-            } else {
-                "a class with others below it that has an object or a variable around it"
+        // The exception below it makes a new object of what this constructor
+        // gives, with `with_super`: this one is not what Java shows.
+        let begins = decl.form == Form::Exception && !decl.subs.is_empty();
+        if (parts || begins) && leaks_this(f) {
+            let why = match decl.form {
+                Form::Enum => "an enum",
+                Form::Exception => "an exception with others below it",
+                _ => "a class with others below it that has an object or a variable around it",
             };
             return Err(format!(
                 "a constructor that uses the object it makes, in {why} ({})",
@@ -653,10 +750,14 @@ impl<'p> Gen<'p> {
         let body = self.plain_constructor(id, f, &sig)?;
         let guarded = !parts && self.guards(id);
         let inner = if guarded {
-            format!("{}_body", names::bare(&name))
+            self.body_name(id, &name)
         } else {
             name.clone()
         };
+        let mut hints = super::body::facts(f, self.decls[id].type_params());
+        if self.decls[id].form == Form::Exception && !calls(f, "this") {
+            hints.extend(self.exception_hint(id));
+        }
         let put = Put {
             owner: &owner,
             name: &inner,
@@ -665,8 +766,8 @@ impl<'p> Gen<'p> {
             signature: sig.text(!guarded, &inner, false),
             source: self.constructor_source(id, f),
             body: body.map(|b| super::block(&b)),
-            file_modes: f.file_modes.clone(),
-            hints: super::body::facts(f, self.decls[id].type_params()),
+            file_modes: self.constructor_writes(id, f),
+            hints,
         };
         self.put(id, put);
         let args = sig.arguments();
@@ -758,7 +859,7 @@ impl<'p> Gen<'p> {
             signature: sig.text(true, &name, true),
             source,
             body: self.plain_construct(id, f, &sig).map(|b| super::block(&b)),
-            file_modes: f.file_modes.clone(),
+            file_modes: self.constructor_writes(id, f),
             hints,
         };
         self.put(id, put);
@@ -778,7 +879,11 @@ impl<'p> Gen<'p> {
             _ => format!("{ty}({object})"),
         };
         let returns = format!("{ty}{plain}");
+        let skipped = before.len();
         let whole = self.at(id).signature(f, true, Some(&returns), before)?;
+        // `construct` knows nothing of those before them, which can have
+        // the name of one.
+        let args = whole.params[skipped..].iter().map(|(n, _)| n.as_str());
         let made = whole.free("made");
         let init = self.init_first(id);
         let (end, result) = match sig.raises {
@@ -787,7 +892,7 @@ impl<'p> Gen<'p> {
         };
         let body = format!(
             "{init}let {made} = {object};\n{made}.{name}({}){end};\n{result}",
-            sig.arguments()
+            args.collect::<Vec<_>>().join(", ")
         );
         let new = self.names.constructors[id][at].clone();
         self.put(
@@ -869,7 +974,7 @@ impl<'p> Gen<'p> {
             Type::JvmNullable { target } => (&**target, true),
             ty => (ty, false),
         };
-        if field.literal.is_none() && !self.is_endless(ty, field) {
+        if field.literal.is_none() {
             return Ok(None);
         }
         let (_, mut value) = constant(ty, field)?;
@@ -882,47 +987,34 @@ impl<'p> Gen<'p> {
         }))
     }
 
-    /// Whether the value is made of numbers and constants only. It is one too
-    /// then, and has no `literal` when it is NaN or an infinity.
-    fn is_endless(&self, ty: &Type, field: &ClassField) -> bool {
-        const NAMES: &str =
-            "Double Float double float MAX_VALUE MIN_VALUE NaN POSITIVE_INFINITY NEGATIVE_INFINITY";
-        let java = field.initializer.as_deref().unwrap_or_default();
-        let tokens = source::tokens(java, 1);
-        let named = |name: &str| {
-            let mut all = self.decls.ids().flat_map(|id| {
-                let decl = &self.decls[id];
-                decl.fields().into_iter().chain(decl.statics())
-            });
-            NAMES.split(' ').any(|n| n == name)
-                || all.any(|f| f.name == name && f.literal.is_some())
-        };
-        let known = |(i, t): (usize, &source::Token)| match t.kind {
-            Kind::Word => tokens.get(i + 1).is_some_and(|t| t.is(".")) || named(t.text),
-            kind => kind != Kind::Text,
-        };
-        matches!(ty, Type::JvmFloat { .. })
-            && !tokens.is_empty()
-            && tokens.iter().enumerate().all(known)
-    }
-
-    /// The Java code a constructor runs: the initialisers of the fields,
-    /// then its own.
-    fn constructor_source(&self, id: Id, f: &Function) -> String {
-        let calls_other = calls(f, "this");
+    /// The initialisers and blocks that a constructor runs before its own
+    /// code: none when it calls `this(..)`, whose constructor runs them.
+    fn steps(&self, id: Id, f: &Function) -> Vec<&'p InitStep> {
+        if calls(f, "this") {
+            return Vec::new();
+        }
         let fields = self.decls[id].fields().into_iter();
         let held: BTreeSet<&str> = fields
             .filter(|f| matches!(self.held(id, f), Ok(Some(_))))
             .map(|f| f.name.as_str())
             .collect();
         let held = |s: &InitStep| s.field.as_deref().is_some_and(|f| held.contains(f));
-        let steps: Vec<&str> = self.decls[id]
-            .jvm
-            .instance_init
-            .iter()
-            .filter(|s| !calls_other && !held(s))
-            .map(|s: &InitStep| s.snippet.source.as_str())
-            .collect();
+        let steps = self.decls[id].jvm.instance_init.iter();
+        steps.filter(|s| !held(s)).collect()
+    }
+
+    /// What makes files or folders in the code of [`Gen::constructor_source`].
+    fn constructor_writes(&self, id: Id, f: &Function) -> Vec<FileMode> {
+        let steps = self.steps(id, f).into_iter();
+        let before = steps.flat_map(|s| &s.file_modes);
+        before.chain(&f.file_modes).cloned().collect()
+    }
+
+    /// The Java code a constructor runs: the initialisers of the fields,
+    /// then its own.
+    fn constructor_source(&self, id: Id, f: &Function) -> String {
+        let steps = self.steps(id, f).into_iter();
+        let steps: Vec<&str> = steps.map(|s| s.snippet.source.as_str()).collect();
         let own = f.snippet.source.as_str();
         match (steps.is_empty(), own.is_empty()) {
             (true, _) => own.to_string(),
@@ -939,7 +1031,7 @@ impl<'p> Gen<'p> {
     fn plain_constructor(&self, id: Id, f: &Function, sig: &Sig) -> Result<Option<String>, String> {
         let decl = &self.decls[id];
         if decl.form == Form::Exception {
-            return Ok(self.plain_exception(id, f));
+            return Ok(self.plain_exception(id, f, sig));
         }
         let jvm = f.jvm.as_ref();
         if !jvm.is_some_and(|j| j.implicit) {
@@ -1015,10 +1107,19 @@ impl<'p> Gen<'p> {
 }
 
 /// Whether the constructor has a `this(..)` or `super(..)`, which can come
-/// after statements of its own (`outer.super(..)` too).
+/// after statements of its own (`outer.super(..)` too). It is in no block: one
+/// that is belongs to a constructor of a class in this one.
 fn calls(f: &Function, word: &str) -> bool {
+    let mut depth = 0;
     let tokens = source::tokens(&f.snippet.source, 1);
-    tokens.windows(2).any(|w| w[0].is(word) && w[1].is("("))
+    tokens.windows(2).any(|w| {
+        match w[0].text {
+            "{" => depth += 1,
+            "}" => depth -= 1,
+            _ => {}
+        }
+        depth == 1 && w[0].is(word) && w[1].is("(")
+    })
 }
 
 /// `TabFields { .. }`, a line for each field.

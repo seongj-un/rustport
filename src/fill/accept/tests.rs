@@ -1264,3 +1264,471 @@ fn python_open_of_a_project_type_or_module_is_taken() {
         assert_eq!(answer.functions.len(), 1, "{id}");
     }
 }
+
+/// One class with static methods: `plain` changes no file, each of the
+/// others has the records of `records` and its name.
+fn java_skeleton(records: &[(&str, &[&str], bool)]) -> Skeleton {
+    let function = |name: &str, calls: &[&str], in_function_literal: bool| {
+        let modes: Vec<serde_json::Value> = calls
+            .iter()
+            .map(|call| {
+                let folder = call.contains("irector") || call.contains("mkdir");
+                serde_json::json!({
+                    "call": call, "line": 3, "options": null, "mode": null,
+                    "in_function_literal": in_function_literal,
+                    "bound": if folder { 0o777 } else { 0o666 },
+                    "target": "name", "folder": folder,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "function": {
+                "name": name, "exported": true, "type_params": [],
+                "params": [{"name": "n", "ty": {"kind": "jvm_int", "bits": 32}, "optional": false,
+                            "rest": false, "default": null, "pattern": null, "mutated": false}],
+                "returns": {"kind": "jvm_int", "bits": 32},
+                "generator": false, "is_async": false, "arrow": false, "throws": true,
+                "file_modes": modes,
+                "jvm": {"signature": format!("{name}(int)"), "modifiers": ["static"],
+                        "declared_throws": ["java.io.IOException"]},
+                "snippet": {"span": {"line": 2, "column": 1, "end_line": 4},
+                            "source": format!("static int {name}(int n) throws IOException {{ return n; }}")},
+            },
+            "is_static": true, "private": false, "mutates_this": false,
+        })
+    };
+    let mut methods = vec![function("plain", &[], false)];
+    methods.extend(
+        records
+            .iter()
+            .map(|(name, calls, lit)| function(name, calls, *lit)),
+    );
+    let program = serde_json::json!({
+        "schema_version": 2, "lang": "java", "frontend": "javac 25.0.5.1",
+        "modules": [{"file": "App.java", "imports": [], "statements": [], "items": [
+            {"item": "class", "name": "App", "exported": true, "type_params": [], "extends": null,
+             "error_chain": [], "fields": [], "constructor": null, "methods": methods,
+             "jvm": {"kind": "class", "binary_name": "App", "modifiers": []},
+             "snippet": {"span": {"line": 1, "column": 1, "end_line": 9}, "source": "class App { }"}}
+        ]}],
+        "unsupported": [],
+        "main_class": {"name": "App", "file": "App.java"},
+    });
+    let s = skeleton::generate(&Program::from_json(&program.to_string()).unwrap(), "app");
+    assert!(s.is_java());
+    s
+}
+
+/// The answer for the method `name` of `App`: its signature with `body`.
+fn java_answer(s: &Skeleton, name: &str, body: &str) -> Answer {
+    let slot = s
+        .slots
+        .iter()
+        .find(|slot| slot.id.ends_with(&format!("::{name}")))
+        .unwrap_or_else(|| {
+            panic!(
+                "{name}: {:?}",
+                s.slots.iter().map(|s| &s.id).collect::<Vec<_>>()
+            )
+        });
+    let signature = slot.signature.as_deref().unwrap();
+    let function = format!("{signature} {{\n    {body}\n}}");
+    let code = match &slot.owner {
+        Some(owner) => format!("impl {owner} {{\n{function}\n}}"),
+        None => function,
+    };
+    let wanted: BTreeSet<String> = [slot.id.clone()].into();
+    read(
+        &Ask {
+            skeleton: s,
+            default_module: slot.id.split("::").next(),
+            wanted: &wanted,
+            require_all: true,
+        },
+        &format!("```rust\n{code}\n```\n"),
+    )
+}
+
+/// The skeleton gives a class with type parameters `impl<T: ..> Held<T>`, and
+/// an answer that repeats that head gives the bodies of its slots. The rules
+/// write no such head for `App`, so there it stays an own type of the answer.
+#[test]
+fn a_java_class_with_type_parameters_takes_its_impl_block() {
+    let named = |name: &str| serde_json::json!({"kind": "type_param", "name": name});
+    let method = |name: &str, ty: serde_json::Value, is_static: bool| {
+        serde_json::json!({
+            "function": {
+                "name": name, "exported": true, "type_params": [],
+                "params": [{"name": "x", "ty": ty, "optional": false, "rest": false,
+                            "default": null, "pattern": null, "mutated": false}],
+                "returns": {"kind": "jvm_int", "bits": 32},
+                "generator": false, "is_async": false, "arrow": false, "throws": false,
+                "file_modes": [],
+                "jvm": {"signature": format!("{name}(x)"),
+                        "modifiers": if is_static { vec!["static"] } else { vec![] },
+                        "declared_throws": []},
+                "snippet": {"span": {"line": 2, "column": 1, "end_line": 4},
+                            "source": format!("int {name}(..) {{ return 1; }}")},
+            },
+            "is_static": is_static, "private": false, "mutates_this": false,
+        })
+    };
+    let class = |name: &str, params: &[&str], methods: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "item": "class", "name": name, "exported": true, "type_params": params,
+            "extends": null, "error_chain": [], "fields": [], "constructor": null,
+            "methods": methods,
+            "jvm": {"kind": "class", "binary_name": name, "modifiers": []},
+            "snippet": {"span": {"line": 1, "column": 1, "end_line": 9},
+                        "source": format!("class {name} {{ }}")},
+        })
+    };
+    let int = serde_json::json!({"kind": "jvm_int", "bits": 32});
+    let program = serde_json::json!({
+        "schema_version": 2, "lang": "java", "frontend": "javac 25.0.5.1",
+        "modules": [{"file": "App.java", "imports": [], "statements": [], "items": [
+            class("App", &[], vec![method("plain", int, true)]),
+            class("Held", &["T"], vec![method("count", named("T"), false)]),
+        ]}],
+        "unsupported": [],
+        "main_class": {"name": "App", "file": "App.java"},
+    });
+    let s = skeleton::generate(&Program::from_json(&program.to_string()).unwrap(), "app");
+    let slot = |name: &str| {
+        let end = format!("::{name}");
+        s.slots.iter().find(|slot| slot.id.ends_with(&end)).unwrap()
+    };
+    let ask = |name: &str, head: &str| {
+        let slot = slot(name);
+        let wanted: BTreeSet<String> = [slot.id.clone()].into();
+        let signature = slot.signature.as_deref().unwrap();
+        read(
+            &Ask {
+                skeleton: &s,
+                default_module: slot.id.split("::").next(),
+                wanted: &wanted,
+                require_all: true,
+            },
+            &format!("```rust\n{head} {{\n{signature} {{ 1 }}\n}}\n```\n"),
+        )
+    };
+    let written = s.modules.iter().any(|m| m.header.contains("Held<T"));
+    assert!(written, "the class has its type parameter in the skeleton");
+    for head in ["impl<T: jvm::Object> Held<T>", "impl Held"] {
+        let answer = ask("count", head);
+        assert_eq!(messages(&answer), "", "{head}");
+        assert_eq!(answer.functions.len(), 1, "{head}");
+    }
+    let answer = ask("plain", "impl<T> App<T>");
+    assert_eq!(answer.functions.len(), 0);
+    assert!(!answer.problems.is_empty());
+}
+
+/// Every runtime name with the record it stands for (`docs/convert-java.md`).
+const JAVA_WRITES: &[(&str, &str)] = &[
+    (
+        "let _ = jvm::FileOutputStream::rt_open(\"a\")?;",
+        "java.io.FileOutputStream.new(String)",
+    ),
+    (
+        "let _ = jvm::FileOutputStream::rt_open_with(\"a\", true)?;",
+        "java.io.FileOutputStream.new(File,boolean)",
+    ),
+    (
+        "let _ = jvm::FileWriter::rt_open(\"a\")?;",
+        "java.io.FileWriter.new(File)",
+    ),
+    (
+        "let _ = jvm::FileWriter::rt_open_with(\"a\", false)?;",
+        "java.io.FileWriter.new(String,boolean)",
+    ),
+    (
+        "let _ = jvm::PrintWriter::rt_open(\"a\")?;",
+        "java.io.PrintWriter.new(String)",
+    ),
+    (
+        "let _ = jvm::File::new(\"a\").rt_create_new_file()?;",
+        "java.io.File.createNewFile()",
+    ),
+    (
+        "let _ = jvm::File::new(\"a\").rt_mkdir();",
+        "java.io.File.mkdir()",
+    ),
+    (
+        "let _ = jvm::File::new(\"a\").rt_mkdirs();",
+        "java.io.File.mkdirs()",
+    ),
+    (
+        "jvm::files::rt_write(&jvm::Path::of(\"a\"), &bytes, &[])?;",
+        "java.nio.file.Files.write(Path,byte[],OpenOption[])",
+    ),
+    (
+        "jvm::files::rt_write_lines(&jvm::Path::of(\"a\"), &lines, &[])?;",
+        "java.nio.file.Files.write(Path,Iterable,Charset,OpenOption[])",
+    ),
+    (
+        "jvm::files::rt_write_string(&jvm::Path::of(\"a\"), \"b\", &[])?;",
+        "java.nio.file.Files.writeString(Path,CharSequence,OpenOption[])",
+    ),
+    (
+        "let _ = jvm::files::rt_new_buffered_writer(&jvm::Path::of(\"a\"), &[])?;",
+        "java.nio.file.Files.newBufferedWriter(Path,Charset,OpenOption[])",
+    ),
+    (
+        "jvm::files::rt_create_file(&jvm::Path::of(\"a\"))?;",
+        "java.nio.file.Files.createFile(Path,FileAttribute[])",
+    ),
+    (
+        "jvm::files::rt_create_directory(&jvm::Path::of(\"a\"))?;",
+        "java.nio.file.Files.createDirectory(Path,FileAttribute[])",
+    ),
+    (
+        "jvm::files::rt_create_directories(&jvm::Path::of(\"a\"))?;",
+        "java.nio.file.Files.createDirectories(Path,FileAttribute[])",
+    ),
+];
+
+/// Each of the runtime's functions that change files: refused where the
+/// method changes none, taken once for one record of its member, refused
+/// the second time and where the record is of another member.
+#[test]
+fn java_file_writes_follow_the_records() {
+    let name = |body: &str| {
+        let start = body.find("rt_").unwrap();
+        let rest = &body[start..];
+        rest[..rest.find('(').unwrap()].to_string()
+    };
+    // The table above has every name an answer can reach.
+    let tried: BTreeSet<String> = JAVA_WRITES.iter().map(|(body, _)| name(body)).collect();
+    let listed: BTreeSet<String> = RUNTIME_JVM_WRITES
+        .iter()
+        .filter(|n| **n != "rt_open_path")
+        .map(|n| n.to_string())
+        .collect();
+    assert_eq!(tried, listed);
+    let known: BTreeSet<String> = JAVA_WRITE_CALLS
+        .iter()
+        .map(|c| c.runtime.to_string())
+        .collect();
+    assert_eq!(known, listed);
+
+    for (body, call) in JAVA_WRITES {
+        let name = name(body);
+        let other = if call.contains("mkdirs") {
+            "java.io.File.createNewFile()"
+        } else {
+            "java.io.File.mkdirs()"
+        };
+        let s = java_skeleton(&[("save", &[call], false), ("other", &[other], false)]);
+        let answer = java_answer(&s, "plain", &format!("{body} Ok(n)"));
+        assert!(
+            messages(&answer).contains(&format!(
+                "원본 Java 함수가 파일을 바꾸지 않으므로 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: {name}"
+            )),
+            "{body}: {}",
+            messages(&answer)
+        );
+        assert!(answer.functions.is_empty(), "{body}");
+
+        let answer = java_answer(&s, "save", &format!("{body} Ok(n)"));
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+        assert_eq!(answer.functions.len(), 1, "{body}");
+
+        let answer = java_answer(&s, "save", &format!("{body} {body} Ok(n)"));
+        assert!(
+            messages(&answer).contains("호출은 1번인데 응답은 한 실행 경로에서"),
+            "{body}: {}",
+            messages(&answer)
+        );
+        let answer = java_answer(&s, "other", &format!("{body} Ok(n)"));
+        assert!(
+            messages(&answer).contains("호출은 0번인데 응답은 한 실행 경로에서"),
+            "{body}: {}",
+            messages(&answer)
+        );
+    }
+}
+
+/// `new FileWriter(..)`, `new FileOutputStream(..)` and `new PrintWriter(..)`
+/// count together, and so do the two functions of `Files.write`; the arms of
+/// an `if` count as the larger one.
+#[test]
+fn java_writes_of_one_member_count_together() {
+    let s = java_skeleton(&[(
+        "save",
+        &[
+            "java.io.FileWriter.new(String,boolean)",
+            "java.io.PrintWriter.new(String)",
+            "java.nio.file.Files.write(Path,byte[],OpenOption[])",
+        ],
+        false,
+    )]);
+    for body in [
+        "let a = jvm::FileWriter::rt_open_with(\"a\", n > 1)?; let b = jvm::PrintWriter::rt_open(\"b\")?; Ok(n)",
+        "if n > 1 { jvm::FileWriter::rt_open_with(\"a\", true)?; } else { jvm::FileWriter::rt_open(\"a\")?; } jvm::PrintWriter::rt_open(\"b\")?; Ok(n)",
+        "for i in 0..n { jvm::files::rt_write(&p, &bytes, &[])?; } Ok(n)",
+        "jvm::files::rt_write_lines(&p, &lines, &[jvm::StandardOpenOption::Append])?; Ok(n)",
+    ] {
+        let answer = java_answer(&s, "save", body);
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+    }
+    for (body, expected) in [
+        (
+            "jvm::FileWriter::rt_open(\"a\")?; jvm::FileOutputStream::rt_open(\"b\")?; jvm::PrintWriter::rt_open(\"c\")?; Ok(n)",
+            "원본 Java 함수의 new FileOutputStream·FileWriter·PrintWriter 호출은 2번인데 응답은 한 실행 경로에서 rt_open, rt_open_with를 3번 부릅니다",
+        ),
+        (
+            "jvm::files::rt_write(&p, &bytes, &[])?; jvm::files::rt_write_lines(&p, &lines, &[])?; Ok(n)",
+            "원본 Java 함수의 write 호출은 1번인데 응답은 한 실행 경로에서 rt_write, rt_write_lines를 2번 부릅니다",
+        ),
+    ] {
+        let answer = java_answer(&s, "save", body);
+        assert!(
+            messages(&answer).contains(expected),
+            "{body}: {}",
+            messages(&answer)
+        );
+    }
+}
+
+/// The body of a `try` is the closure of `jvm::attempt`, which runs once
+/// where it stands: a write there is one of the method's own. In any other
+/// closure or nested function a write is taken only where the original's is
+/// in a lambda.
+#[test]
+fn a_java_try_is_no_function_literal() {
+    let call: &[&str] = &["java.io.FileWriter.new(String)"];
+    let s = java_skeleton(&[("save", call, false), ("later", call, true)]);
+    let write = "let w = jvm::FileWriter::rt_open(\"a\")?;";
+    for body in [
+        format!("jvm::attempt(|| {{ {write} Ok(n) }})"),
+        format!("let r = crate::jvm::attempt(|| {{ {write} Ok(n) }}); r"),
+        format!("jvm::attempt(move || {{ jvm::attempt(|| {{ {write} Ok(1) }})?; Ok(n) }})"),
+        format!(
+            "match jvm::attempt(|| {{ {write} Ok(n) }}) {{ Ok(v) => Ok(v), Err(e) => Err(e) }}"
+        ),
+    ] {
+        let answer = java_answer(&s, "save", &body);
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+        assert_eq!(answer.functions.len(), 1, "{body}");
+    }
+    let refused = "원본 Java 함수의 파일 쓰기는 함수 리터럴(클로저) 안에 있지 않으므로";
+    for body in [
+        format!("let f = || {{ {write} Ok(n) }}; f()"),
+        format!("fn inner(n: i32) -> Result<i32, jvm::Throwable> {{ {write} Ok(n) }} inner(n)"),
+        // A closure in a `try`, a `try` in a closure.
+        format!("jvm::attempt(|| {{ let f = || {{ {write} Ok(n) }}; f() }})"),
+        format!("let f = || jvm::attempt(|| {{ {write} Ok(n) }}); f()"),
+        // Not the runtime's function, or not a closure written there.
+        format!("attempt(|| {{ {write} Ok(n) }})"),
+        format!("other::attempt(|| {{ {write} Ok(n) }})"),
+        format!("let body = || {{ {write} Ok(n) }}; jvm::attempt(body)"),
+        format!("struct jvm; jvm::attempt(|| {{ {write} Ok(n) }})"),
+    ] {
+        let answer = java_answer(&s, "save", &body);
+        assert!(
+            messages(&answer).contains(refused),
+            "{body}: {}",
+            messages(&answer)
+        );
+        assert!(answer.functions.is_empty(), "{body}");
+        let answer = java_answer(&s, "later", &body);
+        assert!(!messages(&answer).contains(refused), "{body}");
+    }
+    // The name given a second time: refused, and told why.
+    let again = format!("use crate::jvm; jvm::attempt(|| {{ {write} Ok(n) }})");
+    let answer = java_answer(&s, "save", &again);
+    assert!(
+        messages(&answer).contains(refused)
+            && messages(&answer).contains("jvm::로 쓰지 않은 jvm이 있으면(use crate::jvm; 포함)"),
+        "{}",
+        messages(&answer)
+    );
+    // A write in a `try` is counted like any other.
+    let twice =
+        format!("jvm::attempt(|| {{ {write} Ok(n) }})?; jvm::attempt(|| {{ {write} Ok(n) }})");
+    let answer = java_answer(&s, "save", &twice);
+    assert!(
+        messages(&answer).contains("rt_open, rt_open_with를 2번 부릅니다"),
+        "{}",
+        messages(&answer)
+    );
+}
+
+/// Streams, `std::process` and `std::fs` only through the runtime.
+#[test]
+fn java_answers_reach_streams_processes_and_files_only_through_the_runtime() {
+    let s = java_skeleton(&[]);
+    let streams = "Java 변환에서는 표준 입출력을 런타임으로만 씁니다";
+    for (body, expected) in [
+        ("println!(\"{}\", 1); Ok(n)", streams),
+        ("std::eprint!(\"x\"); Ok(n)", streams),
+        ("dbg!(n); Ok(n)", streams),
+        ("jvm::println!(\"x\"); Ok(n)", streams),
+        ("let _ = std::io::stdin(); Ok(n)", streams),
+        (
+            "use std::io::{Write, stderr}; let _ = stderr(); Ok(n)",
+            streams,
+        ),
+        (
+            "use std::io as sio; Ok(n)",
+            "Java 변환에서는 std::io 모듈을 다른 이름으로",
+        ),
+        (
+            "std::process::exit(1)",
+            "Java 변환에서는 std::process를 쓸 수 없습니다",
+        ),
+        (
+            "use std::process; process::exit(1)",
+            "Java 변환에서는 std::process를 쓸 수 없습니다",
+        ),
+        ("let _ = std::fs::read(\"x\"); Ok(n)", "rt_write_string"),
+    ] {
+        let answer = java_answer(&s, "plain", body);
+        assert!(
+            messages(&answer).contains(expected),
+            "{body}: {}",
+            messages(&answer)
+        );
+        assert!(answer.functions.is_empty(), "{body}");
+    }
+    for body in [
+        "jvm::system::out_println(\"x\"); jvm::printf!(\"%d%n\", n)?; Ok(n)",
+        "jvm::system::err_println(\"x\"); jvm::eprintf!(\"%d%n\", n)?; Ok(n)",
+        "let mut r = jvm::BufferedReader::new(jvm::system::input()); Ok(n)",
+        "jvm::system::exit(3)",
+        // Reading, and writing to a writer that is open already.
+        "let t = jvm::files::read_string(&jvm::Path::of(\"a\"))?; let r = jvm::FileReader::open(\"a\")?; Ok(n)",
+        "let w = jvm::StringWriter::new(); w.write(\"a\")?; w.flush()?; Ok(n)",
+        // The names of the other languages' functions are ordinary ones.
+        "let rt_open_file = 1; let rt_append_file = n; Ok(rt_open_file + rt_append_file)",
+    ] {
+        let answer = java_answer(&s, "plain", body);
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+        assert_eq!(answer.functions.len(), 1, "{body}");
+    }
+}
+
+/// A helper of the answer changes no file, whatever the method does.
+#[test]
+fn a_java_helper_changes_no_file() {
+    let s = java_skeleton(&[("save", &["java.io.FileWriter.new(String)"], false)]);
+    let module = s.slots[0].id.split("::").next().unwrap().to_string();
+    let wanted = BTreeSet::new();
+    let answer = read(
+        &Ask {
+            skeleton: &s,
+            default_module: Some(&module),
+            wanted: &wanted,
+            require_all: true,
+        },
+        "```rust\nfn spill() {\n    let _ = jvm::FileWriter::rt_open(\"x\");\n}\n```\n",
+    );
+    assert!(
+        messages(&answer).contains(
+            "보조 함수, 보조 타입과 보조 메서드에서는 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: rt_open"
+        ),
+        "{}",
+        messages(&answer)
+    );
+}

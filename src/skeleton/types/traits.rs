@@ -14,6 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use super::{Decl, DeclBody, Declared, RTy, Types, cut, on_the_way};
 use crate::ir::{self, Item, Type};
@@ -27,7 +28,7 @@ const SHOWN: usize = 6;
 pub struct ParamForm {
     pub name: String,
     /// Its type, without the `Option` of one the caller may leave out.
-    ty: RTy,
+    pub ty: RTy,
     /// As the function takes it, without that `Option`.
     inner: String,
     /// The caller may leave it out.
@@ -58,6 +59,23 @@ impl FunctionForm {
         (self.params.iter())
             .map(|p| format!(", {}: {}", p.name, p.code()))
             .collect()
+    }
+
+    /// The parameters.
+    pub fn listed(&self) -> String {
+        let params: Vec<String> = (self.params.iter())
+            .map(|p| format!("{}: {}", p.name, p.code()))
+            .collect();
+        params.join(", ")
+    }
+
+    /// The signature of a constructor.
+    pub fn constructor(&self) -> String {
+        let made = match self.throws {
+            true => "Result<Self, Exception>",
+            false => "Self",
+        };
+        format!("pub fn new({}) -> {made}", self.listed())
     }
 
     /// ` -> T`, with the `Result` of a function that throws.
@@ -138,7 +156,61 @@ fn changing(name: &str) -> String {
     format!("{}_mut", names::bare(name))
 }
 
+/// A type in a member of the trait of an interface, or in the member of a
+/// class that an `impl` of it calls.
+pub(super) struct TraitName {
+    /// (Rust module, Rust name) of the interface.
+    pub of: Rc<(String, String)>,
+    /// The steps from it to the member, as a reason has them: `interface
+    /// Shape`, `메서드 grow`.
+    steps: Vec<Rc<str>>,
+    /// Where in the member: `매개변수 by: `.
+    place: String,
+    /// The Rust text of the type and the module it is written in.
+    pub text: String,
+    pub module: String,
+}
+
+impl TraitName {
+    /// Why the interface is refused when the type is, for `reason`: what
+    /// [`Types::close_traits`] would say.
+    pub fn reason(&self, reason: &str) -> String {
+        let reason = format!("{}{reason}", self.place);
+        (self.steps.iter().rev()).fold(reason, |reason, step| on_the_way(step, &reason))
+    }
+}
+
 impl<'p> Types<'p> {
+    /// Keeps the types in `form`, the parts of the method `f` in the code of
+    /// `module`, for [`Types::trait_names`].
+    fn note_names(
+        &mut self,
+        of: &Rc<(String, String)>,
+        steps: &[Rc<str>],
+        f: &ir::Function,
+        form: &FunctionForm,
+        module: &str,
+    ) {
+        let params = (f.params.iter().zip(&form.params)).map(|(p, form)| {
+            let place = if p.rest {
+                String::new()
+            } else {
+                format!("매개변수 {}: ", p.name)
+            };
+            (place, form.ty.owned())
+        });
+        let returns = ("반환 타입: ".to_string(), form.returns.clone());
+        for (place, text) in params.chain([returns]) {
+            self.trait_names.push(TraitName {
+                of: of.clone(),
+                steps: steps.to_vec(),
+                place,
+                text,
+                module: module.to_string(),
+            });
+        }
+    }
+
     /// The parameters and the return type of `f` in the code of `module`.
     /// Without `returns`, the return type is left out (a constructor's).
     pub fn function_form(
@@ -271,8 +343,17 @@ impl<'p> Types<'p> {
         let module = &declared.module;
         let (fields, methods) = member_names(interface);
         let mut members = String::new();
+        let of = Rc::new((module.clone(), declared.name.clone()));
+        let step: Rc<str> = format!("interface {}", interface.name).into();
         for (field, name) in interface.fields.iter().zip(&fields) {
             let ty = self.property(field, file, module, &interface.name)?;
+            self.trait_names.push(TraitName {
+                of: of.clone(),
+                steps: vec![step.clone(), format!("필드 {}", field.name).into()],
+                place: String::new(),
+                text: ty.owned(),
+                module: module.clone(),
+            });
             let changes = objects.changed.contains(&field.name);
             for (head, _) in property_methods(name, &ty, "", changes) {
                 let _ = writeln!(members, "    {head};");
@@ -288,6 +369,9 @@ impl<'p> Types<'p> {
                     method.function.name
                 ));
             }
+            let member = format!("메서드 {}", method.function.name);
+            let steps = [step.clone(), member.into()];
+            self.note_names(&of, &steps, &method.function, &form, module);
             let _ = writeln!(members, "    {};", method_head(method, name, &form));
         }
         let rust = &declared.name;
@@ -300,7 +384,7 @@ impl<'p> Types<'p> {
         )];
         for class in &objects.classes {
             let code = self
-                .trait_impl(file, declared, interface, objects, class)
+                .trait_impl(file, declared, interface, objects, class, (&of, &step))
                 .map_err(|e| on_the_way(&format!("클래스 {}", class.name), &e))?;
             codes.push(code);
         }
@@ -333,6 +417,7 @@ impl<'p> Types<'p> {
         interface: &'p ir::Interface,
         objects: &'p ir::ClassObjects,
         class_ref: &'p ir::ClassRef,
+        (of, first): (&Rc<(String, String)>, &Rc<str>),
     ) -> Result<(String, String), String> {
         let key = (class_ref.file.clone(), class_ref.name.clone());
         let Some(Item::Class(class)) = self.program.item(&key.0, &key.1) else {
@@ -362,6 +447,7 @@ impl<'p> Types<'p> {
             }
         }
         let own_names = method_names(class, false);
+        let second: Rc<str> = format!("클래스 {}", class.name).into();
         for (method, name) in interface.methods.iter().zip(&methods) {
             let f = &method.function;
             let step = format!("메서드 {}", f.name);
@@ -382,6 +468,8 @@ impl<'p> Types<'p> {
             let own_form = self
                 .function_form(&own.function, &class_ref.file, &home.module, true)
                 .map_err(|e| on_the_way(&step, &e))?;
+            let steps = [first.clone(), second.clone(), step.as_str().into()];
+            self.note_names(of, &steps, &own.function, &own_form, &home.module);
             let borrows = own.returns_this
                 || own.mutates_this && returns_class(self.program, &own.function.returns);
             let path = format!("{}::{own_name}", home.name);
@@ -416,11 +504,12 @@ impl<'p> Types<'p> {
             let (own, wanted) = (cut(own, 100), cut(&ty.owned(), 100));
             format!("클래스의 타입 {own}이(가) interface의 {wanted}과(와) 다름")
         };
-        let own: Vec<&ir::ClassField> = class.fields.iter().filter(|f| !f.is_static).collect();
-        if let Some(at) = own.iter().position(|f| f.name == field.name) {
+        let mut own = class.fields.iter().filter(|f| !f.is_static);
+        if own.any(|f| f.name == field.name) {
             let all = &self.class_fields[&(home.module.clone(), home.name.clone())];
-            // `name` and `message` of an error class come before its own.
-            let (rust_name, own_ty, ..) = &all[all.len() - own.len() + at];
+            let own = all.iter().find(|f| f.ts_name == field.name);
+            let own = own.expect("a field of the class");
+            let (rust_name, own_ty) = (&own.rust_name, &own.ty);
             if own_ty.owned() != ty.owned() {
                 return Err(differs(&own_ty.owned()));
             }

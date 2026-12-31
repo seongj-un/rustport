@@ -437,6 +437,10 @@ impl Object for Asked {
     fn same(&self, other: &Asked) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
+
+    fn asks(&self) -> bool {
+        true
+    }
 }
 
 fn asks<T: Show>(body: impl FnOnce() -> T) -> String {
@@ -482,6 +486,79 @@ fn kinds_with<T: Object>(elements: &[T], past: T) -> Vec<List<T>> {
         part(&LinkedList::from(&more)),
         collections::unmodifiable_list(&LinkedList::from(&all)),
     ]
+}
+
+/// Which of two values that are equal is asked. The text is what JDK 25 prints
+/// for the same calls.
+#[test]
+fn a_map_asks_its_values_as_in_the_jdk() {
+    let x = letters("aA");
+    let (a, b) = (&x[0], &x[1]);
+    let entry = |value: &Asked| Map::entry(JString::from("k"), value.clone());
+    let mut text = String::new();
+    let mut tell = |what: &str, answer: &dyn Fn() -> bool| {
+        LOG.take();
+        let answer = answer();
+        text += format!("{what}:{answer} {}", LOG.take()).trim_end();
+        text += "\n";
+    };
+    let made: [(&str, Map<JString, Asked>); 2] =
+        [("hash", HashMap::new()), ("tree", TreeMap::new().into())];
+    for (what, map) in made {
+        let k = || JString::from("k");
+        let put = || map.put(k(), a.clone());
+        put();
+        let mut tell =
+            |call: &str, answer: &dyn Fn() -> bool| tell(&format!("{what} {call}"), answer);
+        tell("value", &|| map.contains_value(b));
+        tell("same value", &|| map.contains_value(a));
+        tell("values", &|| map.values().contains(b));
+        tell("entry", &|| map.entry_set().contains(&entry(b)));
+        tell("same entry", &|| map.entry_set().contains(&entry(a)));
+        tell("remove", &|| map.entry_set().remove(&entry(b)));
+        put();
+        tell("remove same", &|| map.entry_set().remove(&entry(a)));
+        put();
+        tell("remove value", &|| map.values().remove(b));
+        put();
+        tell("entries", &|| {
+            map.entry_set()
+                .iterator()
+                .next()
+                .or_throw()
+                .equals(&entry(b))
+        });
+    }
+    let fixed = Map::of([(JString::from("k"), a.clone())]);
+    tell("fixed value", &|| fixed.contains_value(b));
+    tell("fixed same value", &|| fixed.contains_value(a));
+    tell("fixed entry", &|| fixed.entry_set().contains(&entry(b)));
+    assert_eq!(
+        text,
+        "\
+hash value:true A=a\n\
+hash same value:true\n\
+hash values:true A=a\n\
+hash entry:true a=A\n\
+hash same entry:true\n\
+hash remove:true A=a\n\
+hash remove same:true\n\
+hash remove value:true A=a\n\
+hash entries:true a=A\n\
+tree value:true A=a\n\
+tree same value:true a=a\n\
+tree values:true A=a\n\
+tree entry:true a=A\n\
+tree same entry:true a=a\n\
+tree remove:true a=A\n\
+tree remove same:true a=a\n\
+tree remove value:true a=A\n\
+tree entries:true a=A\n\
+fixed value:true A=a\n\
+fixed same value:true a=a\n\
+fixed entry:true A=a\n\
+"
+    );
 }
 
 /// A record: a value, so `same` is what the trait gives it.
@@ -769,7 +846,7 @@ fn a_collection_asks_its_elements_as_in_the_jdk() {
 }
 
 /// What the runtime stops with, and nothing else.
-fn stopped<T>(body: impl FnOnce() -> T) -> Option<String> {
+pub(super) fn stopped<T>(body: impl FnOnce() -> T) -> Option<String> {
     let body = std::panic::AssertUnwindSafe(|| _ = body());
     let stop = std::panic::catch_unwind(body).err()?;
     let message = stop.downcast_ref::<String>()?;

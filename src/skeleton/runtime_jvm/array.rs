@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use super::object::identity_methods;
-use super::{JString, Object, OrThrow, Throwable, identity_text};
+use super::object::{AnyObject, identity_methods};
+use super::{JString, Object, OrThrow, Throwable, V, identity_text};
 
 /// A Java array, `T[]`. Copies are the same array; [`Array::clone_array`]
 /// is Java's `clone()`. An array with places that may be `null`
@@ -229,9 +229,24 @@ impl<T: Clone> IntoIterator for Array<T> {
     }
 }
 
+/// What stands for the class of every array.
+pub(super) const CLASS: &str = "an array";
+
 /// An array equals only itself; `jvm::arrays::equals` compares elements.
 impl<T: Object> Object for Array<T> {
-    identity_methods!("an array");
+    /// `(Object[]) x` is right for every array of objects, and the program
+    /// stops for one with elements of another Rust type.
+    const GENERIC: &'static str = if T::PLAIN { "" } else { CLASS };
+
+    identity_methods!(CLASS);
+
+    fn equals_v(&self, other: &V) -> bool {
+        self.same_any(other)
+    }
+
+    fn compare_v(&self, _other: &V) -> Option<i32> {
+        None
+    }
 
     fn to_jstring(&self) -> JString {
         identity_text(self.class_name())

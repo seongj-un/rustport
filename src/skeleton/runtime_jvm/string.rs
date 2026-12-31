@@ -6,7 +6,9 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use super::{Array, Throwable, character, tables};
+use super::exceptions::out_of_memory;
+use super::stream_sources::in_turn;
+use super::{Array, IntStream, Stream, Throwable, character, tables};
 
 /// A Java `String`: a sequence of UTF-16 units (`char`), which may hold an
 /// unpaired surrogate. Copies share the text. `==`, `<` and `Hash` are those
@@ -196,9 +198,7 @@ impl JString {
 
     /// `s.isBlank()`: empty, or only `Character.isWhitespace`.
     pub fn is_blank(&self) -> bool {
-        self.code_points()
-            .iter()
-            .all(|c| character::is_whitespace(*c))
+        self.points().all(character::is_whitespace)
     }
 
     /// `s.charAt(index)`.
@@ -220,14 +220,37 @@ impl JString {
         })
     }
 
-    /// `s.codePoints().toArray()`; an unpaired surrogate is one of its own.
-    pub fn code_points(&self) -> Vec<i32> {
-        char::decode_utf16(self.units().iter().copied())
-            .map(|c| match c {
-                Ok(c) => c as i32,
-                Err(e) => e.unpaired_surrogate().into(),
-            })
-            .collect()
+    fn each_unit(&self) -> impl Iterator<Item = u16> + use<> {
+        let text = self.clone();
+        (0..self.len()).map_while(move |i| text.unit(i))
+    }
+
+    /// The code points; an unpaired surrogate is one of its own.
+    pub(super) fn points(&self) -> impl Iterator<Item = i32> + use<> {
+        char::decode_utf16(self.each_unit()).map(|c| match c {
+            Ok(c) => c as i32,
+            Err(e) => e.unpaired_surrogate().into(),
+        })
+    }
+
+    /// `s.chars()`: the units as `int`s. `s.chars().filter(|c| Ok(c ==
+    /// 'a' as i32)).count()?`.
+    pub fn chars(&self) -> IntStream<'static> {
+        let units = self.each_unit().map(i32::from);
+        IntStream(in_turn(units, Some(self.length())))
+    }
+
+    /// `s.codePoints()`; an unpaired surrogate is one of its own.
+    pub fn code_points(&self) -> IntStream<'static> {
+        let is_latin_1 = match &self.0 {
+            Repr::Ascii(_) => true,
+            Repr::Wide(units) => units.iter().all(|c| *c < 0x100),
+        };
+        match is_latin_1 {
+            true => self.chars(),
+            // The JDK does not count the pairs before it runs.
+            false => IntStream(in_turn(self.points(), None)),
+        }
     }
 
     /// `s.substring(begin)`.
@@ -401,10 +424,8 @@ impl JString {
         let wide = matches!(&self.0, Repr::Wide(units) if units.iter().any(|u| *u > 0xFF));
         let bytes = self.len() * if wide { 2 } else { 1 };
         if bytes.saturating_mul(times) > i32::MAX as usize {
-            return Err(Throwable::new(
-                "java.lang.OutOfMemoryError",
-                "Required length exceeds implementation limit",
-            ));
+            let message = "Required length exceeds implementation limit";
+            return Err(out_of_memory(message));
         }
         Ok(match &self.0 {
             Repr::Ascii(s) => JString(Repr::Ascii(s.repeat(times).into())),
@@ -439,7 +460,7 @@ impl JString {
             return JString(Repr::Ascii(s.to_ascii_uppercase().into()));
         }
         let mut units = Vec::new();
-        for code in self.code_points() {
+        for code in self.points() {
             let special = tables::UPPER_STRING.binary_search_by_key(&(code as u32), |e| e.0);
             match special {
                 Ok(i) => units.extend(tables::UPPER_STRING[i].1.encode_utf16()),
@@ -457,7 +478,7 @@ impl JString {
         if let Repr::Ascii(s) = &self.0 {
             return JString(Repr::Ascii(s.to_ascii_lowercase().into()));
         }
-        let codes = self.code_points();
+        let codes: Vec<i32> = self.points().collect();
         let mut units = Vec::new();
         for (i, code) in codes.iter().enumerate() {
             match code {
@@ -572,28 +593,24 @@ impl JString {
         JString::from_units(&units)
     }
 
-    /// `s.lines().toList()`: ended by `\n`, `\r` or `\r\n`; no empty one at
-    /// the end.
-    pub fn lines(&self) -> Vec<JString> {
-        let units = self.units();
-        let (mut lines, mut start, mut at) = (Vec::new(), 0, 0);
-        while at < units.len() {
-            if units[at] != 0x0A && units[at] != 0x0D {
-                at += 1;
-                continue;
-            }
-            lines.push(self.slice(start..at));
-            at += if units[at..].starts_with(&[0x0D, 0x0A]) {
-                2
-            } else {
-                1
+    /// `s.lines()`: what stands before each `\n`, `\r` or `\r\n`; no empty
+    /// line at the end.
+    pub fn lines(&self) -> Stream<'static, JString> {
+        let (text, mut start) = (self.clone(), 0);
+        let next = move || {
+            let goes_on = |i: &usize| !matches!(text.unit(*i), None | Some(0x0A | 0x0D));
+            let end = (start..)
+                .take_while(goes_on)
+                .last()
+                .map_or(start, |i| i + 1);
+            let line = (start < text.len()).then(|| text.slice(start..end));
+            start = match (text.unit(end), text.unit(end + 1)) {
+                (Some(0x0D), Some(0x0A)) => end + 2,
+                _ => end + 1,
             };
-            start = at;
-        }
-        if start < units.len() {
-            lines.push(self.slice(start..units.len()));
-        }
-        lines
+            line
+        };
+        Stream(in_turn(std::iter::from_fn(next), None))
     }
 }
 

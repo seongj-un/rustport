@@ -14,13 +14,16 @@ mod calls;
 mod decls;
 mod exceptions;
 mod family;
+mod files;
 mod inner;
 mod items;
 mod library;
 mod naming;
 mod source;
 mod statics;
+mod streams;
 mod types;
+mod used;
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,6 +38,9 @@ use super::{
 use decls::{Decls, Form, Id, MOST_ABOVE};
 use naming::Names;
 use types::Types;
+#[cfg(test)]
+pub(crate) use used::of_each_member;
+pub use used::{Function, Used};
 
 /// How a Java crate starts, and what its `impl` blocks begin with.
 #[derive(Debug, Clone, Default)]
@@ -43,6 +49,8 @@ pub(super) struct JavaEntry {
     pub start: Vec<String>,
     /// `impl<T: jvm::Object> Pair<T>`, by module and type.
     pub heads: BTreeMap<(String, String), String>,
+    /// What the prompts show of the runtime.
+    pub used: Used,
 }
 
 pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
@@ -60,6 +68,7 @@ pub(super) fn outside(program: &Program) -> Vec<ir::Unsupported> {
     generated.types();
     let mut found = generated.stops;
     found.extend(calls::outside(&program, &generated.decls));
+    found.extend(files::outside(&program, &generated.decls));
     found.sort_by(|a, b| {
         let key = |u: &ir::Unsupported| (u.file.clone(), u.line, u.column, u.construct.clone());
         key(a).cmp(&key(b))
@@ -86,8 +95,14 @@ struct Gen<'p> {
     cells: BTreeMap<String, names::Given>,
     /// Those of each type, by what they hold.
     cell_names: BTreeMap<(Id, String), String>,
+    /// The names of the functions of each type: [`Gen::functions`].
+    functions: BTreeMap<Id, names::Given>,
+    /// Every function so far.
+    slots: BTreeSet<String>,
     /// By type: [`Gen::needs_init`], once it has been asked.
     inits: Vec<OnceCell<bool>>,
+    /// [`calls::has_objects`].
+    has_objects: bool,
     stops: Vec<ir::Unsupported>,
 }
 
@@ -162,6 +177,9 @@ impl<'p> Gen<'p> {
             heads: BTreeMap::new(),
             cells: BTreeMap::new(),
             cell_names: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            slots: BTreeSet::new(),
+            has_objects: calls::has_objects(program),
             stops: Vec::new(),
         }
     }
@@ -207,8 +225,14 @@ impl<'p> Gen<'p> {
     }
 
     fn put(&mut self, id: Id, mut put: Put) {
-        put.hints.extend(calls::facts(self.program, &put.source));
         let decl = &self.decls[id];
+        let above = match decl.class().and_then(|c| c.extends.as_ref()) {
+            Some(ir::Type::Runtime { name, .. }) => Some(name.as_str()),
+            _ => None,
+        };
+        let facts = calls::facts(self.program, self.has_objects, &put.source, above);
+        put.hints.extend(facts);
+        put.hints.extend(streams::facts(self.program, &put.source));
         let module = self.names.module(&self.decls, id).to_string();
         let slot = Slot {
             id: format!("{module}::{}::{}", put.owner, put.name),
@@ -228,6 +252,11 @@ impl<'p> Gen<'p> {
             regex_helper: false,
             hints: put.hints,
         };
+        if !self.slots.insert(slot.id.clone()) {
+            let (owner, name) = (slot.owner.unwrap_or_default(), slot.name);
+            let reason = format!("two functions of {owner} with the name {name} in Rust");
+            return self.stop(id, self.decls[id].line(), reason);
+        }
         self.out
             .get_mut(&module)
             .expect("every file has a module")
@@ -292,6 +321,7 @@ impl<'p> Gen<'p> {
             java: Some(JavaEntry {
                 start,
                 heads: self.heads,
+                used: used::used(self.program, &self.decls),
             }),
             references: BTreeMap::new(),
             includes: BTreeMap::new(),
@@ -300,6 +330,7 @@ impl<'p> Gen<'p> {
             mode_caps_widened: Vec::new(),
             model_types: Vec::new(),
             classes: BTreeMap::new(),
+            above: Default::default(),
             recursion_limit: String::new(),
         }
     }

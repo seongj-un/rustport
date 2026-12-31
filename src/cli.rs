@@ -22,7 +22,7 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
   rustport compare <샘플 폴더> --rust <크레이트 폴더> [--json] [--target-dir <폴더>] [--no-sandbox]
   rustport compare <샘플 폴더> --partial <부분 변환 폴더> [--json] [--target-dir <폴더>]
                    [--no-sandbox]
-  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go] [--model <이름>]
+  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go|java] [--model <이름>]
                    [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]
                    [--skeleton-only]
   rustport convert <프로젝트 폴더> --partial <함수> --out <폴더> [--skeleton-only]
@@ -41,9 +41,8 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
            --json        결과를 JSON 객체 하나로 stdout에 씁니다(docs/samples.md).
            --target-dir  cargo 빌드 폴더. 주지 않으면 매번 새 임시 폴더에 빌드합니다.
   convert  프로젝트의 src/를 Rust 크레이트로 변환해 --out 폴더에 씁니다
-           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가
-           샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다. Java는
-           --skeleton-only로 뼈대까지만 받습니다(docs/convert-java.md).
+           (docs/convert.md). TypeScript, Python, C, Go, Java를 받습니다. 프로젝트가
+           샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다.
            --lang           생략하면 sample.toml이나 파일 확장자로 정합니다.
            --model          함수를 채울 모델(기본 sonnet).
            --record-llm     모델에 보낸 요청과 응답을 이 폴더에 남깁니다.
@@ -474,7 +473,7 @@ mod tests {
                 ..base.clone()
             })
         );
-        // Go parses here; convert stops it without --skeleton-only (4A).
+        // Go parses here.
         assert_eq!(
             parse_str(&["convert", "p", "--out", "o", "--lang", "go"]).unwrap(),
             Command::Convert(ConvertOptions {
@@ -482,7 +481,7 @@ mod tests {
                 ..base.clone()
             })
         );
-        // So does Java; convert writes only its skeleton so far.
+        // So does Java.
         assert_eq!(
             parse_str(&["convert", "p", "--out", "o", "--lang", "java"]).unwrap(),
             Command::Convert(ConvertOptions {

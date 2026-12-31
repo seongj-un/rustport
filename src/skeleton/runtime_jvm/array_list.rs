@@ -12,7 +12,9 @@ use super::exceptions::{concurrent_modification, illegal_argument, no_such_eleme
 use super::list::{Change, ListOps, check_index, check_position, outside, sort_copy};
 use super::list_iterator::{Manner, Walk};
 use super::past_arrays::{PastArrays, Work};
+use super::pipeline::{Facts, Source, Step};
 use super::queue::QueueOps;
+use super::stream_sources::Start;
 use super::{Collection, Comparator, Iterator, List, Object, OrThrow, Throwable, ToCollection};
 use super::{attempt, sorting, throw, unsupported};
 
@@ -206,6 +208,20 @@ impl<T: Object> Growing<T> {
         kept < next
     }
 
+    /// The source of a stream over the places `look` gives when the stream
+    /// runs: from, to, and the changes the list had by then.
+    pub(super) fn source_of(
+        list: Rc<Growing<T>>,
+        look: impl Fn() -> (usize, usize, u32) + 'static,
+    ) -> Start<T> {
+        let source = Places {
+            list,
+            look: Box::new(look),
+            left: None,
+        };
+        (Box::new(source), Facts::default())
+    }
+
     /// The first of the places `among` whose element equals `x`, or -1.
     fn find(&self, mut among: impl std::iter::Iterator<Item = usize>, x: &T) -> i32 {
         let found = if T::PLAIN {
@@ -265,8 +281,68 @@ impl<T: Object> Growing<T> {
     }
 }
 
-/// The exception of a `Vector`.
-fn out_of_range(what: &str) -> Throwable {
+/// A stream over a part of the array.
+struct Places<T: Object> {
+    list: Rc<Growing<T>>,
+    look: Box<dyn Fn() -> (usize, usize, u32)>,
+    left: Option<(usize, usize, u32)>,
+}
+
+impl<T: Object> Places<T> {
+    fn left(&mut self) -> (usize, usize, u32) {
+        *self.left.get_or_insert_with(&self.look)
+    }
+
+    fn is_changed(&self, changes: u32) -> bool {
+        self.list.changes.get() != changes
+    }
+
+    /// The JDK goes on from an element, wherever it is now.
+    fn stop_when_linked(&self, changes: u32) {
+        if self.list.kind == Kind::Linked && self.is_changed(changes) {
+            unsupported("a LinkedList that is changed while a stream goes through it");
+        }
+    }
+}
+
+impl<T: Object> Source<T> for Places<T> {
+    fn size(&mut self) -> Option<i64> {
+        let (at, end, _) = self.left();
+        Some((end - at) as i64)
+    }
+
+    fn all(&mut self, to: &mut Action<'_, T>) -> Step {
+        let (at, end, changes) = self.left();
+        self.left = Some((end, end, changes));
+        self.stop_when_linked(changes);
+        let work = self.list.arrays.work();
+        for i in at..end {
+            to(self.list.seen(&work, i))?;
+            self.stop_when_linked(changes);
+        }
+        match self.is_changed(changes) {
+            true => Err(concurrent_modification()),
+            false => Ok(()),
+        }
+    }
+
+    fn one(&mut self, to: &mut Action<'_, T>) -> Result<bool, Throwable> {
+        let (at, end, changes) = self.left();
+        if at >= end {
+            return Ok(false);
+        }
+        self.stop_when_linked(changes);
+        self.left = Some((at + 1, end, changes));
+        to(self.list.place(at)?)?;
+        match self.is_changed(changes) {
+            true => Err(concurrent_modification()),
+            false => Ok(true),
+        }
+    }
+}
+
+/// The exception of a `Vector`, and of `Arrays.sort` behind the end.
+pub(super) fn out_of_range(what: &str) -> Throwable {
     Throwable::new(
         "java.lang.ArrayIndexOutOfBoundsException",
         ["Array index out of range: ", what].concat(),
@@ -357,6 +433,12 @@ impl<T: Object> CollectionOps<T> for Growing<T> {
     fn clear(self: Rc<Self>) {
         self.changed();
         self.elements.borrow_mut().clear();
+    }
+
+    fn source(self: Rc<Self>) -> Start<T> {
+        let list = self.clone();
+        let look = move || (0, list.len(), list.changes.get());
+        Growing::source_of(self, look)
     }
 
     fn for_each(self: Rc<Self>, action: &mut Action<'_, T>) -> Result<(), Throwable> {

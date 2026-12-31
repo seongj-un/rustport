@@ -2,7 +2,7 @@
 
 use super::exceptions::null_pointer;
 use super::map::not_null;
-use super::{JString, Object, Throwable};
+use super::{JString, Object, Stream, Throwable};
 
 /// An `Optional<T>`: a value that never changes.
 #[derive(Debug, Clone)]
@@ -133,6 +133,11 @@ impl<T: Object> Optional<T> {
         }
     }
 
+    /// `o.stream()`: of the value, or empty.
+    pub fn stream(&self) -> Stream<'static, T> {
+        Stream::of(self.0.clone())
+    }
+
     /// `o.or(make)`.
     pub fn or(
         &self,
@@ -153,7 +158,16 @@ impl<T: Object> Object for Optional<T> {
     }
 
     fn equals(&self, other: &Optional<T>) -> bool {
-        self.0.equals(&other.0)
+        super::objects::equals(&self.0, &other.0)
+    }
+
+    fn asks(&self) -> bool {
+        super::object::asks_within(&self.0.to_v())
+    }
+
+    /// Of the same value: an `equals` of the program can take others for it.
+    fn same(&self, other: &Optional<T>) -> bool {
+        self.0.same(&other.0)
     }
 
     fn hash_code(&self) -> i32 {

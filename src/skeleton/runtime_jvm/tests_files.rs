@@ -1,6 +1,7 @@
 //! The writers, `File`, `Path` and `Files` against JDK 25: the programs of
 //! `JvmFiles.java`, which wrote `expected_files.rs`.
 
+use std::cell::Cell;
 use std::io::Write as _;
 
 use super::io::{
@@ -11,34 +12,42 @@ use super::{Cases, Digest, Fails, Rng, js, jvm, res, rs};
 use jvm::StandardOpenOption::{self, *};
 use jvm::{
     Array, BufferedReader, BufferedWriter, File, FileInputStream, FileOutputStream, FileReader,
-    FileWriter, InputStreamReader, JString, Object, OutputStreamWriter, Path, PrintStream,
-    PrintWriter, Reader, Scanner, StringWriter, Throwable, Value, Writer, files,
+    FileWriter, InputStream, InputStreamReader, JString, Object, OutputStreamWriter, Path,
+    PrintStream, PrintWriter, Reader, Scanner, StringWriter, Throwable, Value, Writer, files,
+    for_tests,
 };
 
 include!("expected_files.rs");
 
 /// A folder for one test, which is `~` in the table.
-struct Folder(NewFolder);
+pub(super) struct Folder {
+    all: NewFolder,
+    /// Whether there is a link to itself.
+    with_loop: Cell<bool>,
+}
 
 impl std::ops::Deref for Folder {
     type Target = std::path::Path;
 
     fn deref(&self) -> &std::path::Path {
-        &self.0.0
+        &self.all.0
     }
 }
 
 impl Folder {
-    fn new(name: &str) -> Folder {
+    pub(super) fn new(name: &str) -> Folder {
         jvm::seal_mode_caps(None, None);
-        Folder(NewFolder::new(name))
+        Folder {
+            all: NewFolder::new(name),
+            with_loop: Cell::new(false),
+        }
     }
 
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         self.to_str().unwrap()
     }
 
-    fn path(&self, name: &str) -> Path {
+    pub(super) fn path(&self, name: &str) -> Path {
         Path::of(self.name(), &[name.into()]).unwrap()
     }
 
@@ -60,6 +69,9 @@ impl Folder {
         std::fs::create_dir(self.join("dir")).unwrap();
         for (name, to) in [("link", "ok"), ("broken", "nothing"), ("dirlink", "dir")] {
             symlink(self.join(to), self.join(name)).unwrap();
+        }
+        if self.with_loop.get() {
+            symlink(self.join("loop"), self.join("loop")).unwrap();
         }
     }
 }
@@ -137,7 +149,7 @@ fn written(r: &mut Rng) -> JString {
 
 fn write_run(r: &mut Rng, d: &mut Digest) {
     let sink = Sink::default();
-    let out = PrintStream::over(sink.clone());
+    let out = for_tests::output(sink.clone());
     let kept = StringWriter::new();
     let (kind, size) = (r.below(10), pick(r, &[1, 2, 7, 600, 8192, 9000]));
     let encoder = || OutputStreamWriter::new(out.clone());
@@ -158,7 +170,7 @@ fn write_run(r: &mut Rng, d: &mut Digest) {
             .clone()
             .into(),
         7 => {
-            let strict = OutputStreamWriter::made(out.clone().into(), "", true);
+            let strict = for_tests::strict_writer(out.clone().into());
             b.insert(sized(strict)).clone().into()
         }
         8 => p.insert(PrintWriter::new(kept.clone())).clone().into(),
@@ -254,11 +266,11 @@ fn writers_match_the_jdk() {
 }
 
 fn screen() -> PrintStream {
-    PrintStream::over(Sink::default())
+    for_tests::output(Sink::default())
 }
 
 fn strict(to: PrintStream) -> BufferedWriter {
-    BufferedWriter::new(OutputStreamWriter::made(to.into(), "", true))
+    BufferedWriter::new(for_tests::strict_writer(to.into()))
 }
 
 fn bytes(bytes: impl IntoIterator<Item = u8>) -> Array<i8> {
@@ -475,7 +487,7 @@ fn writers_do_as_in_the_jdk() {
             ];
             for (from, length) in ranges {
                 let sink = Sink::default();
-                let out = PrintStream::over(sink.clone());
+                let out = for_tests::output(sink.clone());
                 out.write(0x61);
                 let some = Array::new(n).unwrap();
                 b += "\n";
@@ -492,7 +504,7 @@ fn writers_do_as_in_the_jdk() {
     });
     c.case("the bytes of a file", || {
         let name = folder.file("bytes");
-        let o = FileOutputStream::open(&name).unwrap();
+        let o = FileOutputStream::rt_open(&name).unwrap();
         o.write(256 + 65).unwrap();
         o.write_bytes(&bytes([66, 67])).unwrap();
         o.write_part(&bytes([1, 68, 69, 2]), 1, 2).unwrap();
@@ -537,7 +549,90 @@ fn writers_do_as_in_the_jdk() {
     c.report();
 }
 
+/// What JDK 25 said of a folder that nobody may look into.
+#[test]
+fn a_locked_folder_is_not_taken_for_a_missing_one() {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new("locked");
+    let locked = folder.join("locked");
+    std::fs::create_dir_all(locked.join("in")).unwrap();
+    std::fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
+    // The superuser may look into every folder.
+    let is_locked = std::fs::read_dir(&locked).is_err();
+    let made = ["locked", "locked/in", "locked/new", "locked/new/x/y"].map(|name| {
+        let path = folder.path(name);
+        let is = [files::exists(&path), files::not_exists(&path)];
+        format!(
+            "{is:?} {}",
+            folder.shown(files::rt_create_directories(&path))
+        )
+    });
+    std::fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
+    if is_locked {
+        let refused = "[false, false] !java.nio.file.AccessDeniedException: ~/locked/";
+        assert_eq!(
+            made,
+            [
+                "[true, false] =~/locked".to_string(),
+                format!("{refused}in"),
+                format!("{refused}new"),
+                format!("{refused}new/x"),
+            ]
+        );
+    }
+}
+
 // ------------------------------------------------------------- reading
+
+/// An array of the JDK has no more than `Integer.MAX_VALUE` elements, and
+/// `length()` of a longer one would be negative here. The limits are looked
+/// at with the numbers alone, and each way to read a whole file with little
+/// room.
+#[test]
+fn more_bytes_than_an_array_holds_are_refused() {
+    let most = i32::MAX as u64;
+    let too_large = "!java.lang.OutOfMemoryError: Required array size too large";
+    let grown = "!java.lang.OutOfMemoryError: Required array length 2147483647 + 1 is too large";
+    for (bytes, want) in [
+        (0, ["="; 3]),
+        (most - 8, ["="; 3]),
+        (most - 7, ["=", too_large, "="]),
+        (most, ["=", too_large, "="]),
+        (most + 1, [too_large, too_large, grown]),
+        (1 << 40, [too_large, too_large, grown]),
+    ] {
+        let got = for_tests::check_length(bytes).map(|r| res(r.map(|()| "")));
+        assert_eq!(got, want, "{bytes}");
+    }
+
+    let folder = Folder::new("room");
+    std::fs::write(folder.join("five"), "12345").unwrap();
+    let (name, path) = (folder.file("five"), folder.path("five"));
+    let whole = |room| res(for_tests::file_length(&path, [room, 0]).map(|n| n.to_string()));
+    assert_eq!([whole(5), whole(4)], ["=5", too_large]);
+    let rest = |from: &InputStream, room| {
+        let rest = for_tests::rest(from, room);
+        folder.shown(rest.map(|bytes| bytes.length()))
+    };
+    let open = || FileInputStream::open(&name).unwrap();
+    assert_eq!(rest(&open(), [5, 0]), "=5");
+    let from = open();
+    let sizes = |sizes: &str| format!("{too_large} for ~/five: {sizes}");
+    assert_eq!(rest(&from, [4, 9]), sizes("5 = 5 - 0"));
+    // It has read nothing by then.
+    assert_eq!(from.read().unwrap(), 0x31);
+    assert_eq!(rest(&from, [3, 9]), sizes("4 = 5 - 1"));
+    assert_eq!(rest(&from, [4, 0]), "=4");
+    let ways: [fn(&'static [u8]) -> InputStream; 2] = [
+        |all| for_tests::input(all),
+        |all| for_tests::piped_input(all),
+    ];
+    for system in ways {
+        assert_eq!(rest(&system(b"12345"), [0, 5]), "=5");
+        assert_eq!(rest(&system(b"12345"), [9, 4]), too_large);
+    }
+}
 
 fn read_run(folder: &Folder, r: &mut Rng, d: &mut Digest) {
     let mut all = Vec::new();
@@ -747,6 +842,43 @@ fn paths_match_the_jdk() {
     runs(PATH_SWEEP, path_run);
 }
 
+/// `for`, `forEach` and `iterator()`.
+#[test]
+fn a_path_is_gone_through_name_by_name() {
+    let mut c = Cases::of(NAME_CASES);
+    for (name, _) in NAME_CASES {
+        c.case(name, || {
+            let p = Path::of(*name, &[]).unwrap();
+            let one = |q: &Path| rs(&q.to_jstring());
+            let mut b = String::new();
+            for q in &p {
+                b += &format!("{}{}{} ", one(&q), q.is_absolute(), q.get_name_count());
+            }
+            let done = p.for_each(|q| {
+                b += &format!("{};", one(&q));
+                match one(&q) == "b" {
+                    true => Err(Throwable::new("java.lang.IllegalStateException", "b")),
+                    false => Ok(()),
+                }
+            });
+            b += &shown(done.map(|()| js("all")));
+            let (it, other) = (p.iterator(), p.iterator());
+            while it.has_next() {
+                b += &shown(it.next());
+            }
+            b += &shown(it.next());
+            b += &shown(it.remove().map(|()| js("")));
+            b + &format!(
+                "{}{}{}",
+                other.has_next(),
+                it.same(&other),
+                it.same(&it.clone())
+            )
+        });
+    }
+    c.report();
+}
+
 // ------------------------------------------------------- opening files
 
 #[test]
@@ -772,10 +904,10 @@ fn files_are_opened_as_the_options_say() {
                         std::fs::write(&real, "abc").unwrap();
                     }
                     let got = match way {
-                        0 => files::write_string(&path, "X", &o),
-                        1 => files::write(&path, &bytes([88]), &o),
-                        2 => files::write_lines(&path, [js("X")], &o),
-                        _ => files::new_buffered_writer(&path, &o).map(|w| {
+                        0 => files::rt_write_string(&path, "X", &o),
+                        1 => files::rt_write(&path, &bytes([88]), &o),
+                        2 => files::rt_write_lines(&path, [js("X")], &o),
+                        _ => files::rt_new_buffered_writer(&path, &o).map(|w| {
                             w.write_text("X").unwrap();
                             w.close().unwrap();
                             Path::of("", &[]).unwrap()
@@ -859,22 +991,22 @@ fn writes(folder: &Folder, name: &str) -> String {
     let mut b = String::new();
     for i in 0..16 {
         b += &match i {
-            0 => made(files::create_file(&p)),
-            1 => made(files::create_directory(&p)),
-            2 => made(files::create_directories(&p)),
-            3 => folder.shown(f.create_new_file()),
-            4 => shown(Ok(f.mkdir())),
-            5 => shown(Ok(f.mkdirs())),
-            6 => made(files::write_string(&p, "x", &[])),
-            7 => made(files::write(&p, &bytes([65]), &[])),
-            8 => made(files::write_lines(&p, ["a", "b"].map(js), &[])),
-            9 => done(files::new_buffered_writer(&p, &[]).and_then(|w| w.close())),
-            10 => done(w(FileWriter::open(&s))),
-            11 => done(w(FileWriter::open_with(&f, true))),
-            12 => done(o(FileOutputStream::open_with(&s, true))),
-            13 => done(o(FileOutputStream::open(&f))),
-            14 => done(pw(PrintWriter::open(&s))),
-            _ => done(pw(PrintWriter::open(&f))),
+            0 => made(files::rt_create_file(&p)),
+            1 => made(files::rt_create_directory(&p)),
+            2 => made(files::rt_create_directories(&p)),
+            3 => folder.shown(f.rt_create_new_file()),
+            4 => shown(Ok(f.rt_mkdir())),
+            5 => shown(Ok(f.rt_mkdirs())),
+            6 => made(files::rt_write_string(&p, "x", &[])),
+            7 => made(files::rt_write(&p, &bytes([65]), &[])),
+            8 => made(files::rt_write_lines(&p, ["a", "b"].map(js), &[])),
+            9 => done(files::rt_new_buffered_writer(&p, &[]).and_then(|w| w.close())),
+            10 => done(w(FileWriter::rt_open(&s))),
+            11 => done(w(FileWriter::rt_open_with(&f, true))),
+            12 => done(o(FileOutputStream::rt_open_with(&s, true))),
+            13 => done(o(FileOutputStream::rt_open(&f))),
+            14 => done(pw(PrintWriter::rt_open(&s))),
+            _ => done(pw(PrintWriter::rt_open(&f))),
         };
         b += &tree(folder);
         b += "\n";
@@ -936,17 +1068,26 @@ fn files_are_made_and_read_as_by_the_jdk() {
             let got = [
                 folder.shown(jvm::attempt(|| Ok(f.to_path()))),
                 format!("{}{}{}", f.exists(), f.is_file(), f.is_directory()),
-                format!("{}{}", f.file_length(), f.mkdir()),
-                folder.shown(f.create_new_file()),
+                format!("{}{}", f.file_length(), f.rt_mkdir()),
+                folder.shown(f.rt_create_new_file()),
                 folder.shown(FileReader::open(&f)),
-                folder.shown(FileWriter::open(&f)),
-                f.mkdirs().to_string(),
+                folder.shown(FileWriter::rt_open(&f)),
+                f.rt_mkdirs().to_string(),
                 tree(&folder),
             ];
             folder.again();
             got.concat()
         });
     }
+    folder.with_loop.set(true);
+    folder.again();
+    for name in ["loop", "loop/x", "loop/x/y"] {
+        c.case(name, || {
+            reads(&folder, name) + "\n" + &writes(&folder, name)
+        });
+    }
+    folder.with_loop.set(false);
+    folder.again();
     c.case("wrong UTF-8", || {
         let (real, path) = (folder.join("wrong"), folder.path("wrong"));
         let mut b = String::new();
@@ -969,8 +1110,8 @@ fn files_are_made_and_read_as_by_the_jdk() {
             for after in ["", "42", "42424242"] {
                 for room in 2..6 {
                     let from = std::io::Cursor::new(hex(&["414243", wrong, after].concat()));
-                    let from = jvm::InputStream::over(from);
-                    let strict = InputStreamReader::made(from, "", true);
+                    let from = for_tests::input(from);
+                    let strict = for_tests::strict_reader(from);
                     for _ in 0..3 {
                         let to = Array::new(room).unwrap();
                         b += &match strict.read_into(&to) {
@@ -983,6 +1124,16 @@ fn files_are_made_and_read_as_by_the_jdk() {
                     b += " ";
                 }
             }
+        }
+        b
+    });
+    c.case("wrong UTF-8 after a carriage return and a newline", || {
+        let mut b = String::new();
+        for wrong in WRONG.split(' ') {
+            let from = std::io::Cursor::new(hex(&["410D0A", wrong].concat()));
+            let strict = for_tests::strict_reader(for_tests::input(from));
+            let r = BufferedReader::with_size(strict, 2).unwrap();
+            b += &(res(r.read_line()) + &res(r.ready()) + &res(r.read_line()) + " ");
         }
         b
     });
@@ -1019,10 +1170,10 @@ fn files_are_made_and_read_as_by_the_jdk() {
             half("a").concat("b\u{AC00}"),
             js("\u{1F600}"),
         ] {
-            b += &folder.shown(files::write_string(&path, &s, &[]));
+            b += &folder.shown(files::rt_write_string(&path, &s, &[]));
             b += &if real.exists() { read() } else { "=-".into() };
             let lines = [js("ok"), s.clone(), js("end")];
-            b += &folder.shown(files::write_lines(&path, lines, &[]));
+            b += &folder.shown(files::rt_write_lines(&path, lines, &[]));
             b += &read();
             let through = |w: Writer| {
                 let written = w.write_text("ok").and_then(|()| w.write_text(&s));
@@ -1032,9 +1183,9 @@ fn files_are_made_and_read_as_by_the_jdk() {
                         .map(|()| JString::default()),
                 )
             };
-            b += &through(files::new_buffered_writer(&path, &[]).unwrap().into());
+            b += &through(files::rt_new_buffered_writer(&path, &[]).unwrap().into());
             b += &read();
-            b += &through(FileWriter::open(path.to_file()).unwrap());
+            b += &through(FileWriter::rt_open(path.to_file()).unwrap());
             b += &read();
             b += "\n";
             std::fs::remove_file(&real).unwrap();
@@ -1052,10 +1203,10 @@ fn files_are_made_and_read_as_by_the_jdk() {
             _ => js("line"),
         });
         [
-            read(files::write_lines(&path, some, &[])),
-            read(files::write_lines(&path, ["x", "y"].map(js), &[])),
-            read(files::write_lines(&path, &sorted, &[])),
-            folder.shown(files::write_lines(&path, lines, &[])),
+            read(files::rt_write_lines(&path, some, &[])),
+            read(files::rt_write_lines(&path, ["x", "y"].map(js), &[])),
+            read(files::rt_write_lines(&path, &sorted, &[])),
+            folder.shown(files::rt_write_lines(&path, lines, &[])),
             read(Ok(path.clone())),
         ]
         .concat()
@@ -1126,17 +1277,17 @@ fn files_that_may_not_be_touched_are_as_in_the_jdk() {
             let (s, p) = (f.get_path(), f.to_path());
             [
                 reads(&folder, name),
-                folder.shown(files::create_file(&p)),
-                folder.shown(files::create_directory(&p)),
-                folder.shown(files::create_directories(&p)),
-                folder.shown(f.create_new_file()),
-                shown(Ok(f.mkdir())),
-                shown(Ok(f.mkdirs())),
-                folder.shown(files::write_string(&p, "x", &[])),
-                folder.shown(files::new_buffered_writer(&p, &[])),
-                folder.shown(FileWriter::open(&s)),
-                folder.shown(PrintWriter::open(&f)),
-                folder.shown(FileOutputStream::open_with(&s, true)),
+                folder.shown(files::rt_create_file(&p)),
+                folder.shown(files::rt_create_directory(&p)),
+                folder.shown(files::rt_create_directories(&p)),
+                folder.shown(f.rt_create_new_file()),
+                shown(Ok(f.rt_mkdir())),
+                shown(Ok(f.rt_mkdirs())),
+                folder.shown(files::rt_write_string(&p, "x", &[])),
+                folder.shown(files::rt_new_buffered_writer(&p, &[])),
+                folder.shown(FileWriter::rt_open(&s)),
+                folder.shown(PrintWriter::rt_open(&f)),
+                folder.shown(FileOutputStream::rt_open_with(&s, true)),
             ]
             .join("\n")
         });
@@ -1157,13 +1308,13 @@ fn new_files_have_the_usual_permissions() {
     };
     std::fs::write(folder.join("file"), "").unwrap();
     std::fs::create_dir(folder.join("folder")).unwrap();
-    FileWriter::open(folder.file("a")).unwrap();
-    folder.file("b").create_new_file().unwrap();
-    files::create_file(&folder.path("c")).unwrap();
-    files::write_string(&folder.path("d"), "", &[]).unwrap();
-    assert!(folder.file("e/f").mkdirs() && folder.file("g").mkdir());
-    files::create_directory(&folder.path("h")).unwrap();
-    files::create_directories(&folder.path("i/j")).unwrap();
+    FileWriter::rt_open(folder.file("a")).unwrap();
+    folder.file("b").rt_create_new_file().unwrap();
+    files::rt_create_file(&folder.path("c")).unwrap();
+    files::rt_write_string(&folder.path("d"), "", &[]).unwrap();
+    assert!(folder.file("e/f").rt_mkdirs() && folder.file("g").rt_mkdir());
+    files::rt_create_directory(&folder.path("h")).unwrap();
+    files::rt_create_directories(&folder.path("i/j")).unwrap();
     assert_eq!(["a", "b", "c", "d"].map(bits), [bits("file"); 4]);
     assert_eq!(
         ["e", "e/f", "g", "h", "i", "i/j"].map(bits),
@@ -1174,47 +1325,51 @@ fn new_files_have_the_usual_permissions() {
 /// Every way to make a file (the first 12) or a folder.
 type Way = (&'static str, fn(&str) -> Result<(), Throwable>);
 const WAYS: [Way; 16] = [
-    ("FileOutputStream", |x| FileOutputStream::open(x)?.close()),
+    ("FileOutputStream", |x| {
+        FileOutputStream::rt_open(x)?.close()
+    }),
     ("FileOutputStream to append", |x| {
-        FileOutputStream::open_with(x, true)?.close()
+        FileOutputStream::rt_open_with(x, true)?.close()
     }),
-    ("FileWriter", |x| FileWriter::open(x)?.close()),
-    ("PrintWriter", |x| PrintWriter::open(x).map(|w| w.close())),
+    ("FileWriter", |x| FileWriter::rt_open(x)?.close()),
+    ("PrintWriter", |x| {
+        PrintWriter::rt_open(x).map(|w| w.close())
+    }),
     ("createNewFile", |x| {
-        File::new(x).create_new_file().map(|new| assert!(new))
+        File::new(x).rt_create_new_file().map(|new| assert!(new))
     }),
-    ("createFile", |x| files::create_file(&at(x)).map(|_| ())),
+    ("createFile", |x| files::rt_create_file(&at(x)).map(|_| ())),
     ("write", |x| {
-        files::write(&at(x), &Array::new(1)?, &[]).map(|_| ())
+        files::rt_write(&at(x), &Array::new(1)?, &[]).map(|_| ())
     }),
     ("write with CREATE", |x| {
-        files::write(&at(x), &Array::new(1)?, &[Write, Create]).map(|_| ())
+        files::rt_write(&at(x), &Array::new(1)?, &[Write, Create]).map(|_| ())
     }),
     ("write with CREATE_NEW", |x| {
-        files::write_string(&at(x), "x", &[CreateNew]).map(|_| ())
+        files::rt_write_string(&at(x), "x", &[CreateNew]).map(|_| ())
     }),
     ("writeString", |x| {
-        files::write_string(&at(x), "x", &[]).map(|_| ())
+        files::rt_write_string(&at(x), "x", &[]).map(|_| ())
     }),
     ("write of lines", |x| {
-        files::write_lines(&at(x), ["x"].map(js), &[]).map(|_| ())
+        files::rt_write_lines(&at(x), ["x"].map(js), &[]).map(|_| ())
     }),
     ("newBufferedWriter", |x| {
-        files::new_buffered_writer(&at(x), &[])?.close()
+        files::rt_new_buffered_writer(&at(x), &[])?.close()
     }),
     ("mkdir", |x| {
-        assert!(File::new(x).mkdir());
+        assert!(File::new(x).rt_mkdir());
         Ok(())
     }),
     ("mkdirs", |x| {
-        assert!(File::new(x).mkdirs());
+        assert!(File::new(x).rt_mkdirs());
         Ok(())
     }),
     ("createDirectory", |x| {
-        files::create_directory(&at(x)).map(|_| ())
+        files::rt_create_directory(&at(x)).map(|_| ())
     }),
     ("createDirectories", |x| {
-        files::create_directories(&at(x)).map(|_| ())
+        files::rt_create_directories(&at(x)).map(|_| ())
     }),
 ];
 
@@ -1230,7 +1385,7 @@ fn nothing_is_made_past_the_permission_bits_of_the_original() {
     if let Some(caps) = std::env::var_os(variable) {
         for caps in caps.to_str().unwrap().split_terminator(',') {
             if caps == "try" {
-                let made = File::new("early").create_new_file();
+                let made = File::new("early").rt_create_new_file();
                 assert!(made.unwrap_err().is_instance("java.lang.SecurityException"));
                 continue;
             }
@@ -1243,9 +1398,9 @@ fn nothing_is_made_past_the_permission_bits_of_the_original() {
             println!("{name}: {}", tried(|| make(name)));
         }
         // One that is there is only made anew by the options that make one.
-        let writer = tried(|| FileWriter::open("there")?.close());
+        let writer = tried(|| FileWriter::rt_open("there")?.close());
         println!("{writer}{}", shown(files::read_string(&at("there"))));
-        let there = files::write_string(&at("there"), "new", &[Write]);
+        let there = files::rt_write_string(&at("there"), "new", &[Write]);
         println!(
             "{}{}>>>",
             shown(there),
@@ -1363,7 +1518,7 @@ fn program(name: &str) -> Result<(), Throwable> {
     let path = |name: &str| Path::of(name, &[]).unwrap();
     match name {
         "folders from here" => {
-            FileWriter::open("file")?.close()?;
+            FileWriter::rt_open("file")?.close()?;
             for s in [
                 "n/x/y",
                 "file",
@@ -1379,16 +1534,16 @@ fn program(name: &str) -> Result<(), Throwable> {
                 "e/f/..",
                 "g/..",
             ] {
-                let made = files::create_directories(&path(s));
+                let made = files::rt_create_directories(&path(s));
                 tried(made.map(|p| JString::from("[").concat(p.to_jstring()).concat("]")));
-                tried(files::create_directory(&path(s)));
+                tried(files::rt_create_directory(&path(s)));
             }
             for s in [
                 "m/x/y", "file", "file/x/y", "", ".", "..", "/", "p/../q", "./r/./s", "t/u/..",
                 "v/..",
             ] {
                 let f = File::new(s);
-                let made = format!("={} {} {}", f.mkdir(), f.mkdirs(), f.mkdirs());
+                let made = format!("={} {} {}", f.rt_mkdir(), f.rt_mkdirs(), f.rt_mkdirs());
                 show(&format!(
                     "{made}{}{}{}",
                     f.exists(),
@@ -1400,8 +1555,8 @@ fn program(name: &str) -> Result<(), Throwable> {
         "this folder as a file" => {
             let here = path("");
             tried(files::read_string(&here));
-            tried(files::write_string(&here, "x", &[]));
-            tried(files::create_file(&here));
+            tried(files::rt_write_string(&here, "x", &[]));
+            tried(files::rt_create_file(&here));
             show(&format!(
                 "={} {}{}",
                 files::exists(&here),
@@ -1409,11 +1564,11 @@ fn program(name: &str) -> Result<(), Throwable> {
                 files::is_regular_file(&here)
             ));
             tried(FileReader::open(""));
-            tried(FileWriter::open(""));
+            tried(FileWriter::rt_open(""));
             tried(Scanner::from_file(&File::new("")));
             tried(Scanner::from_file(&here).map(|s| s.has_next_line()));
-            tried(File::new("").create_new_file());
-            tried(File::new("a//b/").create_new_file());
+            tried(File::new("").rt_create_new_file());
+            tried(File::new("a//b/").rt_create_new_file());
             tried(FileReader::open("a//b/"));
         }
         "the environment" => {
@@ -1425,15 +1580,19 @@ fn program(name: &str) -> Result<(), Throwable> {
             }
         }
         "nothing is flushed" => {
-            let small = PrintWriter::open("small")?;
-            let large = PrintWriter::new(FileWriter::open("large")?);
-            let direct = OutputStreamWriter::new(FileOutputStream::open("direct")?);
+            let small = PrintWriter::rt_open("small")?;
+            let large = PrintWriter::new(FileWriter::rt_open("large")?);
+            let direct = OutputStreamWriter::new(FileOutputStream::rt_open("direct")?);
             let direct = PrintWriter::new(direct);
-            let lines = files::new_buffered_writer(&path("lines"), &[])?;
+            let wide = PrintWriter::new(FileWriter::rt_open("wide")?);
+            let lines = files::rt_new_buffered_writer(&path("lines"), &[])?;
             for i in 0..3000 {
                 let line = format!("line {i}");
                 if i < 100 {
                     small.println(line.as_str());
+                }
+                if i < 9 {
+                    wide.printf("%200d%-600s%0300d", &jvm::values!(i, "x", i))?;
                 }
                 large.println(line.as_str());
                 direct.printf("%d,", &jvm::values!(i))?;
@@ -1464,11 +1623,11 @@ fn program(name: &str) -> Result<(), Throwable> {
             w.close();
         }
         "a report" => {
-            let w = PrintWriter::new(FileWriter::open("notes.txt")?);
+            let w = PrintWriter::new(FileWriter::rt_open("notes.txt")?);
             w.println("tea 2");
             w.println("\u{CEE4}\u{D53C} 3");
             w.close();
-            let w = FileWriter::open_with("notes.txt", true)?;
+            let w = FileWriter::rt_open_with("notes.txt", true)?;
             w.write_text("tea 4\n")?;
             w.close()?;
             let sums = jvm::TreeMap::<JString, i32>::new();
@@ -1480,13 +1639,13 @@ fn program(name: &str) -> Result<(), Throwable> {
             }
             r.close()?;
             let report = Path::of("out", &["report.txt".into()])?;
-            files::create_directories(&report.get_parent().unwrap())?;
+            files::rt_create_directories(&report.get_parent().unwrap())?;
             let lines = jvm::ArrayList::new();
             for e in sums.entry_set() {
                 lines.add(jvm::concat!(e.get_key(), "=", e.get_value()));
             }
-            files::write_lines(&report, &lines, &[])?;
-            files::write_string(&report, "end\n", &[Append])?;
+            files::rt_write_lines(&report, &lines, &[])?;
+            files::rt_write_string(&report, "end\n", &[Append])?;
             out_print(&files::read_string(&report)?);
             let (all, size) = (files::read_all_lines(&report)?, files::size(&report)?);
             out_println(&jvm::concat!(all, " ", size));

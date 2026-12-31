@@ -8,6 +8,7 @@ use crate::ir::{Function, Type};
 
 use super::decls::{Form, Id};
 use super::source::{self, Kind};
+use super::types::Sig;
 use super::{Gen, Put};
 
 impl<'p> Gen<'p> {
@@ -18,6 +19,8 @@ impl<'p> Gen<'p> {
             "getCause()",
             "toString()",
             "fillInStackTrace()",
+            "equals(java.lang.Object)",
+            "hashCode()",
         ];
         let decl = &self.decls[id];
         if let Some(m) = decl
@@ -52,7 +55,7 @@ impl<'p> Gen<'p> {
         };
         let _ = write!(
             text,
-            "{}#[derive(Clone)]\npub struct {name} {{\n    throwable: jvm::Throwable,\n{field}}}\n\nimpl {name} {{\n    pub const CLASS: &'static str = {binary:?};\n}}\n\nimpl std::ops::Deref for {name} {{\n    type Target = jvm::Throwable;\n\n    fn deref(&self) -> &jvm::Throwable {{\n        &self.throwable\n    }}\n}}\n\nimpl From<{name}> for jvm::Throwable {{\n    fn from(e: {name}) -> jvm::Throwable {{\n        e.throwable\n    }}\n}}\n",
+            "{}#[derive(Clone)]\npub struct {name} {{\n    throwable: jvm::Declared,\n{field}}}\n\nimpl {name} {{\n    pub const CLASS: &'static str = {binary:?};\n}}\n\nimpl std::ops::Deref for {name} {{\n    type Target = jvm::Throwable;\n\n    fn deref(&self) -> &jvm::Throwable {{\n        self.throwable.as_ref()\n    }}\n}}\n\nimpl From<{name}> for jvm::Throwable {{\n    fn from(e: {name}) -> jvm::Throwable {{\n        e.throwable.as_ref().clone()\n    }}\n}}\n",
             self.doc(id, ": a `Throwable` of that class or one below it.")
         );
         let mut above = self.decls.superclass(id);
@@ -60,43 +63,77 @@ impl<'p> Gen<'p> {
             let up = self.names.path(&self.decls, &self.module(id), at, "");
             let _ = write!(
                 text,
-                "\nimpl From<{name}> for {up} {{\n    fn from(e: {name}) -> {up} {{\n        {up}::catch(&e.throwable).expect(\"a class below it\")\n    }}\n}}\n"
+                "\nimpl From<{name}> for {up} {{\n    fn from(e: {name}) -> {up} {{\n        {up}::catch(&e).expect(\"a class below it\")\n    }}\n}}\n"
             );
             above = self.decls.superclass(at);
         }
         let _ = write!(
             text,
-            "\nimpl jvm::Object for {name} {{\n    fn class_name(&self) -> &str {{\n        self.throwable.class_name()\n    }}\n\n    fn equals(&self, other: &Self) -> bool {{\n        self.to_v().equals(&other.to_v())\n    }}\n\n    fn hash_code(&self) -> i32 {{\n        self.to_v().hash_code()\n    }}\n\n    fn to_jstring(&self) -> jvm::JString {{\n        self.throwable.to_jstring()\n    }}\n\n    fn to_v(&self) -> jvm::V {{\n        jvm::v(&self.throwable)\n    }}\n}}\n"
+            "\nimpl jvm::Object for {name} {{\n    fn class_name(&self) -> &str {{\n        self.throwable.as_ref().class_name()\n    }}\n\n    fn equals(&self, other: &Self) -> bool {{\n        self.to_v().equals(&other.to_v())\n    }}\n\n    fn hash_code(&self) -> i32 {{\n        self.to_v().hash_code()\n    }}\n\n    fn to_jstring(&self) -> jvm::JString {{\n        self.throwable.as_ref().to_jstring()\n    }}\n\n    fn to_v(&self) -> jvm::V {{\n        jvm::v(self.throwable.as_ref())\n    }}\n}}\n"
         );
         self.header(id).push_str(&text);
         let java = self.decls[id].name.to_string();
         let signature = format!("pub fn catch(e: &jvm::Throwable) -> Option<{name}>");
         let body = format!(
-            "e.is_instance({name}::CLASS).then_some(())?;\nSome({name} {{\n    throwable: e.clone(),{}\n}})",
+            "Some({name} {{\n    throwable: e.as_class({name}::CLASS)?,{}\n}})",
             copied.replace("            ", "    ")
         );
         self.put(id, Put::rule(&name, "catch", &java, signature, &body));
-        let (param, fields, end) = match held.is_empty() {
-            true => (String::new(), "", format!("{name} {{ throwable }}")),
+        let (param, with_fields) = match held.is_empty() {
+            true => (String::new(), ""),
             false => (
                 format!(", fields: {name}Fields"),
-                "let fields = Rc::new(fields);\n",
-                format!(
-                    "let throwable = throwable.with_fields(fields.clone());\n{name} {{ throwable, fields }}"
-                ),
+                ".with_fields(Rc::new(fields))",
             ),
         };
-        let signature =
-            format!("pub fn with_super(made: impl Into<jvm::Throwable>{param}) -> {name}");
-        let body =
-            format!("{fields}let throwable = made.into().declared_as(&[{name}::CLASS]);\n{end}");
+        // What `super(..)` makes is of the class above: one that is not
+        // would be caught by no `catch` for that class.
+        let above = match self.program_exception_above(id) {
+            Some(up) => self.names.path(&self.decls, &self.module(id), up, ""),
+            None => "jvm::Throwable".into(),
+        };
+        let signature = format!("pub fn with_super(made: {above}{param}) -> {name}");
+        let body = format!(
+            "let made = jvm::Throwable::from(made)\n    .declared_as(&[{name}::CLASS]){with_fields};\n{name}::catch(&made).expect(\"its own class\")"
+        );
         self.put(id, Put::rule(&name, "with_super", &java, signature, &body));
         Ok(())
     }
 
+    /// The exception of the program that the class extends.
+    fn program_exception_above(&self, id: Id) -> Option<Id> {
+        let above = self.decls.superclass(id);
+        above.filter(|a| self.decls[*a].form == Form::Exception)
+    }
+
+    /// What the prompt says about a constructor that the model writes.
+    pub(super) fn exception_hint(&self, id: Id) -> Option<String> {
+        let name = &self.names.types[id];
+        let fields = match self.members(id).ok()?.is_empty() {
+            true => String::new(),
+            false => format!(", {name}Fields {{ .. }}"),
+        };
+        let made = match (self.program_exception_above(id), self.decls[id].class()) {
+            (Some(up), _) => {
+                let up = self.names.path(&self.decls, &self.module(id), up, "");
+                format!("the `{up}` that one of its constructors gives")
+            }
+            (None, Some(class)) => match &class.extends {
+                Some(Type::Runtime { name: jdk, .. }) => {
+                    format!("a `jvm::Throwable` of the class {jdk:?}")
+                }
+                _ => return None,
+            },
+            (None, None) => return None,
+        };
+        Some(format!(
+            "It ends in `{name}::with_super(made{fields})`, where `made` is what `super(..)` makes: {made}."
+        ))
+    }
+
     /// The body of a constructor that only calls `super(..)` with what it
     /// gets, for an exception without fields.
-    pub(super) fn plain_exception(&self, id: Id, f: &Function) -> Option<String> {
+    pub(super) fn plain_exception(&self, id: Id, f: &Function, sig: &Sig) -> Option<String> {
         let decl = &self.decls[id];
         if !decl.fields().is_empty()
             || !decl.jvm.instance_init.is_empty()
@@ -132,8 +169,8 @@ impl<'p> Gen<'p> {
                 given.push((Type::String, format!("{:?}", source::text_of(one.text)?)));
                 continue;
             }
-            let param = f.params.iter().find(|p| one.is(&p.name))?;
-            given.push((param.ty.clone(), super::naming::value(&param.name)));
+            let at = f.params.iter().position(|p| one.is(&p.name))?;
+            given.push((f.params[at].ty.clone(), sig.params.get(at)?.0.clone()));
         }
         let bare = |ty: &Type| match ty {
             Type::JvmNullable { target } => (**target).clone(),

@@ -4,29 +4,41 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{JvmKind, Program, Type};
 
-use super::super::names::{self, Given};
+use super::super::names::{self, Given, Numbers};
 use super::super::{RESERVED_MODULES, types::RESERVED_TYPE_NAMES};
 use super::decls::{Decls, Form, Id};
 use super::source::Kind;
 
-/// Method names the rules or Rust itself give every type.
+/// Method names the rules or Rust itself give every type, and those that say
+/// something of an `Option` where the check for `null` is forgotten.
 const OWN_METHODS: &[&str] = &[
     "as_ref",
+    "asks",
     "borrow",
     "borrow_mut",
     "class_init",
     "class_name",
     "clone",
     "clone_from",
+    "compare_v",
+    "compared_to_null",
+    "deep_equals",
+    "deep_text",
     "deref",
     "eq",
+    "equals_v",
+    "erased",
     "from",
     "from_fn",
     "from_v",
     "into",
+    "is_none",
     "is_null",
+    "is_some",
+    "narrowed",
     "ne",
     "new",
+    "null",
     "same",
     "to_jstring",
     "to_owned",
@@ -210,16 +222,26 @@ impl Names {
         }
         let mut taken: BTreeMap<(usize, String), &str> = BTreeMap::new();
         let mut rust: BTreeMap<usize, String> = BTreeMap::new();
+        let mut numbers: Numbers<usize> = Numbers::default();
+        let mut given: BTreeMap<(usize, &str), String> = BTreeMap::new();
         for (group, (family, java, signature)) in &groups {
-            let overloaded = signatures[&(*family, *java)].len() > 1;
+            // The same signature again is the same name.
+            if let Some(name) = given.get(&(*family, *signature)) {
+                rust.insert(*group, name.clone());
+                continue;
+            }
+            // `equals(Q)` alone is not the `equals` that every object has.
+            let other_equals = *java == "equals" && *signature != "equals(java.lang.Object)";
+            let overloaded = signatures[&(*family, *java)].len() > 1 || other_equals;
             let name = method(java, overloaded.then_some(signature));
             let free = |n: &str| {
                 taken
                     .get(&(*family, n.to_string()))
                     .is_some_and(|s| s != signature)
             };
-            let name = names::unique(name, free);
+            let name = numbers.unique(name, *family, free);
             taken.insert((*family, name.clone()), signature);
+            given.insert((*family, signature), name.clone());
             rust.insert(*group, name);
         }
         self.methods = decls
@@ -296,9 +318,9 @@ fn stands_for(decls: &Decls, id: Id) -> String {
 fn method(java: &str, overloaded: Option<&&str>) -> String {
     let types = overloaded.map(|s| suffix(s)).unwrap_or_default();
     let name = if types.is_empty() {
-        names::value(names::snake(java))
+        value(java)
     } else {
-        format!("{}{types}", names::snake_plain(java))
+        apart(format!("{}{types}", names::snake_plain(java)))
     };
     if OWN_METHODS.contains(&name.as_str()) {
         format!("{name}_")
@@ -326,7 +348,17 @@ fn suffix(signature: &str) -> String {
 
 /// The field, parameter or static member `java` in Rust.
 pub(super) fn value(java: &str) -> String {
-    names::value(names::snake(java))
+    apart(names::value(names::snake(java)))
+}
+
+/// Not a name of the runtime's functions that change files, which start with
+/// `rt_` and which a function that changes none may not have: `rtWrite` for a
+/// `String` is `n_rt_write_string`.
+pub(super) fn apart(name: String) -> String {
+    match name.starts_with("rt_") {
+        true => format!("n_{}", name.trim_end_matches('_')),
+        false => name,
+    }
 }
 
 /// One module for each file, named by its path without the folders that all
@@ -353,7 +385,7 @@ fn modules(program: &Program) -> BTreeMap<String, String> {
     for module in &program.modules {
         let path = module.file[skipped..].trim_end_matches(".java");
         let mut name = names::module(path);
-        let reserved = RESERVED_MODULES.contains(&name.as_str());
+        let reserved = RESERVED_MODULES.contains(&name.as_str()) || name.starts_with("rt_");
         if reserved || !names::is_plain_ident(&name) {
             name.push_str("_java");
         }
@@ -403,6 +435,9 @@ mod tests {
             ("clone", "clone_"),
             ("into", "into_"),
             ("same", "same_"),
+            ("asks", "asks_"),
+            ("isSome", "is_some_"),
+            ("isNone", "is_none_"),
             ("classInit", "class_init_"),
             ("match", "r#match"),
             ("type", "r#type"),
@@ -414,5 +449,51 @@ mod tests {
         }
         // The types make another name of it.
         assert_eq!(method("match", Some(&"match(int)")), "match_int");
+    }
+
+    /// `rtWrite(String)` would be `rt_write_string`, which changes files.
+    #[test]
+    fn no_name_starts_as_the_functions_that_change_files_do() {
+        for (java, signature, rust) in [
+            ("rtOpen", None, "n_rt_open"),
+            ("rt_mkdir", None, "n_rt_mkdir"),
+            (
+                "rtWrite",
+                Some("rtWrite(java.lang.String)"),
+                "n_rt_write_string",
+            ),
+            (
+                "rtOpen",
+                Some("rtOpen(java.nio.file.Path)"),
+                "n_rt_open_path",
+            ),
+            ("rt", None, "rt"),
+            ("rt", Some("rt(int)"), "n_rt_int"),
+            ("start", Some("start(int)"), "start_int"),
+        ] {
+            assert_eq!(method(java, signature.as_ref()), rust, "{java}");
+        }
+        assert_eq!(value("rtLevel"), "n_rt_level");
+        assert_eq!(value("art_"), "art");
+    }
+
+    /// An `Option` has the methods of the trait `Object` too: with a name of
+    /// one, a method of the program is not missed where the check for `null`
+    /// is forgotten.
+    #[test]
+    fn a_method_leaves_the_names_of_the_trait_of_all_objects() {
+        let source = include_str!("../runtime_jvm/object.rs");
+        let from = source.split_once("pub trait Object").unwrap().1;
+        let of_trait = from.split_once("\n}\n").unwrap().0;
+        let names: Vec<&str> = of_trait
+            .lines()
+            .filter_map(|line| line.strip_prefix("    fn ")?.split(['(', '<']).next())
+            .collect();
+        assert!(names.contains(&"asks"), "{names:?}");
+        // The methods of the same name in Java.
+        let same = ["equals", "hash_code", "compare_to"];
+        let free = names.iter().filter(|name| !same.contains(name));
+        let free: Vec<_> = free.filter(|name| !OWN_METHODS.contains(name)).collect();
+        assert!(free.is_empty(), "{free:?}");
     }
 }

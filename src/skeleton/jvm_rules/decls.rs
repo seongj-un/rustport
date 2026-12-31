@@ -1,11 +1,12 @@
 //! The classes, records, enums and interfaces of the program: what each one
 //! becomes in Rust, and which method overrides which.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{self, Function, Item, JvmKind, JvmType, Program, Type};
+use crate::ir::{self, Function, Item, JvmKind, JvmType, Program, Type, TypeBound};
 
-use super::source::{self, Token};
+use super::source::{self, Kind, Token};
 
 pub(super) type Id = usize;
 
@@ -78,12 +79,17 @@ pub(super) struct Decl<'p> {
     /// The object is there before its constructor runs: a constructor of the
     /// class, or of one above or below it, uses the object it makes.
     pub late: bool,
+    /// An object behind the type can have an `equals` of the program, or be a
+    /// record that asks one about what it holds.
+    pub asks: bool,
     /// [`Decl::statics`] by name, and the steps of the static initialiser
     /// that give one its value.
     static_fields: BTreeMap<&'p str, &'p ir::ClassField>,
     static_steps: BTreeMap<&'p str, &'p ir::InitStep>,
-    /// `describe` of `super.describe()`, which the source has somewhere.
-    pub of_super: BTreeSet<&'p str>,
+    /// `describe` of `super.describe()`, which the source has somewhere, with
+    /// the last name before each `super`: `Shape` of `Shape.super.describe()`
+    /// and nothing of the plain one.
+    pub of_super: BTreeMap<&'p str, BTreeSet<&'p str>>,
     /// How many methods have a name.
     pub named: BTreeMap<&'p str, usize>,
 }
@@ -138,6 +144,14 @@ impl<'p> Decl<'p> {
         snippet(self.item)
     }
 
+    /// Whether a method of its own calls `super.java(..)`. The body of a
+    /// constant of an enum is a type with methods of its own.
+    pub fn asks_super(&self, java: &str) -> bool {
+        let code = self.methods.iter().filter_map(|m| m.func);
+        code.map(|f| source::tokens(&f.snippet.source, 1))
+            .any(|tokens| supers(&tokens).get(java).is_some_and(|n| n.contains("")))
+    }
+
     /// The start of a line of its source, as long as the frontend shows one
     /// (`EXCERPT` in `frontends/java/Source.java`).
     pub fn excerpt(&self, line: u32) -> String {
@@ -163,6 +177,19 @@ pub(super) fn snippet(item: &Item) -> &ir::Snippet {
         Item::Interface(i) => &i.snippet,
         _ => unreachable!("Java has classes and interfaces"),
     }
+}
+
+/// [`Decl::of_super`] of a piece of the source.
+fn supers<'s>(tokens: &[Token<'s>]) -> BTreeMap<&'s str, BTreeSet<&'s str>> {
+    let mut found: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (i, w) in tokens.windows(3).enumerate() {
+        if w[0].is("super") && w[1].is(".") {
+            let before = tokens[..i].last_chunk::<2>();
+            let named = before.filter(|b| b[1].is(".")).map_or("", |b| b[0].text);
+            found.entry(w[2].text).or_default().insert(named);
+        }
+    }
+    found
 }
 
 /// Whether the types of the method name a type parameter.
@@ -196,6 +223,8 @@ pub(super) struct Decls<'p> {
     pub refused: Vec<(Id, String)>,
     /// The first type with more than [`MOST_ABOVE`] in a line above it.
     pub too_long: Option<Id>,
+    /// What [`Decls::overridden`] found: each class below asks again.
+    overridden: RefCell<BTreeMap<(Id, usize), bool>>,
 }
 
 impl<'p> std::ops::Index<Id> for Decls<'p> {
@@ -213,6 +242,7 @@ impl<'p> Decls<'p> {
             by_name: BTreeMap::new(),
             refused: Vec::new(),
             too_long: None,
+            overridden: RefCell::default(),
         };
         for module in &program.modules {
             for item in &module.items {
@@ -221,8 +251,7 @@ impl<'p> Decls<'p> {
                 decls.by_name.insert((file, name), decls.all.len());
                 let source = snippet(item);
                 let tokens = source::tokens(&source.source, source.span.line);
-                let of_super = tokens.windows(3);
-                let of_super = of_super.filter(|w| w[0].is("super") && w[1].is("."));
+                let of_super = supers(&tokens);
                 let steps = jvm.static_init.iter();
                 let mut decl = Decl {
                     item,
@@ -233,10 +262,11 @@ impl<'p> Decls<'p> {
                     supers: Vec::new(),
                     subs: Vec::new(),
                     methods: Vec::new(),
-                    of_super: of_super.map(|w| w[2].text).collect(),
+                    of_super,
                     named: BTreeMap::new(),
                     tokens,
                     late: false,
+                    asks: false,
                     static_fields: BTreeMap::new(),
                     static_steps: steps
                         .filter_map(|s| Some((s.field.as_deref()?, s)))
@@ -335,15 +365,51 @@ impl<'p> Decls<'p> {
         (self.all[above].jvm.kind != JvmKind::Interface).then_some(above)
     }
 
+    /// The interface that `Loud` in `Loud.super.name()` is in the class `id`:
+    /// one that the class names itself. Another name is that of a class around,
+    /// whose `super` is meant.
+    pub fn super_interface(&self, id: Id, name: &str) -> Result<Option<Id>, String> {
+        let named = self.all[id].supers.iter().map(|(above, _)| *above);
+        let mut named = named.filter(|above| {
+            let above = &self.all[*above];
+            above.jvm.kind == JvmKind::Interface && above.simple() == Some(name)
+        });
+        match (named.next(), named.next()) {
+            (Some(_), Some(_)) => Err(format!(
+                "{name}.super, where {} has two interfaces of that name",
+                self.all[id].name
+            )),
+            (found, _) => Ok(found),
+        }
+    }
+
+    /// The group of the method with this signature that the interface `id`
+    /// has: not that of the one of a class which knows nothing of `id`.
+    pub fn group_in(&self, id: Id, signature: &str) -> Option<usize> {
+        let all = std::iter::once(id).chain(self.above(id));
+        let mut methods = all.flat_map(|of| &self.all[of].methods);
+        let found = methods.find(|m| m.signature == signature && !m.is_static && !m.private);
+        found.map(|m| m.group)
+    }
+
     /// The type arguments `above` has where `id` stands for it: for `class
     /// Eval implements Visitor<Double>` those of `Visitor` are `[Double]`.
     pub fn args_above(&self, id: Id, above: Id) -> Option<Vec<Type>> {
+        self.args_past(id, above, &mut BTreeSet::new())
+    }
+
+    /// The same, but not by way of the types in `seen`, which do not lead
+    /// there: interfaces meet again further up, twice as often at each step.
+    fn args_past(&self, id: Id, above: Id, seen: &mut BTreeSet<Id>) -> Option<Vec<Type>> {
         if id == above {
             let own = |name: &String| Type::TypeParam { name: name.clone() };
             return Some(self.all[id].type_params().iter().map(own).collect());
         }
+        if !seen.insert(id) {
+            return None;
+        }
         self.all[id].supers.iter().find_map(|(next, args)| {
-            let found = self.args_above(*next, above)?;
+            let found = self.args_past(*next, above, seen)?;
             let params = self.all[*next].type_params();
             let with = |ty: &Type| substitute(ty, params, args);
             Some(found.iter().map(with).collect())
@@ -526,7 +592,7 @@ impl<'p> Decls<'p> {
         Some((method, all.iter().map(|m| m.group).collect()))
     }
 
-    fn overrides(&self, m: &Meth, above: Id, other: &Meth) -> bool {
+    pub fn overrides(&self, m: &Meth, above: Id, other: &Meth) -> bool {
         if m.is_static || m.private || other.is_static || other.private || m.java != other.java {
             return false;
         }
@@ -588,16 +654,24 @@ impl<'p> Decls<'p> {
         }
         // `class A { void run() }`, `class B extends A implements Runs`:
         // nothing in `A` says that its method answers for `Runs`.
-        let signature = self.signature(group)?;
+        let above = self.above(id);
+        let asked: Vec<(Id, usize)> = std::iter::once(&id)
+            .chain(&above)
+            .filter_map(|of| {
+                let mut methods = self.all[*of].methods.iter();
+                Some((*of, methods.position(|m| m.group == group)?))
+            })
+            .collect();
         let same = classes[1..].iter().find_map(|c| {
             let methods = &self.all[*c].methods;
-            let at = methods.iter().position(|m| {
-                m.signature == signature && !m.is_abstract && !m.is_static && !m.private
-            })?;
+            let mut code = (0..methods.len()).filter(|at| {
+                let m = &methods[*at];
+                !m.is_abstract && !m.is_static && !m.private
+            });
+            let at = code.find(|at| asked.iter().any(|one| self.same_in(id, (*c, *at), *one)))?;
             Some((*c, at))
         });
         same.or_else(|| {
-            let above = self.above(id);
             // The most specific default: one that no other in reach overrides.
             above.iter().find_map(|a| {
                 let found = own(*a)?;
@@ -607,6 +681,65 @@ impl<'p> Decls<'p> {
                 (!hidden).then_some(found)
             })
         })
+    }
+
+    /// Whether `a`, a method of a superclass of `id`, answers there for `b`,
+    /// that of an interface: the JVM sees one method in the two, by their
+    /// erased types and what they give, or the compiler makes them one by the
+    /// parameters that they have there. `who(T)` of `Named<T>` is
+    /// `who(String)` in a class that implements `Named<String>`.
+    pub fn same_in(&self, id: Id, a: (Id, usize), b: (Id, usize)) -> bool {
+        let [one, other] = [a, b].map(|(of, at)| &self.all[of].methods[at]);
+        one.signature == other.signature && self.gives(a) == self.gives(b)
+            || self.overrides(one, b.0, other) && self.params_in(id, a) == self.params_in(id, b)
+    }
+
+    /// The class of what a method gives, as its own type declares it.
+    fn gives(&self, (of, at): (Id, usize)) -> Option<Type> {
+        let f = self.all[of].methods[at].func?;
+        let own = f.jvm.as_ref().map_or(&[][..], |jvm| &jvm.type_bounds);
+        let bound = |name: &str| {
+            let mut all = own.iter().chain(&self.all[of].jvm.type_bounds);
+            let first = all.find(|b| b.name == name).and_then(|b| b.bounds.first());
+            first.cloned().unwrap_or_else(|| Type::Runtime {
+                name: "java.lang.Object".into(),
+                args: Vec::new(),
+            })
+        };
+        Some(class_of(&f.returns, &bound))
+    }
+
+    /// The parameters of a method above `id` as `id` has them, by their
+    /// classes: two methods of a class that differ only in type arguments do
+    /// not compile.
+    fn params_in(&self, id: Id, (of, at): (Id, usize)) -> Vec<Type> {
+        let Some(f) = self.all[of].methods[at].func else {
+            return Vec::new();
+        };
+        let object = || Type::Runtime {
+            name: "java.lang.Object".into(),
+            args: Vec::new(),
+        };
+        let bound = |of: &[TypeBound], name: &str| {
+            let bound = of.iter().find(|b| b.name == name);
+            bound.and_then(|b| b.bounds.first()).cloned()
+        };
+        let here = |name: &str| {
+            let bound = bound(&self.all[id].jvm.type_bounds, name);
+            bound.unwrap_or_else(object)
+        };
+        let args = self.args_above(id, of).unwrap_or_default();
+        let params = self.all[of].type_params();
+        let there = |name: &str| {
+            if f.type_params.iter().any(|p| p == name) {
+                let bounds = f.jvm.as_ref().map(|jvm| &jvm.type_bounds[..]);
+                return bound(bounds.unwrap_or_default(), name).unwrap_or_else(object);
+            }
+            let at = params.iter().position(|p| p == name);
+            let arg = at.and_then(|at| args.get(at)).cloned();
+            arg.map_or_else(|| here(name), |arg| class_of(&arg, &here))
+        };
+        f.params.iter().map(|p| class_of(&p.ty, &there)).collect()
     }
 
     /// The signature a group was first declared with.
@@ -630,10 +763,25 @@ impl<'p> Decls<'p> {
         found
     }
 
-    /// Whether a type below `id` has code of its own for `group`.
+    /// Whether an object below `id`, which declares a method of `group`, has
+    /// other code for it: that of a type below `id`, or that of a class which
+    /// knows nothing of the interface `id`. In `class B extends A implements
+    /// I` the method of `A` comes before the default one of `I`.
     pub fn overridden(&self, id: Id, group: usize) -> bool {
+        if let Some(found) = self.overridden.borrow().get(&(id, group)) {
+            return *found;
+        }
         let of = |d: &Decl| d.methods.iter().any(|m| m.group == group && !m.is_abstract);
-        self.below(id).into_iter().any(|b| of(&self.all[b]))
+        let below = self.below(id);
+        let other = |b: &Id| {
+            let above = self.superclass(*b).filter(|s| !below.contains(s));
+            let code = above.and_then(|_| self.implementation(*b, group));
+            code.is_some_and(|(at, _)| at != id)
+        };
+        let found = below.iter().any(|b| of(&self.all[*b]))
+            || self.all[id].jvm.kind == JvmKind::Interface && below.iter().any(other);
+        self.overridden.borrow_mut().insert((id, group), found);
+        found
     }
 
     /// The one method a lambda for the interface would be, when it is a
@@ -676,10 +824,12 @@ impl<'p> Decls<'p> {
                 JvmKind::Class if !decl.subs.is_empty() => Form::Closed,
                 JvmKind::Class if self.is_names(id, &used, &made) => Form::Names,
                 JvmKind::Class => Form::Handle,
+                JvmKind::Data => Form::Handle,
             };
             self.all[id].form = form;
         }
         self.open();
+        self.asking();
         self.values();
         self.late();
     }
@@ -710,21 +860,36 @@ impl<'p> Decls<'p> {
         }
     }
 
-    /// Every name after `new` and before `::new`.
+    /// Every name between `new` and its arguments, and the one before `::new`:
+    /// each of `Outer<String>.Inner`. That a type argument is one of them does
+    /// no harm.
     fn made(&self) -> BTreeSet<&'p str> {
         let mut made = BTreeSet::new();
         for d in &self.all {
-            made.extend(
-                d.tokens
-                    .windows(2)
-                    .filter(|w| w[0].is("new"))
-                    .map(|w| w[1].text),
-            );
-            let of = d
-                .tokens
-                .windows(3)
-                .filter(|w| w[1].is("::") && w[2].is("new"));
-            made.extend(of.map(|w| w[0].text));
+            for (at, _) in d.tokens.iter().enumerate().filter(|(_, t)| t.is("new")) {
+                let rest = &d.tokens[at + 1..];
+                let names = rest.iter().enumerate().take_while(|(i, t)| match t.text {
+                    "(" | ")" | "{" | ";" => false,
+                    // `Outer<int[]>`, not `new int[2]`.
+                    "[" => rest.get(i + 1).is_some_and(|t| t.is("]")),
+                    _ => true,
+                });
+                let words = names.filter(|(_, t)| t.kind == Kind::Word);
+                made.extend(words.map(|(_, t)| t.text));
+            }
+            let news = d.tokens.windows(2).enumerate();
+            for (at, _) in news.filter(|(_, w)| w[0].is("::") && w[1].is("new")) {
+                let mut depth = 0;
+                let of = d.tokens[..at].iter().rev().find(|t| {
+                    match t.text {
+                        ">" => depth += 1,
+                        "<" => depth -= 1,
+                        _ => return depth == 0,
+                    }
+                    false
+                });
+                made.extend(of.map(|t| t.text));
+            }
         }
         made
     }
@@ -800,26 +965,143 @@ impl<'p> Decls<'p> {
         }) && params.iter().all(|p| given.contains(p))
     }
 
+    /// Finds the types that [`Decl::asks`] is about: the classes with an
+    /// `equals` of the program, the records that hold an object of such a
+    /// type, and the types above one of these.
+    fn asking(&mut self) {
+        let writes = |id: &Id| {
+            let mut methods = self.all[*id].methods.iter();
+            methods.any(|m| m.signature == "equals(java.lang.Object)" && !m.is_static)
+        };
+        let mut own = BTreeSet::new();
+        let mut found: Vec<Id> = self.ids().filter(writes).collect();
+        while let Some(id) = found.pop() {
+            if own.insert(id) {
+                let subs = self.all[id].subs.iter().copied();
+                found.extend(subs.filter(|sub| self.superclass(*sub) == Some(id)));
+            }
+        }
+        if own.is_empty() {
+            return;
+        }
+        let mut held: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+        for id in self.ids().filter(|id| !own.contains(id)) {
+            let decl = &self.all[id];
+            let fields = match decl.jvm.kind {
+                JvmKind::Record => decl.fields(),
+                _ => continue,
+            };
+            for field in fields {
+                let (any, named) = self.asked_in(&field.ty);
+                found.extend(any.then_some(id));
+                for holds in named {
+                    held.entry(holds).or_default().push(id);
+                }
+            }
+        }
+        found.extend(own);
+        while let Some(id) = found.pop() {
+            if !std::mem::replace(&mut self.all[id].asks, true) {
+                found.extend(self.all[id].supers.iter().map(|(above, _)| *above));
+                found.extend(held.remove(&id).unwrap_or_default());
+            }
+        }
+    }
+
+    /// The types of the program whose `equals` that of a `ty` can come to,
+    /// and whether it can be any type. An array looks at nothing in it.
+    fn asked_in(&self, ty: &Type) -> (bool, Vec<Id>) {
+        let (mut any, mut named) = (false, Vec::new());
+        if !matches!(bare(ty), Type::JvmArray { .. }) {
+            ir::walk_type(ty, &mut |ty| {
+                any |= is_any(ty);
+                named.extend(self.named(ty).map(|(id, _)| id));
+            });
+        }
+        (any, named)
+    }
+
+    /// Whether a field of this type can ask an `equals` of the program:
+    /// `None` where only the object in it tells.
+    pub fn field_asks(&self, ty: &Type) -> Option<bool> {
+        let (any, named) = self.asked_in(ty);
+        let known = any && !is_any(bare(ty)) || named.into_iter().any(|id| self.all[id].asks);
+        (known || !any).then_some(known)
+    }
+
     /// A record whose copies would not be as good as the original, or that
-    /// holds itself, is a handle.
+    /// holds itself, is a handle. So is one that asks an `equals` of the
+    /// program: the JDK does not ask an object about itself.
     fn values(&mut self) {
-        let records: Vec<Id> = self
-            .ids()
-            .filter(|id| self.all[*id].form == Form::Value)
-            .collect();
-        let handles: Vec<Id> = records
-            .into_iter()
-            .filter(|id| self.all[*id].jvm.identity || self.holds(*id, *id, &mut BTreeSet::new()))
-            .collect();
+        let records = self.ids().filter(|id| self.all[*id].form == Form::Value);
+        let mut handles = self.in_themselves();
+        handles.extend(records.filter(|id| {
+            let decl = &self.all[*id];
+            decl.jvm.identity || decl.asks
+        }));
         for id in handles {
             self.all[id].form = Form::Handle;
         }
     }
 
-    /// Whether a value of `id` has one of `wanted` in it, not behind a
-    /// handle.
-    fn holds(&self, id: Id, wanted: Id, seen: &mut BTreeSet<Id>) -> bool {
-        let next: Vec<Id> = match self.all[id].form {
+    /// The records that have an object of their own type in them, not behind
+    /// a handle: those of each circle of [`holds`](Self::holds), which one
+    /// walk over all of them finds (Tarjan).
+    fn in_themselves(&self) -> Vec<Id> {
+        const NEW: usize = usize::MAX;
+        let holds: Vec<Vec<Id>> = self.ids().map(|id| self.holds(id)).collect();
+        // The number of each type in the order of the walk, and the lowest
+        // one that it leads back to.
+        let mut number = vec![NEW; holds.len()];
+        let mut lowest = vec![NEW; holds.len()];
+        let mut is_open = vec![false; holds.len()];
+        let mut open: Vec<Id> = Vec::new();
+        let mut walked = 0;
+        let mut found = Vec::new();
+        for start in self.ids().filter(|id| !holds[*id].is_empty()) {
+            // A type and the next of those in it to go to: no calls, since a
+            // line of records can be long.
+            let mut way = match number[start] {
+                NEW => vec![(start, 0)],
+                _ => continue,
+            };
+            while let Some((id, at)) = way.last_mut() {
+                let id = *id;
+                if *at == 0 && number[id] == NEW {
+                    (number[id], lowest[id], is_open[id]) = (walked, walked, true);
+                    walked += 1;
+                    open.push(id);
+                }
+                if let Some(next) = holds[id].get(*at).copied() {
+                    *at += 1;
+                    if number[next] == NEW {
+                        way.push((next, 0));
+                    } else if is_open[next] {
+                        lowest[id] = lowest[id].min(number[next]);
+                    }
+                    continue;
+                }
+                way.pop();
+                if let Some((from, _)) = way.last() {
+                    lowest[*from] = lowest[*from].min(lowest[id]);
+                }
+                if lowest[id] == number[id] {
+                    let first = open.iter().rposition(|o| *o == id).expect("it is open");
+                    let circle = open.split_off(first);
+                    circle.iter().for_each(|o| is_open[*o] = false);
+                    if circle.len() > 1 || holds[id].contains(&id) {
+                        found.extend(circle);
+                    }
+                }
+            }
+        }
+        found.retain(|id| self.all[*id].form == Form::Value);
+        found
+    }
+
+    /// The types of what a value of `id` has in it, not behind a handle.
+    fn holds(&self, id: Id) -> Vec<Id> {
+        match self.all[id].form {
             Form::Value => {
                 let fields = self.all[id].fields();
                 let inside = |ty: &Type| {
@@ -837,10 +1119,8 @@ impl<'p> Decls<'p> {
                 .map(|l| l.id)
                 .filter(|l| *l != id)
                 .collect(),
-            _ => return false,
-        };
-        next.into_iter()
-            .any(|n| n == wanted || seen.insert(n) && self.holds(n, wanted, seen))
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -865,11 +1145,50 @@ fn used_types(program: &Program) -> BTreeSet<(String, String)> {
     used
 }
 
+/// The type of what is there when it is not `null`.
+fn bare(ty: &Type) -> &Type {
+    match ty {
+        Type::JvmNullable { target } => target,
+        other => other,
+    }
+}
+
+/// Whether an object of any type of the program can be a `ty`.
+fn is_any(ty: &Type) -> bool {
+    match ty {
+        Type::TypeParam { .. } | Type::JvmWildcard { target: None, .. } => true,
+        Type::Runtime { name, .. } => name == "java.lang.Object" || name == "java.lang.Comparable",
+        _ => false,
+    }
+}
+
 /// Whether the program has a lambda or a method reference anywhere. The `->`
 /// of a `case` is none.
 /// Whether other code can have the object before its constructor is done.
 pub(super) fn leaks_this(f: &Function) -> bool {
     f.jvm.as_ref().is_some_and(|jvm| jvm.leaks_this)
+}
+
+/// The class of `ty`, which is all that the JVM sees of it: `param` is the
+/// type that stands for a type parameter.
+fn class_of(ty: &Type, param: &dyn Fn(&str) -> Type) -> Type {
+    match ty {
+        Type::TypeParam { name } => class_of(&param(name), param),
+        Type::Named { name, file, .. } => Type::Named {
+            name: name.clone(),
+            file: file.clone(),
+            args: Vec::new(),
+        },
+        Type::Runtime { name, .. } => Type::Runtime {
+            name: name.clone(),
+            args: Vec::new(),
+        },
+        Type::JvmArray { element } => Type::JvmArray {
+            element: Box::new(class_of(element, param)),
+        },
+        Type::JvmNullable { target } => class_of(target, param),
+        _ => ty.clone(),
+    }
 }
 
 /// `ty` with `args` for the type parameters `params`; a raw type's are any

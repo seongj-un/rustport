@@ -13,10 +13,14 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use super::collection::Action;
+use super::collector::stop_for_order;
 use super::entry::Pair;
 use super::exceptions::{concurrent_modification, illegal_state, no_such_element};
 use super::hash_trees::{LIST_MAX, Trees};
+use super::map::{Came, Unfilled};
 use super::object::same_or_equal;
+use super::pipeline::{Source, Varied};
 use super::red_black::NONE;
 use super::{Iterate, JString, Object, Throwable, float, hash, unsupported};
 
@@ -72,6 +76,7 @@ pub(super) struct HashTable<K, V> {
     at_work: Cell<u32>,
     gone: RefCell<Vec<u32>>,
     times_grown: Cell<u32>,
+    unfilled: Unfilled,
 }
 
 /// The next power of two, at least 1.
@@ -104,6 +109,7 @@ impl<K: Object, V: Object> HashTable<K, V> {
             at_work: Cell::default(),
             gone: RefCell::default(),
             times_grown: Cell::default(),
+            unfilled: Unfilled::default(),
         }
     }
 
@@ -156,15 +162,115 @@ impl<K: Object, V: Object> HashTable<K, V> {
         }
     }
 
+    /// An empty table that puts its entries where this one would.
+    pub(super) fn like<W: Object>(&self) -> HashTable<K, W> {
+        HashTable {
+            bins: RefCell::new(vec![NONE; self.bins()]),
+            limit: self.limit.clone(),
+            load_factor: self.load_factor,
+            ..HashTable::new(self.order)
+        }
+    }
+
+    /// An empty table that puts its entries where this one would, which
+    /// waits for them.
+    pub(super) fn start_filling<W: Object>(&self) -> HashTable<K, W> {
+        if self.at_work.get() > 0 {
+            unsupported("a groupingBy into a map that a forEach goes over");
+        }
+        let like = self.like();
+        self.unfilled.start();
+        like
+    }
+
+    /// Takes the entries of `other`, which came from
+    /// [`HashTable::start_filling`], each in its place. `value` gives the new
+    /// values in the order of a walk.
+    pub(super) fn take_all_of<W: Object>(
+        &self,
+        other: &HashTable<K, W>,
+        came: Came,
+        value: &mut dyn FnMut(W) -> Result<V, Throwable>,
+    ) -> Result<(), Throwable> {
+        if self.order != Order::Bins && other.len() > 1 && came != Came::InOrder {
+            stop_for_order();
+        }
+        let all: Vec<u32> = match self.order {
+            Order::Bins => {
+                let bins = other.bins.borrow().clone().into_iter();
+                bins.flat_map(|first| other.list(first)).collect()
+            }
+            _ => other.in_order(),
+        };
+        let mut nodes = Vec::new();
+        nodes.resize_with(other.nodes.borrow().len(), || None);
+        for &at in &all {
+            nodes[at as usize] = Some(Node {
+                hash: other.hash_at(at),
+                next: other.next(at),
+                pair: Pair::new(other.key(at), value(other.value(at))?),
+            });
+        }
+        self.unfilled.end();
+        let shows_the_last =
+            came == Came::InAnyOrder { again: true } && self.may_be_smaller_with(all.len());
+        self.changed();
+        self.nodes.replace(nodes);
+        // What was removed from this one left places that are taken now.
+        self.free.take();
+        self.bins.replace(other.bins.take());
+        self.trees.become_those_of(&other.trees);
+        self.links.replace(other.links.take());
+        self.ends.set(other.ends.get());
+        self.size.set(other.len());
+        self.limit.set(other.limit.get());
+        self.order_varies.set(other.order_varies.get());
+        if came != Came::InOrder {
+            self.came_in_any_order(&all);
+        }
+        if shows_the_last {
+            self.order_varies.set(true);
+        }
+        Ok(())
+    }
+
+    /// Whether the size that this empty table gets with `count` entries of
+    /// `computeIfAbsent` depends on when the last new one comes: the table
+    /// does not grow for that one, but for any call after it.
+    fn may_be_smaller_with(&self, count: usize) -> bool {
+        let table = self.like::<()>();
+        table.make_room();
+        while count as i64 > i64::from(table.limit.get()) + 1 {
+            let limit = table.limit.get();
+            table.grow();
+            if table.limit.get() <= limit {
+                // It grows for one call after the other.
+                return true;
+            }
+        }
+        count as i64 > i64::from(table.limit.get())
+    }
+
+    /// The entries in the order in which they came or were used.
+    fn in_order(&self) -> Vec<u32> {
+        let links = self.links.borrow();
+        let next = |at: &u32| Some(links[*at as usize][1]).filter(|at| *at != NONE);
+        let first = Some(self.ends.get()[0]).filter(|at| *at != NONE);
+        std::iter::successors(first, next).collect()
+    }
+
     pub(super) fn len(&self) -> usize {
+        self.unfilled.check();
         self.size.get()
     }
 
     pub(super) fn changes(&self) -> u32 {
+        self.unfilled.check();
         self.changes.get()
     }
 
     fn changed(&self) {
+        self.unfilled.check();
         self.changes.set(self.changes.get().wrapping_add(1));
     }
 
@@ -201,6 +307,7 @@ impl<K: Object, V: Object> HashTable<K, V> {
 
     /// How many bins there are.
     pub(super) fn bins(&self) -> usize {
+        self.unfilled.check();
         self.bins.borrow().len()
     }
 
@@ -325,7 +432,7 @@ impl<K: Object, V: Object> HashTable<K, V> {
 
     /// Adds a key that is not in the map as `computeIfAbsent`, `compute` and
     /// `merge` do: at the front of the bin.
-    pub(super) fn add_computed(&self, (hash, varies): (i32, bool), key: K, value: V) {
+    pub(super) fn add_computed(&self, (hash, varies): (i32, bool), key: K, value: V) -> u32 {
         if varies {
             self.order_varies.set(true);
         }
@@ -342,6 +449,7 @@ impl<K: Object, V: Object> HashTable<K, V> {
             }
         }
         self.size.set(self.len() + 1);
+        new
     }
 
     /// Takes the entry at `at` out. `tidy` is for `remove(key)`: an
@@ -507,12 +615,17 @@ impl<K: Object, V: Object> HashTable<K, V> {
         self.order == Order::Bins && self.order_varies.get() && self.len() > 1
     }
 
-    /// The first entry. Where the order changes from run to run, the program
-    /// stops.
-    fn first(&self) -> u32 {
+    fn stop_when_varying(&self) {
         if self.varies() {
             unsupported("the order of this HashMap or HashSet, which changes from run to run,");
         }
+    }
+
+    /// The first entry. Where the order changes from run to run, the program
+    /// stops.
+    fn first(&self) -> u32 {
+        self.unfilled.check();
+        self.stop_when_varying();
         match self.order {
             Order::Bins => self.first_from(&Cell::new(0)),
             _ => self.ends.get()[0],
@@ -557,26 +670,50 @@ impl<K: Object, V: Object> HashTable<K, V> {
         &self,
         action: &mut dyn FnMut(Rc<Pair<K, V>>) -> Result<(), Throwable>,
     ) -> Result<(), Throwable> {
-        let (changes, grown, first) = (self.changes(), self.times_grown.get(), self.first());
+        let changes = self.changes();
+        self.follow(action)?;
+        self.check(changes)
+    }
+
+    /// The same for `containsValue`, which never looks for changes.
+    pub(super) fn follow<E>(
+        &self,
+        action: &mut dyn FnMut(Rc<Pair<K, V>>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let first = self.first();
+        if self.order == Order::Bins {
+            return self.follow_bins(self.bins(), action);
+        }
         let _work = AtWork::start(self);
-        if self.order != Order::Bins {
-            let mut at = first;
+        let mut at = first;
+        while at != NONE {
+            action(self.pair(at))?;
+            at = self.links.borrow()[at as usize][1];
+        }
+        Ok(())
+    }
+
+    fn follow_bins<E>(
+        &self,
+        bins: usize,
+        action: &mut dyn FnMut(Rc<Pair<K, V>>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let grown = self.times_grown.get();
+        let _work = AtWork::start(self);
+        for bin in 0..bins {
+            if self.times_grown.get() != grown {
+                break;
+            }
+            let mut at = self.first_of(bin);
             while at != NONE {
                 action(self.pair(at))?;
-                at = self.links.borrow()[at as usize][1];
-            }
-        } else if first != NONE {
-            for bin in 0..self.bins() {
-                if self.times_grown.get() != grown {
-                    break;
-                }
-                let mut at = self.first_of(bin);
-                while at != NONE {
-                    action(self.pair(at))?;
-                    at = self.next(at);
-                }
+                at = self.next(at);
             }
         }
+        Ok(())
+    }
+
+    fn check(&self, changes: u32) -> Result<(), Throwable> {
         match self.changes() == changes {
             true => Ok(()),
             false => Err(concurrent_modification()),
@@ -614,6 +751,96 @@ impl<K: Object, V: Object> Drop for AtWork<'_, K, V> {
     }
 }
 
+/// A stream over the bins of a table.
+pub(super) struct Streamed<K: Object, V: Object> {
+    table: Rc<HashTable<K, V>>,
+    left: Option<Left<K, V>>,
+    any_order: bool,
+}
+
+/// What is left of a table since a stream looked at it first.
+struct Left<K, V> {
+    size: usize,
+    changes: u32,
+    /// The next entry of a bin, and the first bin after it.
+    next: Option<(u32, Rc<Pair<K, V>>)>,
+    bin: usize,
+    bins: usize,
+}
+
+impl<K: Object, V: Object> Streamed<K, V> {
+    pub(super) fn new(table: Rc<HashTable<K, V>>) -> Streamed<K, V> {
+        Streamed {
+            table,
+            left: None,
+            any_order: false,
+        }
+    }
+
+    fn left(&mut self) -> &mut Left<K, V> {
+        let table = &self.table;
+        self.left.get_or_insert_with(|| Left {
+            size: table.len(),
+            changes: table.changes(),
+            next: None,
+            bin: 0,
+            bins: table.bins(),
+        })
+    }
+
+    fn check_order(&self) {
+        if !self.any_order {
+            self.table.stop_when_varying();
+        }
+    }
+}
+
+impl<K: Object, V: Object> Source<Rc<Pair<K, V>>> for Streamed<K, V> {
+    /// Not known any more once the map has another size than at first.
+    fn size(&mut self) -> Option<i64> {
+        let size = self.left().size;
+        (size == self.table.len()).then_some(size as i64)
+    }
+
+    fn all(&mut self, to: &mut Action<'_, Rc<Pair<K, V>>>) -> Result<(), Throwable> {
+        self.check_order();
+        let Left { changes, bins, .. } = *self.left();
+        match bins {
+            0 => Ok(()),
+            _ => {
+                self.table.follow_bins(bins, to)?;
+                self.table.check(changes)
+            }
+        }
+    }
+
+    fn one(&mut self, to: &mut Action<'_, Rc<Pair<K, V>>>) -> Result<bool, Throwable> {
+        self.check_order();
+        let table = self.table.clone();
+        let entry = |at| (at != NONE).then(|| (at, table.pair(at)));
+        let left = self.left();
+        while left.next.is_none() && left.bin < left.bins {
+            left.bin += 1;
+            left.next = entry(table.first_of(left.bin - 1));
+        }
+        let Some((at, pair)) = left.next.take() else {
+            return Ok(false);
+        };
+        let changes = left.changes;
+        if table.changes() == changes {
+            left.next = entry(table.next(at));
+        }
+        to(pair)?;
+        table.check(changes)?;
+        Ok(true)
+    }
+
+    fn in_any_order(&mut self, varied: &Varied) {
+        self.any_order = true;
+        varied.set(varied.get() || self.table.varies());
+    }
+}
+
 /// The iterator over a table: it finds out at `next()` when the map was
 /// changed by other means. As in the JDK `hasNext()` does not, so removing
 /// the last entry but one in a loop goes unnoticed.
@@ -645,10 +872,7 @@ impl<K: Object, V: Object> Cursor<K, V> {
     }
 
     fn check(&self) -> Result<(), Throwable> {
-        match self.changes.get() == self.table.changes() {
-            true => Ok(()),
-            false => Err(concurrent_modification()),
-        }
+        self.table.check(self.changes.get())
     }
 }
 
