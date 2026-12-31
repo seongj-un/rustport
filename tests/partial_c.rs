@@ -12266,6 +12266,133 @@ fn a_c_pointer_made_anew_every_turn_is_no_walk_to_n() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+const TWOSTEP_H: &str = r#"#ifndef TWOSTEP_H
+#define TWOSTEP_H
+long until_mark(const char *s, int n);
+long until_far_mark(const char *s, int n);
+long while_named(const char *s, int n);
+#endif
+"#;
+
+/// A flag set through a pointer to `const`: one function takes the `const`
+/// off and another stores. `skip` takes it off too, and nothing stores by
+/// what it returns.
+const TWOSTEP_C: &str = r#"#include "twostep.h"
+
+static int *unlocked(const int *p)
+{
+    return (int *)p;
+}
+
+static void mark(const int *flag)
+{
+    *unlocked(flag) = 1;
+}
+
+static int *again(const int *p)
+{
+    return unlocked(p);
+}
+
+static void put(int *to)
+{
+    *to = 1;
+}
+
+static void far_mark(const int *flag)
+{
+    put(again(flag));
+}
+
+static char *skip(const char *s)
+{
+    while (*s == ' ')
+        s++;
+    return (char *)s;
+}
+
+static int initial(const char *s)
+{
+    return skip(s)[0];
+}
+
+long until_mark(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                mark(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long until_far_mark(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                far_mark(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long while_named(const char *s, int n)
+{
+    char name[4] = " b";
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (name[0] == ' ')
+            k += s[i] == initial(name);
+    return k;
+}
+"#;
+
+const TWOSTEP_MAIN: &str = r#"#include <stdio.h>
+#include "twostep.h"
+
+int main(void)
+{
+    printf("%ld %ld %ld\n", until_mark("ab", 9), until_far_mark("ab", 9), while_named("abb", 3));
+    return 0;
+}
+"#;
+
+/// Issue #316: a function that stores by what another one took the `const`
+/// off changes what it is handed (`main` hands three bytes and says nine: C
+/// stops at the NUL). Before the fix the first two were candidates. Taking a
+/// `const` off alone changes nothing.
+#[test]
+fn a_c_const_taken_off_by_another_function_is_still_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "twostep",
+        &[
+            ("twostep.h", TWOSTEP_H),
+            ("twostep.c", TWOSTEP_C),
+            ("main.c", TWOSTEP_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "twostep.c",
+        &[
+            ("until_mark", "매개변수 n을"),
+            ("until_far_mark", "매개변수 n을"),
+        ],
+        &["while_named"],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every

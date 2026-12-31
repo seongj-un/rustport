@@ -101,7 +101,9 @@ pub type Defined = BTreeMap<String, Vec<(String, bool)>>;
 pub struct Project {
     pub defined: Defined,
     /// Those that may store to what they are handed a pointer to `const`
-    /// to.
+    /// to: one that stores and takes a `const` off, itself or by a function
+    /// it hands such a pointer to (`*unlocked(flag) = 1`), and those that
+    /// hand one to it.
     unconst: BTreeSet<String>,
     /// Those that may give an address back as a number.
     numbers: BTreeSet<String>,
@@ -114,10 +116,12 @@ pub struct Project {
 
 impl Project {
     pub fn new(defined: Defined, hands: &BTreeMap<String, Hands>) -> Self {
+        let drops = callers(hands, |_, h| h.drops, |h| &h.lends);
+        let unconst = |f: &str, h: &Hands| h.stores && drops.contains(f);
         Self {
             defined,
-            unconst: callers(hands, |h| h.drops && h.stores, |h| &h.lends),
-            numbers: callers(hands, |h| h.numbers, |h| &h.calls),
+            unconst: callers(hands, unconst, |h| &h.lends),
+            numbers: callers(hands, |_, h| h.numbers, |h| &h.calls),
             hides: hands.values().any(|h| h.numbers || h.recasts),
         }
     }
@@ -138,7 +142,7 @@ impl Project {
 /// (`calls`). One walk from callee to caller.
 fn callers(
     hands: &BTreeMap<String, Hands>,
-    first: impl Fn(&Hands) -> bool,
+    first: impl Fn(&str, &Hands) -> bool,
     calls: impl Fn(&Hands) -> &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut called_by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -148,7 +152,7 @@ fn callers(
         }
     }
     let mut queue: Vec<&str> = Vec::new();
-    queue.extend(hands.iter().filter(|(_, h)| first(h)).map(|(f, _)| &**f));
+    queue.extend(hands.iter().filter(|(f, h)| first(f, h)).map(|(f, _)| &**f));
     // A call that names no function may be of any of them.
     let unnamed = if queue.is_empty() {
         Vec::new()
