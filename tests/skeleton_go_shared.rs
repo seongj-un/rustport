@@ -1029,7 +1029,8 @@ fn a_literal_in_the_type_of_a_function_is_no_use_of_a_registry() {
 /// Issue #231: to put a pointer to a registry in another place is no use of
 /// the registry. Something that goes through one is, for the value may be
 /// the one a method runs on. A tree of commands, for which Go prints
-/// `hello you [a]`, stopped at its `Add`.
+/// `hello you [a]`, stopped at its `Add`. It is the same for the fields of a
+/// type with a name (`type List []*Command`), which were not looked into.
 #[test]
 fn a_pointer_that_is_only_put_somewhere_is_no_use_of_a_registry() {
     const TREE: &str = "package main
@@ -1164,11 +1165,46 @@ func (c *Command) M(s *Command) ";
             "{ c.tick(); f := func() (p *Command) { p = c.parent; return }; f().runs++ }",
         ),
     ];
+    let named = TREE
+        .replace("subs    []*Command", "subs    List")
+        .replace("by      map[string]*Command", "by      Set")
+        .replace("parent  *Command", "parent  Up")
+        .replace(
+            "type undo ",
+            "type List []*Command\ntype Set map[string]*Command\ntype Up *Command\n\ntype undo ",
+        );
     for (stops, method) in cases {
-        let found = in_place_stops(&format!("{TREE}{method}\n"));
-        let want = usize::from(stops);
-        assert_eq!(found.len(), want, "{method}: {found:?}");
-        assert!(found.iter().all(|l| l.contains(") M(")), "{found:?}");
+        for tree in [TREE, &named] {
+            // An `any` with an `Up` in it has no `*Command`.
+            let method = match tree == TREE {
+                true => method.to_string(),
+                false => method.replace("p.(*Command).runs", "p.(Up).runs"),
+            };
+            let found = in_place_stops(&format!("{tree}{method}\n"));
+            let want = usize::from(stops);
+            assert_eq!(found.len(), want, "{method}: {found:?}");
+            assert!(found.iter().all(|l| l.contains(") M(")), "{found:?}");
+        }
+    }
+    // An array, a method of the named type, which is given the pointers
+    // whatever it does with them, and one name in another.
+    for (stops, fields, method) in [
+        (true, "two Pair", "{ c.tick(); c.two[0].runs++ }"),
+        (false, "two Pair", "{ c.runs++; c.two[0] = s }"),
+        (true, "kids List", "{ c.tick(); c.kids.each() }"),
+        (true, "kids List", "{ c.tick(); c.runs += c.kids.size() }"),
+        (false, "kids List", "{ c.tick(); c.runs += len(c.kids) }"),
+        (true, "all Lists", "{ c.tick(); show(c.all[0][0]) }"),
+        (
+            false,
+            "all Lists",
+            "{ c.tick(); c.all = append(c.all, List{s}) }",
+        ),
+    ] {
+        let text = TREE.replace("runs    int\n", &format!("runs    int\n\t{fields}\n"));
+        let types = "type List []*Command\ntype Lists []List\ntype Pair [2]*Command\n\nfunc (l List) each() {\n\tfor _, c := range l {\n\t\tshow(c)\n\t}\n}\nfunc (l List) size() int { return len(l) }\n";
+        let found = in_place_stops(&format!("{text}{method}\n\n{types}"));
+        assert_eq!(found.len(), usize::from(stops), "{method}: {found:?}");
     }
 }
 

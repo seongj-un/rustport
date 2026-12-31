@@ -352,7 +352,9 @@ func (a *again) check(name *types.TypeName, methods []*types.Func) {
 		if named, ok := t.(*types.Named); ok {
 			got.placed = around[named.Obj()]
 			got.outer = got.placed && named.Obj() != name
-			return got
+			if namesParts(t) {
+				return got
+			}
 		}
 		for _, inner := range partsOf(t) {
 			in := has(inner)
