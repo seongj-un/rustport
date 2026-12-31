@@ -9913,6 +9913,41 @@ console.log(logger.size(), pass(strict), n);
     assert_eq!(in_order, ["shared", "logger"]);
 }
 
+/// Issue #302: an object is one of the interface's too where no value of the
+/// interface's type is written.
+#[test]
+fn classes_are_known_where_no_place_names_the_interface() {
+    for code in [
+        "Object.assign(all, { m: new Memory(\"m\") });",
+        "class Deps { sink?: Sink; constructor() { Object.assign(this, { sink: new Memory(\"m\") }); } }\nnew Deps();",
+        "function size<T extends Sink>(s: T | undefined): number { return s ? s.size() : 0; }\nsize(new Memory(\"m\"));",
+        "function first<T extends Sink>(all: T[]): number { return all[0]!.size(); }\nfirst([new Memory(\"m\")]);",
+        "function first<T extends Sink>(...all: T[]): number { return all[0]!.size(); }\nfirst(...[new Memory(\"m\")]);",
+        "const size = <T extends Sink>(s: T): number => s.size();\n[new Memory(\"m\")].map(size);",
+        "class Group<T extends Sink> { all: T[] = []; add(s: T): void { this.all.push(s); } }\nnew Group<Memory>().add(new Memory(\"m\"));",
+        "function size<T extends Sink>(this: void, s: T): number { return s.size(); }\nsize(new Memory(\"m\"));",
+        "function size<T extends Sink & { lines: string[] }>(s: T): number { return s.lines.length; }\nsize(new Memory(\"m\"));",
+        "function first<T extends Sink>(...all: T[][]): number { return all.length; }\nconst loose: any = [];\nfirst(...loose, [new Memory(\"m\")]);",
+    ] {
+        let program = read_main(&format!(
+            "{SINKS}const all: Record<string, Sink> = {{ s: new Strict() }};\n{code}\n"
+        ));
+        let objects = interface(&program, "Sink").objects.clone().expect(code);
+        let classes: Vec<&str> = objects.classes.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(classes, ["Strict", "Memory"], "{code}");
+        assert_eq!(objects.refused, None, "{code}");
+    }
+    // What is changed through the type parameter is changed through the trait.
+    let program = read_main(&format!(
+        "{SINKS}function rename<T extends Sink>(s: T): void {{ s.name = \"b\"; }}\nrename(new Memory(\"m\"));\n"
+    ));
+    let objects = interface(&program, "Sink").objects.clone().unwrap();
+    assert_eq!(
+        (objects.changed, objects.refused),
+        (vec!["name".into()], None)
+    );
+}
+
 /// Issue #157: `&mut dyn Sink` borrows the object for the whole call. A
 /// function that runs other code of the program, which may reach the same
 /// object, takes an `Rc` instead; where one of its calls has no more than a
@@ -10177,6 +10212,19 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             "class Report { constructor(private sink: Sink) {} toJSON() { return { n: this.sink.size() }; } }\nconsole.log(JSON.stringify(new Report(new Memory(\"m\"))));",
             None,
         ),
+        // A function of the program may read all of it whatever its name is.
+        (
+            "function isArray(x: any): boolean { return JSON.stringify(x).length > 9; }\nconst all: Sink[] = [new Memory(\"m\")];\nconsole.log(isArray(all));",
+            Some((3, USE)),
+        ),
+        (
+            "function stringify(x: any): string { return Object.keys(x).join(); }\nclass Report { constructor(private sink: Sink) {} toJSON() { return { n: this.sink.size() }; } }\nconsole.log(stringify(new Report(new Memory(\"m\"))));",
+            Some((3, USE)),
+        ),
+        (
+            "const { isArray } = Array;\nconst all: Sink[] = [new Memory(\"m\")];\nconsole.log(isArray(all), Object.prototype.hasOwnProperty.call(all, \"0\"));",
+            None,
+        ),
         // Given on by a spread or to a callback.
         (
             "const all = [new Memory(\"a\")];\nconst sinks: Sink[] = [...all, new Strict()]; sinks.pop();",
@@ -10213,6 +10261,75 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
         ),
         (
             "const all: Sink[] = [new Memory(\"m\")];\nfunction present<T>(x: T | null | undefined): x is T { return x != null; }\nall.map((s) => (s.size() > 0 ? s : undefined)).filter(present).forEach(lend);",
+            None,
+        ),
+        // `T | Sink` takes any object too, and gives one that is no `Sink`
+        // a second type.
+        (
+            "const all = [new Memory(\"a\")];\nconst count = <T>(x: T | Sink): number => 1;\nconsole.log(all.map(count));",
+            Some((3, OTHER)),
+        ),
+        (
+            "const all = [[new Memory(\"a\")]];\nconst count = <T>(x: T | Sink[]): number => 1;\nconsole.log(all.map(count));",
+            Some((3, OTHER)),
+        ),
+        (
+            "const all = [new Memory(\"a\")];\nfunction more<T>(x: T): (T | Sink)[] { return [...all, x]; }\nmore(1);",
+            Some((2, OTHER)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"a\")];\nconst count = <T>(x: T | Sink): number => 1;\nconst groups = <T>(x: T | Sink[]): number => 1;\nconst same = <T>(x: T | string): T | string => x;\nconsole.log(all.map(count), [all].map(groups), [1].map(count), [[1]].map(groups), [new Memory(\"b\")].map(same));",
+            None,
+        ),
+        // A function that gives a promise on gives what was waited for.
+        (
+            "async function open() { return new Memory(\"m\"); }\nasync function strict() { return new Strict(); }\nfunction pass(b: boolean): Promise<Sink> { return b ? open() : strict(); }\nasync function main() { lend(await pass(true)); }\nmain();",
+            None,
+        ),
+        (
+            "const m = new Memory(\"m\");\nasync function open() { return m; }\nfunction pass(): Promise<Sink> { return open(); }\nasync function main() { lend(await pass()); m.write(\"a\"); }\nmain();",
+            Some((3, AGAIN)),
+        ),
+        (
+            "async function open(): Promise<Sink> { return new Memory(\"m\"); }\nfunction pass(): Promise<any> { return open(); }\nasync function main() { await pass(); }\nmain();",
+            Some((2, USE)),
+        ),
+        // Put in by `Object.assign`.
+        (
+            "const all: Record<string, Sink> = {};\nconst m = new Memory(\"m\");\nObject.assign(all, { m });\nm.write(\"a\");",
+            Some((3, AGAIN)),
+        ),
+        (
+            "const all: Record<string, Sink> = { s: new Strict() };\nconst more = { m: new Memory(\"m\") };\nObject.assign(all, more);",
+            Some((3, OTHER)),
+        ),
+        (
+            "const all: Record<string, Sink> = { s: new Strict() };\nconst more: Record<string, Memory> = { m: new Memory(\"m\") };\nObject.assign(all, { ...more });",
+            Some((3, OTHER)),
+        ),
+        (
+            "const all: Record<string, Sink> = { s: new Strict() };\nObject.assign(all, { m: new Memory(\"m\") }, all, { n: all[\"m\"] });\nconsole.log(Object.assign({ n: 1 }, { n: 2 }).n);",
+            None,
+        ),
+        // By a type argument, and for `T extends Sink`.
+        (
+            "const all = [new Memory(\"a\")];\nconst same = <T>(x: T): T => x;\nconsole.log(all.map<Sink>(same).length);",
+            Some((3, OTHER)),
+        ),
+        (
+            "const make = (n: number): Memory => new Memory(String(n));\nconsole.log([1].map<Sink>(make).length);",
+            Some((2, OTHER)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"a\")];\nconst same = <T>(x: T): T => x;\nconsole.log(all.map<Sink>(same).length, [1].map<Sink>((n) => new Memory(String(n))).length);",
+            None,
+        ),
+        (
+            "function big<T extends Sink>(s: T): number { return s.size(); }\nbig(new Memory(\"m\"));\nbig({ name: \"\", lines: [], write() {}, size: () => 0 });",
+            Some((3, OTHER)),
+        ),
+        (
+            "class Tag { text = \"t\"; }\nfunction big<T extends Sink | Tag | string>(s: T): number { return 1; }\nconst s: Sink = new Memory(\"m\");\nbig(new Tag()); big(\"a\"); big(s); big(s.size() > 0 ? s : \"b\");",
             None,
         ),
         // Classes and interfaces no trait is written for.
@@ -10274,6 +10391,42 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             .map(|u| (u.line, u.construct.clone()));
         let listed: Vec<_> = listed.filter(|(_, c)| c.starts_with("object of")).collect();
         assert_eq!(listed, Vec::from_iter(construct), "{code}");
+    }
+}
+
+/// Issue #302: a reason names a member as the source does and shows only the
+/// beginning of a long name. JSON with half a character in it is refused as
+/// a whole, so such a name is in no reason and no list of properties.
+#[test]
+fn reasons_name_members_as_the_source_does() {
+    let long = "long".repeat(50);
+    let cut = &long[..120];
+    for (code, why) in [
+        (
+            "interface Bag extends Iterable<string> { size(): number }\nclass Items { *[Symbol.iterator]() { yield \"a\"; } size() { return 1; } }".to_string(),
+            "[Symbol.iterator]() that is no method of Items, main.ts:3".to_string(),
+        ),
+        (
+            format!("interface Bag {{ {long}(): number }}\nclass Items {{ {long} = () => 1; }}"),
+            format!("{cut}() that is no method of Items, main.ts:3"),
+        ),
+        (
+            "interface Bag { \"\\ud800\"(): number }\nclass Items { \"\\ud800\"() { return 1; } }".to_string(),
+            "a member name with half a character, main.ts:1".to_string(),
+        ),
+        (
+            "interface Bag { \"\\ud800\": string[]; size(): number }\nclass Items { \"\\ud800\" = [\"a\"]; size() { return 1; } }".to_string(),
+            "a member name with half a character, main.ts:1".to_string(),
+        ),
+    ] {
+        let more = match code.contains("string[]") {
+            true => "const { \"\\ud800\": rows } = bag;\nrows.push(\"b\");\n",
+            false => "",
+        };
+        let program = read_main(&format!("{code}\nconst bag: Bag = new Items();\n{more}"));
+        let objects = interface(&program, "Bag").objects.clone().expect(&code);
+        assert_eq!(objects.refused, Some(why), "{code}");
+        assert_eq!(objects.changed, Vec::<String>::new(), "{code}");
     }
 }
 
@@ -10514,6 +10667,31 @@ console.log(first.value);
             "interface Nest<T> { value: T; deeper?: Nest<Nest<T>> }
 const first: Nest<Sink> = { value: new Memory(\"m\") };
 first.value.write(\"a\");
+",
+            true,
+        ),
+        // Without a declaration of its own: a tuple, a union, what a
+        // condition gives.
+        (
+            "type Nest<T> = [T, Nest<[T]>?];
+const first: Nest<Sink> = [new Memory(\"m\")];
+first[0].write(\"a\");
+",
+            true,
+        ),
+        (
+            "type Nest<T> = T | Nest<T[]>[];
+const first: Nest<number> = 1;
+const sink: Sink = new Memory(\"m\");
+sink.write(String(first));
+",
+            true,
+        ),
+        (
+            "type Nest<T> = T extends string ? never : [T, Nest<[T]>?];
+const first: Nest<number> = [1];
+const sink: Sink = new Memory(\"m\");
+sink.write(String(first[0]));
 ",
             true,
         ),
