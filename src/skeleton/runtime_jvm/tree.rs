@@ -41,10 +41,10 @@ enum Place {
     Below(u32, usize),
 }
 
-/// Whether two maps have the same comparator, or none.
+/// Whether two maps have equal comparators, or none.
 fn same_order<K: Object>(a: &Option<Comparator<K>>, b: &Option<Comparator<K>>) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => a.same(b),
+        (Some(a), Some(b)) => a.equals(b),
         _ => a.is_none() && b.is_none(),
     }
 }

@@ -137,6 +137,7 @@ impl<K: Object, V: Object, T: Object> CollectionOps<T> for MapView<K, V, T> {
     }
 
     fn to_vec(self: Rc<Self>) -> Vec<T> {
+        self.map.size();
         let pairs = self.map.clone().walk().into_iter();
         pairs.map(|pair| (self.in_array)(&self.map, pair)).collect()
     }

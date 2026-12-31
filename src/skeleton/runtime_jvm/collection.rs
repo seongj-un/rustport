@@ -107,7 +107,10 @@ pub(super) trait CollectionOps<T: Object>: 'static {
         (Box::new(ByIterator::new(OfCollection(self))), facts)
     }
 
+    /// `toArray`, which asks for the size first: that of a part of a tree
+    /// asks its comparator.
     fn to_vec(self: Rc<Self>) -> Vec<T> {
+        self.size();
         self.iterator().into_iter().collect()
     }
 
@@ -536,7 +539,7 @@ pub(super) fn equal<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
     }
     match (a.0.sort_of(), b.0.sort_of()) {
         (Sort::List, Sort::List) => equal_lists(a, b),
-        (Sort::Set, Sort::Set) if a.size() != b.size() => false,
+        (Sort::Set, Sort::Set) if b.size() != a.size() => false,
         (Sort::Set, Sort::Set) if a.0.equals_all() => holds(|| a.contains_all(b)),
         (Sort::Set, Sort::Set) => a.contains_all(b),
         _ => false,

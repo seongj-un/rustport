@@ -2,7 +2,7 @@
 //! collections that hold themselves. Every text is what JDK 25 prints for
 //! the same calls.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::super::jvm;
@@ -484,4 +484,111 @@ fn a_map_in_the_order_of_use_is_not_used_in_no_order() {
     came.put(2, 2);
     let both = Set::of([1, 2]).stream().map(get(&came));
     assert_eq!(both.collect(&collectors::to_set()).or_throw().size(), 2);
+}
+
+/// What the comparator of a tree is asked, where the program looks at parts
+/// of the tree whose size is not known.
+#[test]
+fn a_part_of_a_tree_asks_its_comparator_as_often_as_in_the_jdk() {
+    let asked = Rc::new(RefCell::new(String::new()));
+    let log = asked.clone();
+    let by = Comparator::new(move |a: i32, b: i32| {
+        log.borrow_mut().push_str(&format!("{a}:{b} "));
+        Ok(a - b)
+    });
+    let (s, m) = (TreeSet::with_comparator(&by), TreeMap::with_comparator(&by));
+    for i in [1, 3, 5, 7, 9] {
+        s.add(i);
+        m.put(i, -i);
+    }
+    let part = s.sub_set(&3, &8).or_throw();
+    let (down, none) = (
+        part.descending_set(),
+        s.sub_set_between(&5, false, &6, false),
+    );
+    let (none, map) = (none.or_throw(), m.sub_map(&3, &8).or_throw());
+    let down_map = map.descending_map();
+    let hashed = |x: &[i32]| HashSet::from(&List::of(x.iter().copied()));
+    let (up, back) = ("3:3 3:8 8:3 8:7 8:9 ", "8:3 8:7 8:9 7:3 3:3 3:1 ");
+    let (first, nothing) = ("3:3 3:8 3:8 ", "5:3 5:7 5:5 7:6 6:3 6:7 6:5 ");
+    let keys = "7:3 7:8 7:3 7:7 5:3 5:8 5:3 5:7 5:5 3:3 3:8 3:3 ";
+    let puts = "3:3 3:8 3:3 5:3 5:8 5:3 5:7 5:5 ";
+    let steps: [(&[&str], &dyn Fn()); 19] = [
+        (&[up, up], &|| _ = ArrayList::from(&part)),
+        (&[first, up, up], &|| _ = List::copy_of(&part)),
+        (&[first, up, up], &|| _ = Set::copy_of(&part)),
+        (&[up, puts], &|| _ = part.add_all(&List::of([3, 5]))),
+        (&[up, &puts[12..]], &|| {
+            _ = part.add_all(&TreeSet::from(&List::of([5])))
+        }),
+        (&[up, up], &|| _ = hashed(&[3, 5, 7]).equals(&part)),
+        (&[up], &|| _ = Set::from(part.clone()).equals(&hashed(&[3]))),
+        (&[back, back], &|| _ = ArrayList::from(&down)),
+        (&[back, back], &|| _ = TreeSet::from(&down)),
+        (&[back, up, back, keys], &|| _ = part.equals(&down)),
+        (&[nothing, nothing], &|| _ = none.to_array()),
+        (&[&nothing[..16]], &|| _ = List::copy_of(&none)),
+        (&[nothing, nothing], &|| {
+            _ = TreeSet::with_comparator(&by).add_all(&none)
+        }),
+        (&[up, up], &|| _ = ArrayList::from(&map.key_set())),
+        (&[up, up], &|| _ = ArrayList::from(&map.values())),
+        (&[up, up], &|| _ = ArrayList::from(&map.entry_set())),
+        (&[first, back, back], &|| _ = Map::copy_of(&down_map)),
+        (&[back], &|| {
+            _ = Map::from(down_map.clone()).equals(&Map::of([(3, 1)]))
+        }),
+        (&[back, back], &|| _ = TreeMap::from(&down_map)),
+    ];
+    for (i, (want, step)) in steps.iter().enumerate() {
+        // A change, so that no size is known.
+        s.add(100);
+        s.remove(&100);
+        m.put(100, 0);
+        m.remove(&100);
+        asked.borrow_mut().clear();
+        step();
+        assert_eq!(*asked.borrow(), want.concat(), "step {i}");
+    }
+}
+
+/// `part.addAll(..)` with a comparator that throws after so many calls.
+#[test]
+fn a_part_of_a_tree_is_filled_until_its_comparator_throws() {
+    let left = Rc::new(Cell::new(-1));
+    let count = left.clone();
+    let by = Comparator::new(move |a: i32, b: i32| {
+        count.set(count.get() - 1);
+        match count.get() {
+            -1 => Err(illegal_state("stop")),
+            _ => Ok(a - b),
+        }
+    });
+    let told = |calls| {
+        left.set(-1);
+        let s = TreeSet::with_comparator(&by);
+        s.add_all(&List::of([1, 3, 5, 7, 9]));
+        let part = s.sub_set(&3, &8).or_throw();
+        left.set(calls);
+        let added = attempt(|| Ok(part.add_all(&List::of([4, 5]))));
+        let rest = left.replace(-1);
+        let added = added.map_or_else(|e| e.get_message().unwrap().to_string(), |x| x.to_string());
+        format!("{added} {rest} {}", s.to_jstring())
+    };
+    let (before, after) = ("[1, 3, 5, 7, 9]", "[1, 3, 4, 5, 7, 9]");
+    assert_eq!(told(9), format!("stop -1 {before}"));
+    assert_eq!(told(10), format!("stop -1 {after}"));
+    assert_eq!(told(14), format!("stop -1 {after}"));
+    assert_eq!(told(15), format!("true 0 {after}"));
+    assert_eq!(told(16), format!("true 1 {after}"));
+}
+
+/// `c.reversed()` makes a new object each time, which equals the other ones.
+#[test]
+fn comparators_that_turn_round_one_comparator_are_equal() {
+    let by = Comparator::new(|a: i32, b: i32| Ok(a - b));
+    let (r, again) = (by.reversed(), by.reversed());
+    assert!(!r.same(&again) && r.equals(&again) && r.hash_code() == again.hash_code());
+    assert!(r.reversed().same(&by) && !r.equals(&by));
+    assert!(!r.equals(&Comparator::new(|a: i32, b: i32| Ok(b - a)).reversed()));
 }

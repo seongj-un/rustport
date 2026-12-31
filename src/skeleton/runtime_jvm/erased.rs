@@ -118,7 +118,7 @@ impl Erased {
         if let (Some(list), Some(other)) = (a.walk(true), b.walk(false)) {
             return equal_walks::<V>(&*list, &*other);
         }
-        if a.size() != b.size() {
+        if b.size() != a.size() {
             return false;
         }
         if a.family() == Family::Entry {

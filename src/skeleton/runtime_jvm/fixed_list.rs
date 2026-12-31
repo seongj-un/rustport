@@ -55,9 +55,11 @@ pub(super) fn of<T: Object>(elements: Vec<T>) -> List<T> {
 
 /// `List.copyOf(c)`.
 pub(super) fn copy_of<T: Object>(c: &Collection<T>) -> List<T> {
-    c.0.clone()
-        .list_of()
-        .unwrap_or_else(|| of(c.0.clone().to_vec()))
+    match c.0.clone().list_of() {
+        Some(list) => list,
+        None if c.is_empty() => of(Vec::new()),
+        None => of(c.0.clone().to_vec()),
+    }
 }
 
 impl<T: Object> FixedList<T> {

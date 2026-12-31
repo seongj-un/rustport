@@ -8,8 +8,9 @@ use super::exceptions::{class_cast, null_pointer_message};
 use super::{JString, Object, OrThrow, Throwable, hash, identity_text, throw};
 
 /// A `Comparator<T>`. What its closures throw is thrown where it is used.
+/// One that `reversed` made knows which one it turns round.
 #[derive(Clone)]
-pub struct Comparator<T>(Rc<Compare<T>>, Order);
+pub struct Comparator<T>(Rc<Compare<T>>, Order, Option<Rc<Compare<T>>>);
 
 type Compare<T> = dyn Fn(&T, &T) -> i32;
 
@@ -57,7 +58,7 @@ impl<T: Object> Comparator<T> {
     }
 
     fn of(compare: impl Fn(&T, &T) -> i32 + 'static) -> Comparator<T> {
-        Comparator(Rc::new(compare), Order::Other)
+        Comparator(Rc::new(compare), Order::Other, None)
     }
 
     /// Whether it is `Comparator.naturalOrder()`.
@@ -109,23 +110,24 @@ impl<T: Object> Comparator<T> {
     /// not `Comparable`, `NullPointerException` for `null`.
     pub fn natural_order() -> Comparator<T> {
         let compare = |a: &T, b: &T| natural(a, b, "\"c1\"");
-        Comparator(Rc::new(compare), Order::Natural)
+        Comparator(Rc::new(compare), Order::Natural, None)
     }
 
     /// `Comparator.reverseOrder()`, `Collections.reverseOrder()`.
     pub fn reverse_order() -> Comparator<T> {
         let compare = |a: &T, b: &T| natural(b, a, "\"c2\"");
-        Comparator(Rc::new(compare), Order::Reverse)
+        Comparator(Rc::new(compare), Order::Reverse, None)
     }
 
     /// `c.reversed()`, `Collections.reverseOrder(c)`.
     pub fn reversed(&self) -> Comparator<T> {
-        match self.1 {
-            Order::Natural => Comparator::reverse_order(),
-            Order::Reverse => Comparator::natural_order(),
-            Order::Other => {
-                let by = self.clone();
-                Comparator::of(move |a, b| by.compare(b, a))
+        match (self.1, &self.2) {
+            (Order::Natural, _) => Comparator::reverse_order(),
+            (Order::Reverse, _) => Comparator::natural_order(),
+            (_, Some(of)) => Comparator(of.clone(), Order::Other, None),
+            _ => {
+                let (of, by) = (Some(self.0.clone()), self.clone());
+                Comparator(Rc::new(move |a, b| by.compare(b, a)), Order::Other, of)
             }
         }
     }
@@ -210,18 +212,24 @@ fn nulls<T: Object>(order: i32, by: &Comparator<T>) -> Comparator<Option<T>> {
     })
 }
 
-/// A comparator equals only itself.
+/// A comparator equals only itself, or another that turns round the same one.
 impl<T: Object> Object for Comparator<T> {
     fn class_name(&self) -> &str {
         "a comparator"
     }
 
     fn equals(&self, other: &Comparator<T>) -> bool {
-        self.same(other)
+        match (&self.2, &other.2) {
+            (Some(a), Some(b)) => std::ptr::addr_eq(Rc::as_ptr(a), Rc::as_ptr(b)),
+            _ => self.same(other),
+        }
     }
 
     fn hash_code(&self) -> i32 {
-        hash::identity(&self.0)
+        match &self.2 {
+            Some(of) => hash::identity(of) ^ i32::MIN,
+            None => hash::identity(&self.0),
+        }
     }
 
     fn to_jstring(&self) -> JString {

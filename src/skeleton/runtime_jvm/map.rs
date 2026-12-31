@@ -657,7 +657,7 @@ impl<K: Object, V: Object> Object for Map<K, V> {
                 None => value.is_null() && other.contains_key(&key),
             }
         };
-        self.size() == other.size() && holds(|| self.any_order().all(is_there))
+        other.size() == self.size() && holds(|| self.any_order().all(is_there))
     }
 
     fn hash_code(&self) -> i32 {

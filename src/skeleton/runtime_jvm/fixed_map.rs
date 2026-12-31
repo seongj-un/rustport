@@ -55,6 +55,11 @@ pub(super) fn map_copy_of<K: Object, V: Object>(map: &Map<K, V>) -> Map<K, V> {
     {
         return map.clone();
     }
+    if map.is_empty() {
+        return map_of_all(Vec::new(), false);
+    }
+    // `toArray` asks for the size.
+    map.size();
     let pairs = map.any_order().map(|pair| (pair.key(), pair.value()));
     map_of_all(pairs.collect(), map.0.varies())
 }
