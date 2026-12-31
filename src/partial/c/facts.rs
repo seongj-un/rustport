@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::frontend_c::build::{Unit, module_of};
 use crate::frontend_c::clang;
-use crate::partial::c::places::{Defined, Hands, Project};
+use crate::partial::c::places::{self, Defined, Hands, Project, Unions};
 use crate::partial::c::uses::{self, OwnBool, Uses};
 use crate::partial::suggest::SafetyCounts;
 
@@ -200,6 +200,10 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
         let made = unit.decls.iter().map(|(_, node)| node);
         let made = made.filter(|node| clang::kind(node) == "TypedefDecl");
         let made = made.map(uses::own_bool).max().unwrap_or_default();
+        let mut unions = Unions::new();
+        for (_, node) in &unit.decls {
+            places::unions(node, &mut unions);
+        }
         for (file, node) in &unit.decls {
             if !is_definition(node) {
                 continue;
@@ -213,7 +217,7 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
                     hands
                         .entry(name.to_string())
                         .or_default()
-                        .read(node, &defined);
+                        .read(node, &defined, &unions);
                 }
                 Entry::Occupied(mut of) if made > of.get().0 => {
                     of.insert((made, at));

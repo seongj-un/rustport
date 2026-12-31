@@ -12393,6 +12393,270 @@ fn a_c_const_taken_off_by_another_function_is_still_off() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+const RECASTS_H: &str = r#"#ifndef RECASTS_H
+#define RECASTS_H
+long by_member(const char *s, int n);
+long by_first_member(const char *s, int n);
+long by_part(const char *s, int n);
+long by_struct(const char *s, int n);
+long by_copy(const char *s, int n);
+long by_number(const char *s, int n);
+long by_copied_number(const char *s, int n);
+long by_nothing(const char *s, int n);
+#endif
+"#;
+
+/// A flag set through a pointer that lost its `const`, or became a number,
+/// without a cast. `by_nothing` hands its name to a function that puts it in
+/// a union with no such member and copies the text.
+const RECASTS_C: &str = r#"#include "recasts.h"
+#include <string.h>
+
+typedef union {
+    const int *in;
+    int *out;
+} both;
+
+union address {
+    int *at;
+    unsigned long n;
+};
+
+struct view {
+    int *to;
+};
+
+static void set_member(const int *flag)
+{
+    both b;
+    b.in = flag;
+    *b.out = 1;
+}
+
+static void set_first(const int *flag)
+{
+    both b = {flag};
+    *b.out = 1;
+}
+
+static void set_part(const int *flag)
+{
+    union {
+        struct {
+            const int *p;
+        } in;
+        struct {
+            int *p;
+        } out;
+    } b;
+    b.in.p = flag;
+    *b.out.p = 1;
+}
+
+static void set_view(struct view v)
+{
+    *v.to = 1;
+}
+
+static void set_struct(const int *flag)
+{
+    struct view v = {(int *)flag};
+    set_view(v);
+}
+
+static void set_copy(const int *flag)
+{
+    int *to;
+    memcpy(&to, &flag, sizeof to);
+    *to = 1;
+}
+
+static unsigned long number_of(int *flag)
+{
+    union address a;
+    a.at = flag;
+    return a.n;
+}
+
+static unsigned long copied_number(int *flag)
+{
+    unsigned long n;
+    memcpy(&n, &flag, sizeof n);
+    return n;
+}
+
+static void set_at(unsigned long at)
+{
+    *(int *)at = 1;
+}
+
+static int letters(const char *text)
+{
+    union {
+        const char *s;
+        int n;
+    } held;
+    char copy[4];
+    held.s = text;
+    memcpy(copy, held.s, 3);
+    return copy[0] + copy[1];
+}
+
+long by_member(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_member(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_first_member(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_first(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_part(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_part(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_struct(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_struct(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_copy(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_copy(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_number(const char *s, int n)
+{
+    int done = 0;
+    unsigned long at = number_of(&done);
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_at(at);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_copied_number(const char *s, int n)
+{
+    int done = 0;
+    unsigned long at = copied_number(&done);
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_at(at);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_nothing(const char *s, int n)
+{
+    const char name[4] = "ab";
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (name[0] == 'a')
+            k += s[i] + letters(name);
+    return k;
+}
+"#;
+
+const RECASTS_MAIN: &str = r#"#include <stdio.h>
+#include "recasts.h"
+
+int main(void)
+{
+    printf("%ld %ld %ld %ld\n", by_member("ab", 9), by_first_member("ab", 9), by_part("ab", 9), by_struct("ab", 9));
+    printf("%ld %ld %ld %ld\n", by_copy("ab", 9), by_number("ab", 9), by_copied_number("ab", 9), by_nothing("ab", 2));
+    return 0;
+}
+"#;
+
+/// Issue #316: a `const` comes off, and an address becomes a number, also by
+/// a union, by a copy of the pointer's bytes and by a struct handed on
+/// whole (`main` hands three bytes and says nine: C stops at the NUL).
+/// Before the fix all seven were candidates.
+#[test]
+fn a_c_const_lost_without_a_cast_ends_the_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "recasts",
+        &[
+            ("recasts.h", RECASTS_H),
+            ("recasts.c", RECASTS_C),
+            ("main.c", RECASTS_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "recasts.c",
+        &[
+            ("by_member", "매개변수 n을"),
+            ("by_first_member", "매개변수 n을"),
+            ("by_part", "매개변수 n을"),
+            ("by_struct", "매개변수 n을"),
+            ("by_copy", "매개변수 n을"),
+            ("by_number", "매개변수 n을"),
+            ("by_copied_number", "매개변수 n을"),
+        ],
+        &["by_nothing"],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every
