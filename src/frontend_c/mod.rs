@@ -96,10 +96,108 @@ pub const SIGNED_CHAR: &str = "-fsigned-char";
 pub struct Flags {
     /// [`SIGNED_CHAR`], then `-std=c11`, `-DNAME=1`, `-UNAME`, `-I<folder in
     /// src>` as clang gets them (run in `src`, so `-I` paths are relative to
-    /// it).
+    /// it). One the command hands on keeps its `-Xpreprocessor` or `-Xclang`.
     pub args: Vec<String>,
     /// The `.c` files, relative to `src`, in build order.
     pub files: Vec<String>,
+}
+
+/// GNU's long names of flags [`flags`] looks for, which gcc and clang take
+/// with the value after a `=` or in the next word.
+const LONG_FLAGS: &[(&str, &str)] = &[
+    ("--define-macro", "-D"),
+    ("--undefine-macro", "-U"),
+    ("--include-directory", "-I"),
+    ("--std", "-std="),
+    ("--include", "-include"),
+    ("--imacros", "-imacros"),
+    ("--include-directory-after", "-idirafter"),
+];
+
+/// A flag or a file of a build command.
+struct Word {
+    /// By its short name, with its value: `-DNAME=1`.
+    flag: String,
+    /// As the command has it, for a message.
+    written: String,
+    /// `-Xpreprocessor` or `-Xclang` for one handed on to the compiler
+    /// proper. The compiler puts it in an order of its own (`-Wp,-DN=2 -UN`
+    /// defines `N`, `-std=c11 -Wp,-std=c89` is C11), so the tools get it the
+    /// same way.
+    through: Option<&'static str>,
+}
+
+/// The words of a build command after the compiler, without `-o` and its
+/// file.
+fn words(build: &[String]) -> Result<Vec<Word>, Error> {
+    let no_value = |word: &str| Error::usage(format!("build 명령의 {word} 뒤에 값이 없습니다"));
+    let (mut own, mut preprocessor, mut clang) = (Vec::new(), Vec::new(), Vec::new());
+    let mut rest = build.iter().skip(1);
+    while let Some(word) = rest.next() {
+        if let Some(handed_on) = word.strip_prefix("-Wp,") {
+            let list: Vec<&str> = handed_on.split(',').collect();
+            // clang makes `-MD -MF FILE` of it and leaves the rest out.
+            let read = |w: &&str| {
+                ["-D", "-U", "-I", "-std", "--"]
+                    .iter()
+                    .any(|f| w.starts_with(f))
+            };
+            if matches!(list[0], "-MD" | "-MMD") && list.iter().skip(2).any(read) {
+                return Err(Error::usage(format!(
+                    "build 명령의 {word} 플래그는 gcc와 clang이 다르게 읽습니다. {} 뒤의 플래그를 따로 적으세요(docs/convert-c.md)",
+                    list[0]
+                )));
+            }
+            preprocessor.extend(list.into_iter().map(|w| (w, word.clone())));
+        } else if word == "-Xpreprocessor" || word == "-Xclang" {
+            let next = rest.next().ok_or_else(|| no_value(word))?;
+            let list = match word.as_str() {
+                "-Xclang" => &mut clang,
+                _ => &mut preprocessor,
+            };
+            list.push((next.as_str(), format!("{word} {next}")));
+        } else {
+            own.push((word.as_str(), word.clone()));
+        }
+    }
+    let mut out = Vec::new();
+    for (through, list) in [
+        (None, own),
+        (Some("-Xpreprocessor"), preprocessor),
+        (Some("-Xclang"), clang),
+    ] {
+        let mut list = list.into_iter();
+        while let Some((word, mut written)) = list.next() {
+            if word == "-o" {
+                list.next();
+                continue;
+            }
+            let long = LONG_FLAGS.iter().find_map(|(long, short)| {
+                let value = word.strip_prefix(long)?;
+                (value.is_empty() || value.starts_with('='))
+                    .then(|| (*short, value.strip_prefix('=')))
+            });
+            let two_words = matches!(word, "-D" | "-U" | "-I").then_some((word, None));
+            let flag = match long.or(two_words) {
+                None => word.to_string(),
+                Some((flag, Some(value))) => format!("{flag}{value}"),
+                Some((flag, None)) => {
+                    let (value, next) = list.next().ok_or_else(|| no_value(&written))?;
+                    // Both are in one `-Wp,-D,NAME`.
+                    if next != written {
+                        written = format!("{written} {next}");
+                    }
+                    format!("{flag}{value}")
+                }
+            };
+            out.push(Word {
+                flag,
+                written,
+                through,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// The flags and files of a `[original] build` command (`cc -std=c11 -O2
@@ -107,9 +205,11 @@ pub struct Flags {
 /// folders inside `src` are kept, the `.c` files under `{src}/` are the
 /// files; warnings, optimization, `-o` and link flags do not change the
 /// syntax tree and are left out, and a flag that takes the sign of `char`
-/// away is refused, as is a response file (`@flags.txt`), whose flags are
-/// not in the command. Without a build command every `.c` file in `src` is
-/// read with `-std=c11`.
+/// away is refused, as is a response file (`@flags.txt`) or a configuration
+/// file (`--config=flags.cfg`), whose flags are not in the command. All that
+/// holds for a flag by its long name ([`LONG_FLAGS`]) and for one handed on
+/// (`-Wp,-DNAME`, `-Xclang -DNAME`) too. Without a build command every `.c`
+/// file in `src` is read with `-std=c11`.
 pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
     let Some(build) = build else {
         let mut files = Vec::new();
@@ -126,35 +226,34 @@ pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
             files,
         });
     };
-    // The compiler puts the words of the file in its place wherever it
+    // The compiler puts the words of a response file in its place wherever it
     // stands, after `-o` too.
-    if let Some(word) = build.iter().skip(1).find(|word| word.starts_with('@')) {
+    let unseen = |word: &str| match word {
+        _ if word.starts_with('@') => Some("응답 파일"),
+        _ if word == "--config" || word.starts_with("--config=") => Some("설정 파일"),
+        _ => None,
+    };
+    let file = build.iter().skip(1).find_map(|w| Some((w, unseen(w)?)));
+    if let Some((word, what)) = file {
         return Err(Error::usage(format!(
-            "build 명령의 응답 파일은 v1에서 받지 않습니다. 그 안의 플래그와 파일을 볼 수 없기 때문입니다. 내용을 build 명령에 직접 적으세요(docs/convert-c.md): {word}"
+            "build 명령의 {what}은 v1에서 받지 않습니다. 그 안의 플래그와 파일을 볼 수 없기 때문입니다. 내용을 build 명령에 직접 적으세요(docs/convert-c.md): {word}"
         )));
     }
     let mut args = vec![SIGNED_CHAR.to_string()];
     let mut files = Vec::new();
-    let mut words = build.iter().skip(1).peekable();
-    while let Some(word) = words.next() {
-        let word = word.as_str();
-        // `-D NAME` and `-I dir` as two words.
-        let joined;
-        let word = if matches!(word, "-D" | "-U" | "-I") {
-            let Some(value) = words.next() else {
-                return Err(Error::usage(format!(
-                    "build 명령의 {word} 뒤에 값이 없습니다"
-                )));
-            };
-            joined = format!("{word}{value}");
-            joined.as_str()
-        } else {
-            word
+    for Word {
+        flag,
+        written,
+        through,
+    } in words(build)?
+    {
+        let mut keep = |flag: String| {
+            args.extend(through.map(str::to_string));
+            args.push(flag);
         };
-        if word == "-o" {
-            words.next();
-        } else if word.starts_with("-std=") || word.starts_with("-D") || word.starts_with("-U") {
-            args.push(word.to_string());
+        let word = flag.as_str();
+        if word.starts_with("-std=") || word.starts_with("-D") || word.starts_with("-U") {
+            keep(flag);
         } else if let Some(dir) = word.strip_prefix("-I") {
             let rel = if dir == "{src}" {
                 "."
@@ -162,30 +261,31 @@ pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
                 rel
             } else {
                 return Err(Error::usage(format!(
-                    "build 명령의 include 경로는 {{src}} 안만 받습니다: {word}"
+                    "build 명령의 include 경로는 {{src}} 안만 받습니다: {written}"
                 )));
             };
             if rel.split('/').any(|part| part == "..") {
                 return Err(Error::usage(format!(
-                    "build 명령의 include 경로는 {{src}} 안만 받습니다: {word}"
+                    "build 명령의 include 경로는 {{src}} 안만 받습니다: {written}"
                 )));
             }
-            args.push(format!("-I{rel}"));
-        } else if matches!(
-            word,
-            "-include" | "-imacros" | "-isystem" | "-iquote" | "-idirafter" | "-x"
-        ) {
+            keep(format!("-I{rel}"));
+        } else if word == "-x"
+            || ["-include", "-imacros", "-isystem", "-iquote", "-idirafter"]
+                .iter()
+                .any(|flag| word.starts_with(flag))
+        {
             return Err(Error::usage(format!(
-                "build 명령의 {word} 플래그는 v1에서 받지 않습니다(docs/convert-c.md)"
+                "build 명령의 {written} 플래그는 v1에서 받지 않습니다(docs/convert-c.md)"
             )));
         } else if matches!(
             word,
             "-funsigned-char" | "-fno-signed-char" | "--unsigned-char" | "--no-signed-char"
         ) {
             return Err(Error::usage(format!(
-                "build 명령의 {word} 플래그는 받지 않습니다. char에 부호가 있는 것으로 보고 옮기기 때문입니다(docs/convert-c.md)"
+                "build 명령의 {written} 플래그는 받지 않습니다. char에 부호가 있는 것으로 보고 옮기기 때문입니다(docs/convert-c.md)"
             )));
-        } else if word.ends_with(".c") {
+        } else if through.is_none() && word.ends_with(".c") {
             let Some(rel) = word.strip_prefix("{src}/") else {
                 return Err(Error::usage(format!(
                     "build 명령의 C 파일은 {{src}}/ 아래여야 합니다: {word}"
@@ -733,6 +833,125 @@ mod tests {
         for fine in ["--signed-char", "{src}/@args.c"] {
             let build = ["cc", fine, "{src}/a.c"].map(String::from);
             assert!(flags_of(&build).is_ok(), "{fine}");
+        }
+    }
+
+    /// Issues #295 and #343: the same flags by another name, with their value
+    /// in the same word, or handed on to the compiler proper.
+    #[test]
+    fn a_refused_flag_is_refused_however_it_is_written() {
+        const OUTSIDE: &str = "플래그는 v1에서 받지 않습니다";
+        const SIGN: &str = "char에 부호가 있는 것으로 보고";
+        const FOLDER: &str = "include 경로는 {src} 안만 받습니다";
+        const UNSEEN: &str = "설정 파일은 v1에서 받지 않습니다";
+        const NO_VALUE: &str = "뒤에 값이 없습니다";
+        const TWO_WAYS: &str = "gcc와 clang이 다르게 읽습니다";
+        for (flags, shown, reason) in [
+            ("-Wp,-MD,a.d,-DA", "-Wp,-MD,a.d,-DA", TWO_WAYS),
+            ("-Wp,-MMD,a.d,-MT,a.o,--std=c89", "-MMD 뒤의", TWO_WAYS),
+            ("--include=m.h", "--include=m.h", OUTSIDE),
+            ("--include m.h", "--include m.h", OUTSIDE),
+            ("-includem.h", "-includem.h", OUTSIDE),
+            ("--imacros=m.h", "--imacros=m.h", OUTSIDE),
+            ("-imacrosm.h", "-imacrosm.h", OUTSIDE),
+            ("-isystem{src}/inc", "-isystem{src}/inc", OUTSIDE),
+            ("-iquote{src}/inc", "-iquote{src}/inc", OUTSIDE),
+            ("-idirafter{src}/inc", "-idirafter{src}/inc", OUTSIDE),
+            (
+                "--include-directory-after={src}/inc",
+                "after={src}/inc",
+                OUTSIDE,
+            ),
+            ("-Wp,-include,m.h", "-Wp,-include,m.h", OUTSIDE),
+            ("-Xclang -include -Xclang m.h", "-Xclang -include", OUTSIDE),
+            (
+                "-Xpreprocessor -imacros",
+                "-Xpreprocessor -imacros",
+                OUTSIDE,
+            ),
+            ("-Wp,-fno-signed-char", "-Wp,-fno-signed-char", SIGN),
+            ("-Wp,-DA,-funsigned-char", "-Wp,-DA,-funsigned-char", SIGN),
+            ("-Xclang -fno-signed-char", "-Xclang -fno-signed-char", SIGN),
+            (
+                "--include-directory=/usr/x",
+                "--include-directory=/usr/x",
+                FOLDER,
+            ),
+            (
+                "--include-directory /usr/x",
+                "--include-directory /usr/x",
+                FOLDER,
+            ),
+            ("-I /usr/x", "-I /usr/x", FOLDER),
+            ("-Wp,-I,{src}/../x", "-Wp,-I,{src}/../x", FOLDER),
+            ("--config=./flags.cfg", "--config=./flags.cfg", UNSEEN),
+            ("--config ./flags.cfg", "--config", UNSEEN),
+        ] {
+            let build: Vec<String> = format!("cc {flags} {{src}}/a.c")
+                .split(' ')
+                .map(String::from)
+                .collect();
+            let error = flags_of(&build).unwrap_err();
+            assert_eq!(error.kind(), crate::error::ErrorKind::Usage, "{flags}");
+            let text = error.to_string();
+            assert!(text.contains(reason) && text.contains(shown), "{text}");
+        }
+        for (flags, shown) in [
+            ("-D", "-D"),
+            ("--define-macro", "--define-macro"),
+            ("-Xclang", "-Xclang"),
+            ("-Wp,-U", "-Wp,-U"),
+            ("-Xpreprocessor -D", "-Xpreprocessor -D"),
+        ] {
+            let build: Vec<String> = format!("cc {{src}}/a.c {flags}")
+                .split(' ')
+                .map(String::from)
+                .collect();
+            let text = flags_of(&build).unwrap_err().to_string();
+            assert!(text.contains(NO_VALUE) && text.contains(shown), "{text}");
+        }
+    }
+
+    /// What is handed on stays so for the tools: the compiler has its own
+    /// order for it. Anything else in it changes nothing the tools read.
+    #[test]
+    fn handed_on_flags_reach_the_tools_the_same_way() {
+        for (flags, args) in [
+            (
+                "-Wp,-D_FORTIFY_SOURCE=2",
+                vec!["-Xpreprocessor", "-D_FORTIFY_SOURCE=2"],
+            ),
+            ("-Wp,-MMD,{src}/a.d,-MT,b.c -Wp,", vec![]),
+            (
+                "-Xclang -DA -DB -Wp,-UC,-I,{src} -Xclang -std=c99",
+                vec![
+                    "-DB",
+                    "-Xpreprocessor",
+                    "-UC",
+                    "-Xpreprocessor",
+                    "-I.",
+                    "-Xclang",
+                    "-DA",
+                    "-Xclang",
+                    "-std=c99",
+                ],
+            ),
+            ("-Xclang -disable-llvm-passes -Xpreprocessor -P", vec![]),
+            (
+                "--define-macro=A=--std=c89 --std c17",
+                vec!["-DA=--std=c89", "-std=c17"],
+            ),
+            // Only the names themselves: these are other flags.
+            ("--define-macros=A --includes=x --standard c11", vec![]),
+        ] {
+            let build: Vec<String> = format!("cc {flags} {{src}}/a.c")
+                .split(' ')
+                .map(String::from)
+                .collect();
+            let read = flags_of(&build).unwrap();
+            assert_eq!(read.args[0], SIGNED_CHAR);
+            assert_eq!(read.args[1..], args, "{flags}");
+            assert_eq!(read.files, ["a.c"], "{flags}");
         }
     }
 

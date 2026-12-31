@@ -20,7 +20,9 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
    - 플래그는 `sample.toml`의 `[original] build`에서 가져옵니다. 구문 트리를 바꾸는 것만 남깁니다.
      - 남기는 것: `-std=`, `-D`, `-U`, `{src}` 안의 `-I`. 그 앞에 `-fsigned-char`를 더합니다(아래 "`char`의 부호").
      - 버리는 것: 경고, 최적화, `-o`, 링크 플래그
-     - 사용법 오류로 멈추는 것: `{src}` 밖의 `-I`, `{src}/` 밖의 `.c` 파일, `-include` 같은 v1 밖 플래그, `char`의 부호를 없애는 `-funsigned-char`와 `-fno-signed-char`(`--unsigned-char`, `--no-signed-char`도 같음), 안의 플래그를 볼 수 없는 응답 파일(`@flags.txt`)(issue #192)
+     - 사용법 오류로 멈추는 것: `{src}` 밖의 `-I`, `{src}/` 밖의 `.c` 파일, `-include`, `-imacros`, `-isystem`, `-iquote`, `-idirafter`(값을 붙여 쓴 `-includem.h`도 같음), `-x`, `char`의 부호를 없애는 `-funsigned-char`와 `-fno-signed-char`(`--unsigned-char`, `--no-signed-char`도 같음), 안의 플래그를 볼 수 없는 응답 파일(`@flags.txt`)과 clang의 설정 파일(`--config=flags.cfg`)(issue #192, #295)
+     - 긴 이름도 같은 플래그로 봅니다(issue #295, #316, #343). `--define-macro=N=1`과 `--define-macro N=1`은 `-DN=1`이고, `--undefine-macro`, `--include-directory`, `--std`, `--include`, `--imacros`, `--include-directory-after`도 그렇습니다.
+     - `-Wp,-DN=1`, `-Xpreprocessor -DN=1`, `-Xclang -DN=1`처럼 컴파일러 안쪽으로 넘기는 것도 하나씩 풀어 위의 규칙대로 남기거나 버리거나 멈춥니다. 남길 때는 넘기는 방식을 그대로 둡니다. 컴파일러가 이것을 적힌 자리와 다른 차례로 읽기 때문입니다. gcc 14와 clang 18 모두 `-Wp,-DN=2 -UN`은 `N`을 정의하고, `-std=c11 -Wp,-std=c89`는 C11로 읽습니다. `-Wp,-MD,main.d,-DN=1`은 gcc만 `N`을 정의하므로 멈춥니다. `-DN=1`을 따로 적으면 됩니다.
    - build 명령이 없으면 `src`의 `.c` 파일을 모두 `-std=c11`로 읽습니다.
    - 파일은 `./main.c`처럼 `./`를 붙여 넘깁니다. `@args.c`나 `-x.c` 같은 이름이 응답 파일이나 옵션으로 읽히지 않게 하려는 것입니다(issue #28).
    - 구문 트리는 최상위 선언을 하나씩 읽고, 프로젝트 파일(`src`의 `.c`와 `.h`)의 선언만 남깁니다. 시스템 헤더의 선언(트리의 대부분)은 읽는 즉시 버리므로 트리 전체를 메모리에 두지 않습니다.

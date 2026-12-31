@@ -1349,6 +1349,100 @@ fn program_of(source: &str) -> Program {
     extract_c(dir.path(), None).unwrap()
 }
 
+/// Issues #295, #316 and #343: a macro, a language version or an include
+/// folder the build command gives by another name, or hands on with `-Wp,`,
+/// `-Xpreprocessor` or `-Xclang`, was left out without a word or read in
+/// another order. The values are those the program itself prints, built by
+/// the same clang with the same flags.
+#[test]
+fn a_flag_is_read_in_every_spelling_and_order_the_compiler_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("inc")).unwrap();
+    fs::write(src.join("inc/deep.h"), "#define DEPTH 7\n").unwrap();
+    fs::write(
+        src.join("main.c"),
+        "#include <stdio.h>
+#ifndef MODE
+#define MODE 1
+#endif
+#if __has_include(\"deep.h\")
+#include \"deep.h\"
+#else
+#define DEPTH 0
+#endif
+static const int mode = MODE;
+static const int depth = DEPTH;
+static const int half = 10 //**/ 2
+    ;
+int main(void) { printf(\"%d %d %d\\n\", mode, depth, half); return 0; }
+",
+    )
+    .unwrap();
+    let clang = rustport::frontend_c::clang_program().unwrap();
+    let bin = dir.path().join("prog");
+    for (flags, values) in [
+        ("-O2", [1, 0, 10]),
+        ("--define-macro=MODE=2", [2, 0, 10]),
+        ("--define-macro MODE=2", [2, 0, 10]),
+        ("-DMODE=2 --undefine-macro=MODE", [1, 0, 10]),
+        ("-D MODE=2 --undefine-macro MODE", [1, 0, 10]),
+        ("--include-directory={src}/inc", [1, 7, 10]),
+        ("--include-directory {src}/inc", [1, 7, 10]),
+        ("--std=c89", [1, 0, 5]),
+        ("--std c89", [1, 0, 5]),
+        ("-Wp,-DMODE=2", [2, 0, 10]),
+        ("-Wp,-D,MODE=2,-I{src}/inc", [2, 7, 10]),
+        ("-Wp,-MD,main.d -Wp,-DMODE=2", [2, 0, 10]),
+        // What is handed on wins over the command's own macros, not over
+        // its `-std`.
+        ("-Wp,-DMODE=2 -DMODE=3", [2, 0, 10]),
+        ("-Wp,-DMODE=2 -UMODE", [2, 0, 10]),
+        ("-DMODE=2 -Wp,-UMODE", [1, 0, 10]),
+        ("-std=c11 -Wp,-std=c89", [1, 0, 10]),
+        ("-Xpreprocessor -DMODE=2 -UMODE", [2, 0, 10]),
+        ("-Xpreprocessor -D -Xpreprocessor MODE=2", [2, 0, 10]),
+        ("-Xpreprocessor -DMODE=(3,4)", [4, 0, 10]),
+        ("-Xclang -DMODE=2 -UMODE", [2, 0, 10]),
+        ("-Xclang -D -Xclang MODE=2", [2, 0, 10]),
+        ("-Xclang -DMODE=2 -Xpreprocessor -DMODE=3", [2, 0, 10]),
+        ("-std=c11 -Xclang -std=c89", [1, 0, 5]),
+    ] {
+        let words = |flags: &str| flags.split(' ').map(String::from).collect::<Vec<_>>();
+        let real = flags.replace("{src}", src.to_str().unwrap());
+        let built = Run::new(&clang)
+            .args(words(&real))
+            .args(["-w", "-o"])
+            .args([&bin, &src.join("main.c")])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&built.stderr);
+        assert!(built.status.success(), "{flags}: {errors}");
+        let printed = Run::new(&bin).output().unwrap().stdout;
+        let wanted = values.map(|v| v.to_string()).join(" ");
+        assert_eq!(String::from_utf8_lossy(&printed).trim(), wanted, "{flags}");
+
+        let mut build = vec!["clang".to_string()];
+        build.extend(words(flags));
+        build.extend(["-o", "{bin}", "{src}/main.c"].map(String::from));
+        let program = extract_c(&src, Some(&build)).unwrap();
+        let read = ["mode", "depth", "half"].map(|name| {
+            let mut items = module(&program, "main.c").items.iter();
+            items.find_map(|i| match i {
+                Item::Const(c) if c.name == name => c.literal.as_ref()?.as_i64(),
+                _ => None,
+            })
+        });
+        assert_eq!(read, values.map(Some), "{flags}");
+    }
+
+    // gcc reads this macro and clang does not.
+    let build = ["cc", "-Wp,-MD,main.d,-DMODE=2", "{src}/main.c"].map(String::from);
+    let error = extract_c(&src, Some(&build)).unwrap_err().to_string();
+    assert!(error.contains("gcc와 clang이 다르게 읽습니다"), "{error}");
+}
+
 /// Issue #316: `-fopenmp` was left out without a word. The program is read
 /// as one that has no OpenMP, and the notes say so.
 #[test]
