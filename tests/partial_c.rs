@@ -12140,6 +12140,132 @@ fn a_c_loop_from_the_last_item_that_steps_first_is_no_length() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+const AGAINS_H: &str = r#"#ifndef AGAINS_H
+#define AGAINS_H
+long again_while(const int *p, int n);
+long again_for(const int *p, int n);
+long again_test(const int *p, int n);
+long once_outside(const int *p, int n);
+long once_copied(const int *p, int n);
+long once_nested(const int *p, int n, int rows);
+#endif
+"#;
+
+/// Loops that count n down beside a pointer stepped by one. In the first
+/// three the pointer is the turn's own and starts at `p` again.
+const AGAINS_C: &str = r#"#include "agains.h"
+
+long again_while(const int *p, int n)
+{
+    long s = 0;
+    while (n > 0) {
+        const int *q = p;
+        s += *q++;
+        n--;
+    }
+    return s;
+}
+
+long again_for(const int *p, int n)
+{
+    long s = 0;
+    for (; n > 0; n--) {
+        const int *q = p;
+        s += *q;
+        q += 1;
+    }
+    return s;
+}
+
+long again_test(const int *p, int n)
+{
+    long s = 0;
+    while (n-- > 0) {
+        const int *q = p, *r = q;
+        s += *r++;
+    }
+    return s;
+}
+
+long once_outside(const int *p, int n)
+{
+    long s = 0;
+    const int *q = p;
+    while (n > 0) {
+        s += *q++;
+        n--;
+    }
+    return s;
+}
+
+long once_copied(const int *p, int n)
+{
+    long s = 0;
+    while (n > 0) {
+        const int *at = p;
+        s += *at;
+        p++;
+        n--;
+    }
+    return s;
+}
+
+long once_nested(const int *p, int n, int rows)
+{
+    long s = 0;
+    for (int row = 0; row < rows; row++) {
+        const int *q = p;
+        int left = n;
+        while (left > 0) {
+            s += *q++;
+            left--;
+        }
+    }
+    return s;
+}
+"#;
+
+const AGAINS_MAIN: &str = r#"#include <stdio.h>
+#include "agains.h"
+
+int main(void)
+{
+    const int one[1] = {5}, v[3] = {4, -1, 7};
+    printf("%ld %ld %ld\n", again_while(one, 4), again_for(one, 4), again_test(one, 4));
+    printf("%ld %ld %ld\n", once_outside(v, 3), once_copied(v, 3), once_nested(v, 3, 2));
+    return 0;
+}
+"#;
+
+/// Issue #316: a pointer declared in the loop that counts n down is at `p`
+/// again every turn, so its `++` reaches `p[0]` only (`main` hands one item
+/// and says four). Before the fix the first three were candidates. One
+/// declared before the loop, also in a loop around it, walks on.
+#[test]
+fn a_c_pointer_made_anew_every_turn_is_no_walk_to_n() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "agains",
+        &[
+            ("agains.h", AGAINS_H),
+            ("agains.c", AGAINS_C),
+            ("main.c", AGAINS_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "agains.c",
+        &[
+            ("again_while", "매개변수 n을"),
+            ("again_for", "매개변수 n을"),
+            ("again_test", "매개변수 n을"),
+        ],
+        &["once_outside", "once_copied", "once_nested"],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every

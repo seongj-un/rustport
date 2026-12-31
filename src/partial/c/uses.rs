@@ -358,6 +358,8 @@ struct Body<'a> {
     enters: bool,
     /// Variables a store, `++`, `--` or `&` changes.
     changes: Vec<Change<'a>>,
+    /// Variables it declares: each turn makes them anew.
+    declared: Vec<&'a str>,
     /// Variables the body stores to by name, the whole or a part of them
     /// (`done = 1`, `st.done = 1`, `seen[k]++`).
     named: Vec<&'a str>,
@@ -885,6 +887,9 @@ fn is_one(e: &Value) -> bool {
 struct Step<'a> {
     count: &'a str,
     changes: Vec<Change<'a>>,
+    /// What the body declares: a pointer it steps starts over every turn
+    /// (`const int *q = p; s += *q++;`).
+    declared: Vec<&'a str>,
 }
 
 /// What one function's body does with its variables, gathered per node.
@@ -2395,6 +2400,9 @@ fn scan_body<'a>(
         }
         let kind = clang::kind(n);
         let children = clang::children(n);
+        if kind == "VarDecl" {
+            body.declared.extend(n.get("id").and_then(Value::as_str));
+        }
         match kind {
             "ReturnStmt" | "GotoStmt" | "IndirectGotoStmt" => body.leaves = true,
             "BreakStmt" if !in_loop && !in_switch => body.leaves = true,
@@ -2847,7 +2855,12 @@ impl<'a> Uses<'a> {
                     _ => {}
                 }
             }
-            self.steps.push(Step { count, changes });
+            let declared = body.declared;
+            self.steps.push(Step {
+                count,
+                changes,
+                declared,
+            });
             return;
         }
         let c = bare(cond);
@@ -3120,8 +3133,8 @@ impl<'a> Uses<'a> {
         // A count-down loop: n's own `n--` its only change, the pointer
         // stepped by one `++` every turn and changed no other way in it
         // (through any local that may hold it), by a variable that holds
-        // the pointer as it is and nothing else (`reaches`): the loop ends
-        // at `p + n`.
+        // the pointer as it is and nothing else (`reaches`) from before the
+        // loop: the loop ends at `p + n`.
         for step in &self.steps {
             let counted = through(&[step.count], &inexact);
             let Some(&n) = counted.iter().next().filter(|_| counted.len() == 1) else {
@@ -3138,6 +3151,7 @@ impl<'a> Uses<'a> {
                 .collect();
             if let [(v, true, By::Up)] = moves.as_slice()
                 && through(&[*v], &inexact) == BTreeSet::from([i])
+                && !step.declared.contains(v)
             {
                 reached.insert(i);
             }
