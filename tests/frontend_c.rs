@@ -1466,6 +1466,7 @@ fn a_flag_is_read_in_every_spelling_and_order_the_compiler_takes() {
     fs::write(
         src.join("main.c"),
         "#include <stdio.h>
+#define LAST(a, b) b
 #ifndef MODE
 #define MODE 1
 #endif
@@ -1505,7 +1506,8 @@ int main(void) { printf(\"%d %d %d\\n\", mode, depth, half); return 0; }
         ("-std=c11 -Wp,-std=c89", [1, 0, 10]),
         ("-Xpreprocessor -DMODE=2 -UMODE", [2, 0, 10]),
         ("-Xpreprocessor -D -Xpreprocessor MODE=2", [2, 0, 10]),
-        ("-Xpreprocessor -DMODE=(3,4)", [4, 0, 10]),
+        // One flag, comma and all, where `-Wp,` would make two.
+        ("-Xpreprocessor -DMODE=LAST(3,4)", [4, 0, 10]),
         ("-Xclang -DMODE=2 -UMODE", [2, 0, 10]),
         ("-Xclang -D -Xclang MODE=2", [2, 0, 10]),
         ("-Xclang -DMODE=2 -Xpreprocessor -DMODE=3", [2, 0, 10]),
