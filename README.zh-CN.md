@@ -50,7 +50,7 @@ v1 的目标是：把只使用标准库的小型命令行程序整体转换，�
 
 | 语言 | 工具 |
 |---|---|
-| TypeScript | `node` 22.18 或更高版本，`npm` |
+| TypeScript | `node` 24 或更高版本，`npm` |
 | Python | `python3` 3.12 或更高版本 |
 | C | `cc`，以及 `clang-18` 或 `clang` |
 | Go | `go` 1.27 |

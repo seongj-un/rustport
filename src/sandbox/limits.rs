@@ -61,9 +61,8 @@ impl Limits {
     /// before it read a source, 511 MiB of it that region, and reading
     /// the largest input of the tests it took 1018 MiB at most while 471
     /// MiB were resident. What `node` can fill is still this 1 GiB. That
-    /// holds from Node 24 (V8 13.6) on: Node 22 (V8 12.4) maps the region
-    /// as it compiles, so there the addition is room outside the heap
-    /// (the versions between the two were not looked at).
+    /// holds from Node 24 (V8 13.6) on, the oldest version the frontends
+    /// run on (`frontend::NODE_CODE_RANGE`).
     pub const FRONTEND: Limits = Limits {
         file_size: 64 * MIB,
         data: GIB,

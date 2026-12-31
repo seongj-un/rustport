@@ -7060,9 +7060,6 @@ const NODE_FULL_HEAP: &str =
 /// limit). And a heap that fills ends by Node's own report with that
 /// eighth still free, where the kernel used to refuse memory to whatever
 /// asked next.
-///
-/// Node 22 maps the region as it compiles, not at start. There the region
-/// is room outside the heap, and that it is mapped is not asserted.
 #[test]
 fn ts_facts_run_node_inside_the_data_limit() {
     const MIB: u64 = 1024 * 1024;
@@ -7104,12 +7101,6 @@ fn ts_facts_run_node_inside_the_data_limit() {
         number("rwx_kb") * 1024,
     );
     let version = start["node"].as_str().unwrap_or_else(|| panic!("{start}"));
-    let major: u64 = version
-        .trim_start_matches('v')
-        .split('.')
-        .next()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("{version}"));
 
     let src = dir.path().join("src");
     module_name_shapes(&src, 4000);
@@ -7177,8 +7168,7 @@ fn ts_facts_run_node_inside_the_data_limit() {
     assert!(seen.threads > 0 && seen.data_kb > 0, "{seen:?}");
 
     // What is on top of the frontends' limit is the region `node` maps for
-    // compiled code: the region is no larger, and from Node 24 on, which
-    // maps all of it at start, no smaller.
+    // compiled code when it starts: the region is no larger and no smaller.
     let slack = 16 * MIB;
     assert!(
         rwx <= code + slack,
@@ -7186,14 +7176,12 @@ fn ts_facts_run_node_inside_the_data_limit() {
         rwx / MIB,
         code / MIB
     );
-    if major >= 24 {
-        assert!(
-            code <= rwx + slack,
-            "node {version} maps {} MiB writable and executable at start: the {} MiB on top of the data limit are more than that, and room it can fill",
-            rwx / MIB,
-            code / MIB
-        );
-    }
+    assert!(
+        code <= rwx + slack,
+        "node {version} maps {} MiB writable and executable at start: the {} MiB on top of the data limit are more than that, and room it can fill",
+        rwx / MIB,
+        code / MIB
+    );
     // What `node` can fill is inside the frontends' limit: what it has at
     // start without that region, its heap, and an eighth outside the heap.
     let outside = budget / 8;

@@ -64,6 +64,63 @@ fn fields_of<'a>(module: &'a rustport::ir::Module, name: &str) -> Vec<&'a str> {
     fields.iter().map(|f| f.name.as_str()).collect()
 }
 
+/// Issue #385: the scripts rustport runs on a project need Node 24, the
+/// first whose region for compiled code is mapped at start and so is what
+/// the data limit has on top for it (`frontend::node_limits`). On an older
+/// one a script names the version it needs and the one it got and ends,
+/// before it looks at its arguments. `node` is not started once more to
+/// ask: the version a script sees is set here before it runs.
+#[test]
+fn the_scripts_stop_on_a_node_older_than_24() {
+    let frontend = ts_frontend_dir();
+    let oldest = |file: &str, at: &str| {
+        let text = fs::read_to_string(frontend.join(file)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        json.pointer(at).unwrap().as_str().unwrap().to_string()
+    };
+    assert_eq!(oldest("package.json", "/engines/node"), ">=24");
+    assert_eq!(
+        oldest("package-lock.json", "/packages//engines/node"),
+        ">=24"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let version = dir.path().join("version.mjs");
+    for (script, usage) in [
+        ("extract", "node extract.mjs <source folder>"),
+        ("partial_facts", "node partial_facts.mjs <source folder>"),
+        ("partial_link", "node partial_link.mjs <copy> <plan.json>"),
+    ] {
+        for (node, runs) in [
+            ("22.24.0", false),
+            ("23.11.1", false),
+            ("24.0.0", true),
+            ("26.12.1", true),
+        ] {
+            fs::write(
+                &version,
+                format!("const versions = {{ ...process.versions, node: \"{node}\" }};\nObject.defineProperty(process, \"versions\", {{ value: versions }});\n"),
+            )
+            .unwrap();
+            let out = common::Run::new("node")
+                .arg("--import")
+                .arg(&version)
+                .arg(frontend.join(format!("{script}.mjs")))
+                .output()
+                .unwrap();
+            let said = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(2), "{script} on {node}: {said}");
+            assert_eq!(out.stdout, b"", "{script} on {node}");
+            if runs {
+                assert_eq!(said, format!("{script}: usage: {usage}\n"), "{node}");
+            } else {
+                let wanted = format!("Node 24 이상이 필요합니다. PATH의 node는 {node}입니다: /");
+                assert!(said.starts_with(&wanted), "{script}: {said}");
+                assert_eq!(said.lines().count(), 1, "{script}: {said}");
+            }
+        }
+    }
+}
+
 /// Issue #189 (`tests/fixtures/ts/jsonreads`): the lines where a value of
 /// unknown type gets a declared one, in a program that uses `JSON.parse`,
 /// each with the type; the comment at the end of a line says so, and where

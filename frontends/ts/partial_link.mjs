@@ -29,6 +29,7 @@
 // frame more than the original (the stub and the original). Exit codes: 0
 // written, 1 a function cannot be rewritten, 2 usage or I/O errors.
 
+import "./node_version.mjs";
 import { copyFileSync, existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

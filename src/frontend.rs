@@ -70,13 +70,16 @@ const NODE_MIN_OLD_SPACE_MIB: u64 = 64;
 /// No option of `node` makes the region smaller but `--jitless`, which
 /// took a frontend 2.8 times the instructions.
 ///
-/// The size on arm64 is read off V8's source and was not measured on
-/// Linux. Node 22 (V8 12.4) maps the region as it compiles, not at start,
-/// so under it this much of the data limit is room `node` can fill
-/// outside its heap (the versions between 12.4 and 13.6 were not looked
-/// at). `ts_facts_run_node_inside_the_data_limit` (`tests/partial_ts.rs`)
-/// checks that the region `node` maps at start is no larger than this
-/// and, from Node 24 on, no smaller.
+/// On arm64 (Linux, Node 24.24.0) it had 306 MiB, 256 MiB of it the region.
+///
+/// Node 24 is the oldest version the scripts run on (issue #385,
+/// `frontends/ts/node_version.mjs`). Node 22 (V8 12.4) maps the region as
+/// it compiles, not at start, so under it this much of the data limit
+/// would be room `node` can fill outside its heap (the versions between
+/// 12.4 and 13.6 were not looked at).
+/// `ts_facts_run_node_inside_the_data_limit` (`tests/partial_ts.rs`)
+/// checks that the region `node` maps at start is no larger than this and
+/// no smaller.
 ///
 /// 0 on any other architecture: what `node` maps there was not looked up,
 /// and its limit stays the one of every frontend.
@@ -316,12 +319,12 @@ pub(crate) fn run_tool(
 /// ([`Limits::FRONTEND`]) with [`NODE_CODE_RANGE`] on top of the data
 /// limit. The limit counts that region and `node` does not use it, so
 /// under the 1 GiB of the other frontends a `node` on x86-64 started with
-/// 422 MiB left, and the largest input of the tests came within 6 MiB of
-/// the limit: the `std::bad_alloc` of issue #364, once in a while. What
-/// `node` can fill is what every frontend can, 1 GiB, and the code it
-/// compiles; its heap is held to half of that ([`node_memory_flags`]).
-/// Under Node 22, which does not map the region at start, the addition is
-/// room outside the heap ([`NODE_CODE_RANGE`]).
+/// 422 MiB left. The largest input of the tests ended there with
+/// `std::bad_alloc` once in a while (issue #364). With `node` told its
+/// heap it still took 1018 MiB at most in one run and 1050 MiB in another
+/// (what it took before that was not measured). What `node` can fill is
+/// what every frontend can, 1 GiB, and the code it compiles; its heap is
+/// held to half of that ([`node_memory_flags`]).
 pub fn node_limits() -> Limits {
     Limits {
         data: Limits::FRONTEND.data + NODE_CODE_RANGE,
