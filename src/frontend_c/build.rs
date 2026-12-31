@@ -249,8 +249,14 @@ struct Builder<'a> {
     table_cells: u64,
     unsupported: Vec<Unsupported>,
     uses_qsort: bool,
+    /// The functions given to the library's `qsort` by name, each with the
+    /// file of the call ([`answers_left_out`]).
+    comparisons: BTreeSet<(String, String)>,
     /// The program calls the library's `srand` ([`SEED_SOURCES`]).
     uses_srand: bool,
+    /// The program gives `atexit` a function where `main` reaches it, or has
+    /// a `destructor` ([`ENDS_WITHOUT_ATEXIT`]).
+    runs_at_exit: bool,
     /// A `scanf` format has a `%s` or `%[` without a width.
     scanf_no_width: bool,
     /// [`Program::library_calls`].
@@ -260,8 +266,9 @@ struct Builder<'a> {
     enum_notes: BTreeSet<String>,
     /// What [`reached_from_main`] gives.
     reached: Option<BTreeSet<String>>,
-    /// Uses of [`PROCESS_OUTSIDE_V1`] in functions `main` does not reach,
-    /// as `function: call`: a note.
+    /// Uses of [`PROCESS_OUTSIDE_V1`] and, in a program that has something
+    /// for its end, of [`ENDS_WITHOUT_ATEXIT`] in functions `main` does not
+    /// reach, as `function: call`: a note.
     unreached_calls: BTreeSet<String>,
     /// Functions the project defines: a call of one is never a standard
     /// function outside v1, whatever its name. One it only declares
@@ -315,13 +322,18 @@ const STD_OUTSIDE_V1: &[&str] = &[
     "system",
     "popen",
     "pclose",
+    // Lists of functions the runtime's `exit` does not have (`atexit` is
+    // its own).
+    "on_exit",
+    "at_quick_exit",
 ];
 
-/// Functions that start or wait for another process, handle a signal or
-/// jump out of a function (issue #317): nothing in the runtime or in safe
-/// Rust without `std::process` does what they do. A call `main` reaches
-/// stops the conversion like one of [`STD_OUTSIDE_V1`]. `write`, `strtok`
-/// or `opendir` are not here: the model can write those with `std`.
+/// Functions that start or wait for another process, handle, send or wait
+/// for a signal or jump out of a function (issue #317): nothing in the
+/// runtime or in safe Rust without `std::process` does what they do. A call
+/// `main` reaches stops the conversion like one of [`STD_OUTSIDE_V1`].
+/// `write`, `strtok` or `opendir` are not here: the model can write those
+/// with `std`.
 ///
 /// The two that start a thread are here for the runtime's sake. Its streams
 /// are `thread_local!` and `exit` writes out those of its own thread only,
@@ -349,6 +361,9 @@ const PROCESS_OUTSIDE_V1: &[&str] = &[
     "thrd_create",
     "signal",
     "sigaction",
+    "kill",
+    "alarm",
+    "pause",
     "setjmp",
     "sigsetjmp",
     "longjmp",
@@ -357,6 +372,14 @@ const PROCESS_OUTSIDE_V1: &[&str] = &[
     "_setjmp",
     "__sigsetjmp",
 ];
+
+/// Functions that end a program without what `atexit` was given and without
+/// its `destructor`s (`raise` unless the signal does nothing). The runtime's
+/// only end, `exit`, calls both, so in a program that has either
+/// ([`Builder::runs_at_exit`]) a use `main` reaches is outside v1 (issue
+/// #316). In any other the model writes the end: 40 of 2,613 public programs
+/// call `abort`, one of them with `atexit`.
+const ENDS_WITHOUT_ATEXIT: &[&str] = &["_exit", "_Exit", "quick_exit", "abort", "raise"];
 
 /// Functions whose result changes from run to run, besides those of
 /// [`STD_OUTSIDE_V1`]: in a program that calls `srand` they are where its
@@ -1262,6 +1285,16 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         })
         .filter_map(|d| clang::name(d.node).map(str::to_string))
         .collect();
+    let reached = reached_from_main(&decls, sources);
+    let runs_at_exit = decls.iter().any(|d| {
+        let own = clang::children(d.node);
+        let reached = |name| reached.as_ref().is_none_or(|all| all.contains(name));
+        clang::kind(d.node) == "FunctionDecl"
+            && (own.iter().any(|c| clang::kind(c) == "DestructorAttr")
+                || !project_functions.contains("atexit")
+                    && clang::name(d.node).is_some_and(reached)
+                    && calls(d.node, "atexit"))
+    });
     let mut b = Builder {
         sources,
         c_files,
@@ -1288,11 +1321,13 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         table_cells: 0,
         unsupported: Vec::new(),
         uses_qsort: false,
+        comparisons: BTreeSet::new(),
         enum_notes: BTreeSet::new(),
         uses_srand: !project_functions.contains("srand")
             && decls.iter().any(|d| calls(d.node, "srand")),
         scanf_no_width: false,
-        reached: reached_from_main(&decls, sources),
+        runs_at_exit,
+        reached,
         unreached_calls: BTreeSet::new(),
         library_calls: BTreeSet::new(),
         project_functions,
@@ -1463,6 +1498,13 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
             "qsort를 씁니다: glibc의 qsort는 같은 값끼리 원래 순서를 지키고 변환한 정렬(sort_by)도 같습니다. 정렬용 임시 버퍼를 얻지 못할 만큼 메모리가 모자라거나, 비교 함수가 출력하거나 입력을 읽으면 결과가 다를 수 있습니다(docs/convert-c.md)"
                 .to_string(),
         );
+    }
+    let left_out = answers_left_out(&b.comparisons, &decls);
+    if !left_out.is_empty() {
+        notes.push(format!(
+            "qsort에 준 비교 함수가 음수, 0, 양수 가운데 하나를 돌려주지 않습니다({}): glibc의 qsort는 앞의 값을 뒤의 값과 비교한 답이 양수일 때만 뒤의 값을 앞에 둡니다. 이 답을 그대로 Ordering으로 바꾼 sort_by는 정렬하지 않거나 같은 값을 다른 순서로 둘 수 있으니, 변환한 비교를 확인하세요(docs/convert-c.md)",
+            crate::text::cut(&left_out.join(", "), REASON_BYTES)
+        ));
     }
     if b.scanf_no_width {
         notes.push(
@@ -2530,7 +2572,8 @@ impl Builder<'_> {
         }
         let process = PROCESS_OUTSIDE_V1.contains(&name);
         let seed = self.uses_srand && SEED_SOURCES.contains(&name);
-        if !process && !seed && !STD_OUTSIDE_V1.contains(&name) {
+        let ends = self.runs_at_exit && ENDS_WITHOUT_ATEXIT.contains(&name);
+        if !process && !seed && !ends && !STD_OUTSIDE_V1.contains(&name) {
             return;
         }
         let shown = if process {
@@ -2538,14 +2581,20 @@ impl Builder<'_> {
         } else {
             name
         };
-        if process
+        if (process || ends)
             && let (Some(function), Some(reached)) = (function, &self.reached)
             && !reached.contains(function)
         {
             self.unreached_calls.insert(format!("{function}: {shown}"));
             return;
         }
-        self.mark(file, node, format!("{STD_FUNCTION_OUTSIDE_V1} ({shown})"));
+        let why = if ends {
+            ", which skips atexit functions and destructors"
+        } else {
+            ""
+        };
+        let construct = format!("{STD_FUNCTION_OUTSIDE_V1} ({shown}{why})");
+        self.mark(file, node, construct);
     }
 
     /// What a function body (or a global variable's first value, `function`
@@ -2606,7 +2655,13 @@ impl Builder<'_> {
                                 ),
                             ),
                         },
-                        "qsort" => self.uses_qsort = true,
+                        "qsort" => {
+                            self.uses_qsort = true;
+                            if library && let Some(name) = inner.get(4).and_then(function_given) {
+                                let given = (file.to_string(), name.to_string());
+                                self.comparisons.insert(given);
+                            }
+                        }
                         "scanf" | "fscanf" | "sscanf" if library => {
                             let at = if callee == "scanf" { 1 } else { 2 };
                             let format = inner.get(at).and_then(string_literal);
@@ -2837,6 +2892,88 @@ fn callee_name(node: &Value) -> Option<&str> {
             (clang::kind(decl) == "FunctionDecl")
                 .then(|| clang::name(decl))
                 .flatten()
+        }
+        _ => None,
+    }
+}
+
+/// The function an argument hands on: `f`, `&f`, also with a cast.
+fn function_given(node: &Value) -> Option<&str> {
+    match clang::kind(node) {
+        "ImplicitCastExpr" | "ParenExpr" | "CStyleCastExpr" | "UnaryOperator" => {
+            clang::children(node).first().and_then(function_given)
+        }
+        _ => callee_name(node),
+    }
+}
+
+/// The comparison functions of [`Builder::comparisons`] that never give a
+/// negative number, 0 or a positive one, each with what it leaves out
+/// (`by_key: 음수`). One that says nothing but 0 leaves the array alone in
+/// C and in Rust.
+fn answers_left_out(given: &BTreeSet<(String, String)>, decls: &[Decl]) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for (file, name) in given {
+        let named = || {
+            decls.iter().filter(|d| {
+                let inner = clang::children(d.node);
+                clang::kind(d.node) == "FunctionDecl"
+                    && clang::name(d.node) == Some(name)
+                    && inner.iter().any(|c| clang::kind(c) == "CompoundStmt")
+            })
+        };
+        // A static function of the name in another file is not the one given.
+        let own = named().find(|d| d.file == *file);
+        let answers = own.or_else(|| named().next()).map(|d| answers(d.node));
+        let left_out = match answers.flatten() {
+            Some([false, _, true]) => "음수",
+            Some([true, false, true]) => "0",
+            Some([true, _, false]) => "양수",
+            _ => continue,
+        };
+        found.insert(format!("{name}: {left_out}"));
+    }
+    found.into_iter().collect()
+}
+
+/// Whether a function may return a negative number, 0 and a positive one, by
+/// its `return`s. `None` when one of them does not show it (a call, a
+/// subtraction, a variable).
+fn answers(function: &Value) -> Option<[bool; 3]> {
+    let mut found = [false; 3];
+    let mut stack = vec![function];
+    while let Some(node) = stack.pop() {
+        let inner = clang::children(node);
+        if clang::kind(node) == "ReturnStmt" {
+            let signs = signs(inner.first()?)?;
+            found = std::array::from_fn(|i| found[i] || signs[i]);
+        } else {
+            stack.extend(inner);
+        }
+    }
+    Some(found)
+}
+
+/// [`answers`] of one returned value.
+fn signs(node: &Value) -> Option<[bool; 3]> {
+    const TRUTH: [bool; 3] = [false, true, true];
+    let inner = clang::children(node);
+    let of = |at: usize| inner.get(at).and_then(signs);
+    let operator = node.get("opcode").and_then(Value::as_str);
+    match (clang::kind(node), operator) {
+        ("ImplicitCastExpr" | "ParenExpr" | "CStyleCastExpr", _) => of(0),
+        ("IntegerLiteral", _) => {
+            let value: i32 = node.get("value")?.as_str()?.parse().ok()?;
+            Some([false, value == 0, value > 0])
+        }
+        ("UnaryOperator", Some("!")) => Some(TRUTH),
+        ("UnaryOperator", Some("-")) => of(0).map(|[less, same, more]| [more, same, less]),
+        ("BinaryOperator", Some("<" | ">" | "<=" | ">=" | "==" | "!=" | "&&" | "||")) => {
+            Some(TRUTH)
+        }
+        ("ConditionalOperator", _) => {
+            let (yes, no) = (of(1)?, of(2)?);
+            Some(std::array::from_fn(|i| yes[i] || no[i]))
         }
         _ => None,
     }

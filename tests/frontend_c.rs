@@ -460,6 +460,128 @@ fn bsearch_is_told_to_the_programs_that_call_the_library_s() {
     assert_eq!(calls(own), [""; 0]);
 }
 
+/// Issue #219: glibc's `qsort` puts the second element first only when the
+/// comparison answers with a positive number, so `return a > b;` sorts there
+/// and does not as an `Ordering`. The notes name the functions given to it
+/// that leave an answer out.
+#[test]
+fn a_comparison_that_leaves_an_answer_out_is_noted() {
+    let noted = |body: &str, given: &str| {
+        let program = program_of(&format!(
+            "#include <stdlib.h>
+#include <string.h>
+#define KEY(p) (*(const int *)(p))
+typedef int (*compare)(const void *, const void *);
+static int by_key(const void *a, const void *b) {{ {body} }}
+static void sort(int *all, compare given) {{ qsort(all, 3, sizeof *all, given); }}
+int main(void)
+{{
+    int all[] = {{3, 1, 2}};
+    qsort(all, 3, sizeof *all, {given});
+    sort(all, by_key);
+    return all[0];
+}}
+"
+        ));
+        assert_eq!(program.unsupported, [], "{body}");
+        let mut notes = program.notes.iter().filter_map(|n| {
+            let (_, rest) =
+                n.split_once("비교 함수가 음수, 0, 양수 가운데 하나를 돌려주지 않습니다(")?;
+            Some(rest.split_once(')')?.0.to_string())
+        });
+        let note = notes.next();
+        assert_eq!(notes.next(), None, "{body}");
+        note
+    };
+    for (body, left_out) in [
+        // The three of the public programs, the fourth and the fifth.
+        ("return KEY(a) > KEY(b);", Some("음수")),
+        (
+            "if (KEY(a) >= KEY(b)) return 1; else return 0;",
+            Some("음수"),
+        ),
+        ("return KEY(a) < KEY(b) ? -1 : 1;", Some("0")),
+        ("return !(KEY(a) <= KEY(b));", Some("음수")),
+        (
+            "int less = KEY(a) < KEY(b); if (less) return (int)(0); return (KEY(a) != KEY(b));",
+            Some("음수"),
+        ),
+        ("return -(KEY(a) < KEY(b));", Some("양수")),
+        ("return KEY(a) < KEY(b) ? -1 : 0;", Some("양수")),
+        // All three answers, or one that is not to be seen.
+        ("return KEY(a) < KEY(b) ? -1 : KEY(a) > KEY(b);", None),
+        (
+            "if (KEY(a) < KEY(b)) return -1; if (KEY(a) > KEY(b)) return 1; return 0;",
+            None,
+        ),
+        ("return (KEY(a) > KEY(b)) - (KEY(a) < KEY(b));", None),
+        ("return KEY(a) - KEY(b);", None),
+        ("if (a == b) return 0; return memcmp(a, b, 4);", None),
+        ("int more = KEY(a) > KEY(b); return more;", None),
+        // Everything is equal: both leave the array as it is.
+        ("(void)a; (void)b; return 0;", None),
+    ] {
+        let wanted = left_out.map(|answer| format!("by_key: {answer}"));
+        for given in ["by_key", "&by_key", "(compare)by_key"] {
+            assert_eq!(noted(body, given), wanted, "{body} {given}");
+        }
+    }
+}
+
+/// The comparison is the one the call sees: a static function of the same
+/// name in another file says nothing, and a program with a `qsort` of its
+/// own does not sort as glibc does.
+#[test]
+fn the_comparison_noted_is_the_one_given_to_the_library_s_qsort() {
+    let notes = |own: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let by = |answer: &str| {
+            format!("static int by(const void *a, const void *b) {{ return {answer}; }}\n")
+        };
+        let more = "*(const int *)a > *(const int *)b";
+        let all = "*(const int *)a - *(const int *)b";
+        for (name, source) in [
+            (
+                "a.c",
+                format!("{}int first(void) {{ return by(0, 0); }}\n", by(more)),
+            ),
+            (
+                "b.c",
+                format!(
+                    "#include <stdlib.h>\n{}void second(int *v) {{ qsort(v, 2, sizeof *v, by); }}\n",
+                    by(all)
+                ),
+            ),
+            (
+                "main.c",
+                format!(
+                    "{own}#include \"by.h\"\nint main(void)\n{{\n    int v[] = {{2, 1}};\n    qsort(v, 2, sizeof *v, by_more);\n    return v[0];\n}}\n"
+                ),
+            ),
+            (
+                "by.h",
+                "int by_more(const void *a, const void *b);\n".to_string(),
+            ),
+            (
+                "by.c",
+                format!(
+                    "#include \"by.h\"\nint by_more(const void *a, const void *b) {{ return {more}; }}\n"
+                ),
+            ),
+        ] {
+            fs::write(dir.path().join(name), source).unwrap();
+        }
+        let notes = extract_c(dir.path(), None).unwrap().notes;
+        let notes = notes.into_iter().filter(|n| n.contains("비교 함수가 음수"));
+        notes.collect::<Vec<_>>()
+    };
+    let noted = notes("#include <stdlib.h>\n");
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert!(noted[0].contains("(by_more: 음수)"), "{noted:?}");
+    let own = "#include <stddef.h>\nstatic void qsort(void *v, size_t n, size_t size, int (*by)(const void *, const void *)) { (void)v; (void)n; (void)size; (void)by; }\n";
+    assert_eq!(notes(own), [""; 0]);
+}
+
 /// Issue #184: `rand` gives glibc's numbers for a seed the program knows.
 /// Where the seed may change from run to run the call that gives it is
 /// listed: `time` always, `getpid` and its kin only in a program that calls
@@ -591,6 +713,109 @@ fn a_function_c_runs_by_itself_is_reached() {
             assert!(note.contains(want), "{note}");
         }
     }
+}
+
+/// Issue #316: the runtime's `exit` calls what `atexit` was given and every
+/// `destructor`, and these functions end a C program without either. Only a
+/// program that has one of the two is told apart by it, so `abort` alone
+/// goes on to the model.
+#[test]
+fn an_end_that_skips_what_runs_at_exit_is_outside_v1() {
+    const HEAD: &str = "#include <signal.h>\n#include <stdlib.h>\n#include <unistd.h>\nstatic void bye(void) { }\n";
+    const LAST: &str = "__attribute__((destructor)) static void last(void) { }\n";
+    const ENDS: [&str; 5] = [
+        "_exit(3)",
+        "_Exit(3)",
+        "quick_exit(3)",
+        "abort()",
+        "raise(SIGTERM)",
+    ];
+    let skips = |line: u32, name: &str| {
+        let what = format!("{name}, which skips atexit functions and destructors");
+        vec![(line, what)]
+    };
+    let listed = |functions: &str, body: &str| {
+        outside_calls(&format!(
+            "{HEAD}{functions}int main(void)\n{{\n    {body}\n    return 0;\n}}\n"
+        ))
+    };
+    for end in ENDS {
+        let name = end.split('(').next().unwrap();
+        let (_, calls) = listed("", &format!("atexit(bye); {end};"));
+        assert_eq!(calls, skips(7, name), "atexit");
+        let (_, calls) = listed(LAST, &format!("{end};"));
+        assert_eq!(calls, skips(8, name), "destructor");
+        // Far from `main`, and only named.
+        let die = format!("static void die(void) {{ {end}; }}\n");
+        let (_, calls) = listed(&die, "atexit(bye); die();");
+        assert_eq!(calls, skips(5, name), "die");
+        let (_, calls) = listed("", &format!("atexit(bye); (void)&{name};"));
+        assert_eq!(calls, skips(7, name), "&{name}");
+
+        // Nothing runs at the end, or it is not known to.
+        for (functions, body) in [
+            ("", format!("(void)bye; {end};")),
+            (
+                "static void unused(void) { atexit(bye); }\n",
+                format!("{end};"),
+            ),
+            (
+                "static int own(void (*f)(void)) { return f != 0; }\n",
+                format!("own(bye); {end};"),
+            ),
+        ] {
+            assert_eq!(listed(functions, &body).1, [], "{functions}{body}");
+        }
+        // A function `main` does not reach is noted.
+        let (program, calls) = listed(&die, "atexit(bye);");
+        assert_eq!(calls, [], "{die}");
+        let noted = format!("(die: {name})");
+        let noted = program.notes.iter().filter(|n| n.contains(&noted)).count();
+        assert_eq!(noted, 1, "{:?}", program.notes);
+    }
+    // The program's own `abort`, and its own `atexit`.
+    let own = |own: &str, body: &str| {
+        outside_calls(&format!(
+            "static void bye(void) {{ }}\n{own}int main(void) {{ {body} return 0; }}\n"
+        ))
+        .1
+    };
+    let abort = "int atexit(void (*f)(void));\nstatic void abort(void) { }\n";
+    assert_eq!(own(abort, "atexit(bye); abort();"), []);
+    let atexit = "void abort(void);\nstatic int atexit(void (*f)(void)) { return f != 0; }\n";
+    assert_eq!(own(atexit, "atexit(bye); abort();"), []);
+}
+
+/// Issue #316: the runtime has no list for `on_exit` and `at_quick_exit`,
+/// and nothing sends or waits for a signal, whatever else the program has.
+#[test]
+fn other_ways_to_run_at_exit_and_signals_sent_are_outside_v1() {
+    let (_, calls) = outside_calls(
+        "#define _GNU_SOURCE
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
+static void bye(void) { }
+static void left(int status, void *all) { (void)status; (void)all; }
+static void unused(void) { pause(); }
+int main(void)
+{
+    on_exit(left, 0);
+    at_quick_exit(bye);
+    alarm(5);
+    if (kill(1, 0)) pause();
+    return 0;
+}
+",
+    );
+    let wanted = [
+        (10, "on_exit"),
+        (11, "at_quick_exit"),
+        (12, "alarm"),
+        (13, "kill"),
+        (13, "pause"),
+    ];
+    assert_eq!(calls, wanted.map(|(line, name)| (line, name.to_string())));
 }
 
 /// Issue #316: a function outside v1 was found only as the callee of a
@@ -1225,6 +1450,102 @@ fn program_of(source: &str) -> Program {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("main.c"), source).unwrap();
     extract_c(dir.path(), None).unwrap()
+}
+
+/// Issues #295, #316 and #343: a macro, a language version or an include
+/// folder the build command gives by another name, or hands on with `-Wp,`,
+/// `-Xpreprocessor` or `-Xclang`, was left out without a word or read in
+/// another order. The values are those the program itself prints, built by
+/// the same clang with the same flags.
+#[test]
+fn a_flag_is_read_in_every_spelling_and_order_the_compiler_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("inc")).unwrap();
+    fs::write(src.join("inc/deep.h"), "#define DEPTH 7\n").unwrap();
+    fs::write(
+        src.join("main.c"),
+        "#include <stdio.h>
+#define LAST(a, b) b
+#ifndef MODE
+#define MODE 1
+#endif
+#if __has_include(\"deep.h\")
+#include \"deep.h\"
+#else
+#define DEPTH 0
+#endif
+static const int mode = MODE;
+static const int depth = DEPTH;
+static const int half = 10 //**/ 2
+    ;
+int main(void) { printf(\"%d %d %d\\n\", mode, depth, half); return 0; }
+",
+    )
+    .unwrap();
+    let clang = rustport::frontend_c::clang_program().unwrap();
+    let bin = dir.path().join("prog");
+    for (flags, values) in [
+        ("-O2", [1, 0, 10]),
+        ("--define-macro=MODE=2", [2, 0, 10]),
+        ("--define-macro MODE=2", [2, 0, 10]),
+        ("-DMODE=2 --undefine-macro=MODE", [1, 0, 10]),
+        ("-D MODE=2 --undefine-macro MODE", [1, 0, 10]),
+        ("--include-directory={src}/inc", [1, 7, 10]),
+        ("--include-directory {src}/inc", [1, 7, 10]),
+        ("--std=c89", [1, 0, 5]),
+        ("--std c89", [1, 0, 5]),
+        ("-Wp,-DMODE=2", [2, 0, 10]),
+        ("-Wp,-D,MODE=2,-I{src}/inc", [2, 7, 10]),
+        ("-Wp,-MD,main.d -Wp,-DMODE=2", [2, 0, 10]),
+        // What is handed on wins over the command's own macros, not over
+        // its `-std`.
+        ("-Wp,-DMODE=2 -DMODE=3", [2, 0, 10]),
+        ("-Wp,-DMODE=2 -UMODE", [2, 0, 10]),
+        ("-DMODE=2 -Wp,-UMODE", [1, 0, 10]),
+        ("-std=c11 -Wp,-std=c89", [1, 0, 10]),
+        ("-Xpreprocessor -DMODE=2 -UMODE", [2, 0, 10]),
+        ("-Xpreprocessor -D -Xpreprocessor MODE=2", [2, 0, 10]),
+        // One flag, comma and all, where `-Wp,` would make two.
+        ("-Xpreprocessor -DMODE=LAST(3,4)", [4, 0, 10]),
+        ("-Xclang -DMODE=2 -UMODE", [2, 0, 10]),
+        ("-Xclang -D -Xclang MODE=2", [2, 0, 10]),
+        ("-Xclang -DMODE=2 -Xpreprocessor -DMODE=3", [2, 0, 10]),
+        ("-std=c11 -Xclang -std=c89", [1, 0, 5]),
+    ] {
+        let words = |flags: &str| flags.split(' ').map(String::from).collect::<Vec<_>>();
+        let real = flags.replace("{src}", src.to_str().unwrap());
+        let built = Run::new(&clang)
+            .args(words(&real))
+            .args(["-w", "-o"])
+            .args([&bin, &src.join("main.c")])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&built.stderr);
+        assert!(built.status.success(), "{flags}: {errors}");
+        let printed = Run::new(&bin).output().unwrap().stdout;
+        let wanted = values.map(|v| v.to_string()).join(" ");
+        assert_eq!(String::from_utf8_lossy(&printed).trim(), wanted, "{flags}");
+
+        let mut build = vec!["clang".to_string()];
+        build.extend(words(flags));
+        build.extend(["-o", "{bin}", "{src}/main.c"].map(String::from));
+        let program = extract_c(&src, Some(&build)).unwrap();
+        let read = ["mode", "depth", "half"].map(|name| {
+            let mut items = module(&program, "main.c").items.iter();
+            items.find_map(|i| match i {
+                Item::Const(c) if c.name == name => c.literal.as_ref()?.as_i64(),
+                _ => None,
+            })
+        });
+        assert_eq!(read, values.map(Some), "{flags}");
+    }
+
+    // gcc reads this macro and clang does not.
+    let build = ["cc", "-Wp,-MD,main.d,-DMODE=2", "{src}/main.c"].map(String::from);
+    let error = extract_c(&src, Some(&build)).unwrap_err().to_string();
+    assert!(error.contains("gcc와 clang이 다르게 읽습니다"), "{error}");
 }
 
 /// Issue #316: `-fopenmp` was left out without a word. The program is read

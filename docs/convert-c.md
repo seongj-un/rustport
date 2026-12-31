@@ -20,7 +20,9 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
    - 플래그는 `sample.toml`의 `[original] build`에서 가져옵니다. 구문 트리를 바꾸는 것만 남깁니다.
      - 남기는 것: `-std=`, `-D`, `-U`, `{src}` 안의 `-I`. 그 앞에 `-fsigned-char`를 더합니다(아래 "`char`의 부호").
      - 버리는 것: 경고, 최적화, `-o`, 링크 플래그
-     - 사용법 오류로 멈추는 것: `{src}` 밖의 `-I`, `{src}/` 밖의 `.c` 파일, `-include` 같은 v1 밖 플래그, `char`의 부호를 없애는 `-funsigned-char`와 `-fno-signed-char`(`--unsigned-char`, `--no-signed-char`도 같음), 안의 플래그를 볼 수 없는 응답 파일(`@flags.txt`)(issue #192)
+     - 사용법 오류로 멈추는 것: `{src}` 밖의 `-I`, `{src}/` 밖의 `.c` 파일, `-include`, `-imacros`, `-isystem`, `-iquote`, `-idirafter`(값을 붙여 쓴 `-includem.h`도 같음), `-x`, `char`의 부호를 없애는 `-funsigned-char`와 `-fno-signed-char`(`--unsigned-char`, `--no-signed-char`도 같음), 안의 플래그를 볼 수 없는 응답 파일(`@flags.txt`)과 clang의 설정 파일(`--config=flags.cfg`)(issue #192, #295)
+     - 긴 이름도 같은 플래그로 봅니다(issue #295, #316, #343). `--define-macro=N=1`과 `--define-macro N=1`은 `-DN=1`이고, `--undefine-macro`, `--include-directory`, `--std`, `--include`, `--imacros`, `--include-directory-after`도 그렇습니다.
+     - `-Wp,-DN=1`, `-Xpreprocessor -DN=1`, `-Xclang -DN=1`처럼 컴파일러 안쪽으로 넘기는 것도 하나씩 풀어 위의 규칙대로 남기거나 버리거나 멈춥니다. 남길 때는 넘기는 방식을 그대로 둡니다. 컴파일러가 이것을 적힌 자리와 다른 차례로 읽기 때문입니다. gcc 14와 clang 18 모두 `-Wp,-DN=2 -UN`은 `N`을 정의하고, `-std=c11 -Wp,-std=c89`는 C11로 읽습니다. `-Wp,-MD,main.d,-DN=1`은 gcc만 `N`을 정의하므로 멈춥니다. `-DN=1`을 따로 적으면 됩니다.
    - build 명령이 없으면 `src`의 `.c` 파일을 모두 `-std=c11`로 읽습니다.
    - 파일은 `./main.c`처럼 `./`를 붙여 넘깁니다. `@args.c`나 `-x.c` 같은 이름이 응답 파일이나 옵션으로 읽히지 않게 하려는 것입니다(issue #28).
    - 구문 트리는 최상위 선언을 하나씩 읽고, 프로젝트 파일(`src`의 `.c`와 `.h`)의 선언만 남깁니다. 시스템 헤더의 선언(트리의 대부분)은 읽는 즉시 버리므로 트리 전체를 메모리에 두지 않습니다.
@@ -84,14 +86,19 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
     - `(sscanf with a character outside ASCII in its format)`: glibc가 로케일에 따라 다르게 읽음
   - 위치 저장과 버퍼 설정: `fgetpos`, `fsetpos`, `getdelim`, `setvbuf`, `vprintf`와 `vscanf` 계열
   - 다른 프로그램 실행: `system`, `popen`
-  - 프로세스, 스레드, 시그널, 함수 밖으로 건너뛰기(issue #317): `fork`, `vfork`, `posix_spawn`, `exec`와 `wait` 계열, `pthread_create`, `thrd_create`, `signal`, `sigaction`, `setjmp`, `longjmp`(`sigsetjmp`, `siglongjmp` 포함). `main`에서 닿는 함수가 부를 때만 표시합니다. 직접 부르는 것, 함수 이름을 넘기는 것, 전역 변수의 처음 값에 있는 것, 변수의 `cleanup` 속성이나 배열의 크기(`char row[size()]`)가 부르는 것을 모두 닿는 것으로 봅니다. `constructor`나 `destructor` 속성이 붙은 함수는 C가 저절로 부르므로 `main`과 같은 출발점입니다(issue #316). 닿지 않는 함수가 부르면 멈추지 않고 `frontend_notes`에 함수 이름과 함께 남깁니다. 스레드에서 멈추는 이유는 런타임의 출력 버퍼가 스레드마다 따로 있어서, 다른 스레드가 출력한 내용이 사라질 수 있기 때문입니다. 스레드를 만들지 않고 `pthread_mutex_lock` 같은 함수만 부르면 멈추지 않습니다.
+  - 프로세스, 스레드, 시그널, 함수 밖으로 건너뛰기(issue #317): `fork`, `vfork`, `posix_spawn`, `exec`와 `wait` 계열, `pthread_create`, `thrd_create`, `signal`, `sigaction`, `kill`, `alarm`, `pause`, `setjmp`, `longjmp`(`sigsetjmp`, `siglongjmp` 포함). `main`에서 닿는 함수가 부를 때만 표시합니다. 직접 부르는 것, 함수 이름을 넘기는 것, 전역 변수의 처음 값에 있는 것, 변수의 `cleanup` 속성이나 배열의 크기(`char row[size()]`)가 부르는 것을 모두 닿는 것으로 봅니다. `constructor`나 `destructor` 속성이 붙은 함수는 C가 저절로 부르므로 `main`과 같은 출발점입니다(issue #316). 닿지 않는 함수가 부르면 멈추지 않고 `frontend_notes`에 함수 이름과 함께 남깁니다. 스레드에서 멈추는 이유는 런타임의 출력 버퍼가 스레드마다 따로 있어서, 다른 스레드가 출력한 내용이 사라질 수 있기 때문입니다. 스레드를 만들지 않고 `pthread_mutex_lock` 같은 함수만 부르면 멈추지 않습니다.
+  - 끝날 때 부를 함수를 건너뛰는 끝(issue #316): `_exit`, `_Exit`, `quick_exit`, `abort`, `raise`는 `atexit`에 넘긴 함수와 `destructor`를 부르지 않고 프로그램을 끝냅니다. 런타임의 끝은 둘을 모두 부르는 `c::exit` 하나뿐이라, `main`에서 닿는 곳이 `atexit`을 부르거나 `destructor`가 있는 프로그램에서만 표시합니다(`(abort, which skips atexit functions and destructors)`). 둘 다 없으면 표시하지 않습니다. `abort`는 공개 C 프로그램 2,613개 가운데 40개가 부르고, 그 가운데 `atexit`이 있는 1개는 `sigaction` 때문에 먼저 멈춥니다. 런타임에 없는 목록에 함수를 더하는 `on_exit`과 `at_quick_exit`은 늘 표시합니다(공개 0곳).
   - 위의 함수는 부르는 곳뿐 아니라 이름이 나오는 곳에서 모두 표시합니다(issue #316). `(*signal)(...)`, `set = signal`, 전역 변수의 처음 값(`static clock_of now = time;`), `cleanup(wait)`, `char row[wait(0) + 2]`가 그렇습니다. 파일 작업과 `scanf` 계열은 직접 부를 때만 표시합니다. 다른 이름으로 선언한 것(`int w(int *) __asm__("wait");`)은 알아보지 못합니다.
   - OpenMP(issue #316): 빌드 명령에 `-fopenmp`가 있어도 멈추지 않습니다. `#pragma omp`를 없는 것으로 보고 읽고, `_OPENMP`가 있을 때만 쓰는 코드는 빠집니다. 변환한 코드는 스레드 하나로 계산하므로, 결과가 스레드 수나 계산하는 순서에 따라 달라지면(출력하는 순서, `reduction`으로 더한 실수) 원본과 다를 수 있습니다. `frontend_notes`에 이 안내를 남깁니다. `-fno-openmp`는 앞에 있는 `-fopenmp`만, `-fno-openmp-simd`는 앞에 있는 `-fopenmp-simd`만 끕니다.
   - 같은 이름의 함수를 프로젝트가 직접 정의했으면 표시하지 않습니다. 선언만 했으면(`int fork(void);`) 라이브러리 함수로 보고 표시합니다. 문자열과 메모리 함수(`strlen`, `memcpy`, `malloc`)는 모델이 Rust 타입으로 옮기므로 범위 안입니다. `write`, `strtok`, `opendir`처럼 모델이 `std`로 옮길 수 있는 것도 표시하지 않습니다.
-- `qsort`의 같은 값 순서(issue #219): glibc의 `qsort`는 병합 정렬이라 같은 값끼리 원래 순서가 남습니다. 변환한 코드가 쓰는 `sort_by`도 안정 정렬이므로 결과가 같습니다. 2.35부터 2.42까지는 소스를 읽었고, 2.39와 2.41은 실행해서 확인했습니다. 다음 세 경우는 다를 수 있습니다. `qsort`를 쓰면 앞의 두 가지를 `frontend_notes`에 남깁니다.
+- `qsort`의 같은 값 순서(issue #219): glibc의 `qsort`는 병합 정렬이라 같은 값끼리 원래 순서가 남습니다. 변환한 코드가 쓰는 `sort_by`도 안정 정렬이므로 결과가 같습니다. 2.35부터 2.42까지는 소스를 읽었고, 2.39와 2.41은 실행해서 확인했습니다. 다음 네 경우는 다를 수 있습니다. `qsort`를 쓰면 앞의 두 가지를 `frontend_notes`에 남깁니다.
   - 정렬용 임시 버퍼를 얻지 못할 때: glibc가 안정 정렬이 아닌 방법으로 바꿉니다. 2.38까지는 버퍼가 실제 메모리의 4분의 1을 넘거나 `malloc`이 실패하면 퀵 정렬, 2.39부터는 `malloc`이 실패하면 힙 정렬입니다. 1024바이트보다 작은 버퍼는 스택에 두므로 해당하지 않습니다.
   - 비교 함수가 출력하거나 입력을 읽을 때: 어느 두 값을 어떤 순서로 비교하는지가 `sort_by`와 다릅니다.
-  - 비교 함수의 답이 앞뒤가 맞지 않을 때: 값에 `NaN`이 섞이면 결과가 다릅니다. 작을 때도 0을 돌려주는 `return a > b;`는 glibc에서는 바르게 정렬되지만, 답을 그대로 `Ordering`으로 바꾸면 정렬되지 않습니다. `a.cmp(b)`로 옮겨야 합니다.
+  - 비교 함수의 답이 앞뒤가 맞지 않을 때: 값에 `NaN`이 섞이면 결과가 다릅니다.
+  - 비교 함수가 음수, 0, 양수 가운데 하나를 돌려주지 않을 때: glibc는 앞의 값을 뒤의 값과 비교한 답이 양수일 때만 뒤의 값을 앞에 두고, Rust의 `sort_by`는 뒤의 값을 앞의 값과 비교한 답이 `Less`일 때만 그렇게 합니다. 그래서 답을 그대로 `Ordering`으로 바꾸면 결과가 다릅니다. `return`이 비교식, `!`, 정수 리터럴, `? :`로만 되어 있으면 알아보고, 함수 이름과 빠진 답을 `frontend_notes`에 적습니다(`by_key: 음수`). 프롬프트에는 넣지 않습니다. `qsort`를 부르는 공개 C 파일 133개에서 5곳입니다.
+    - `return a > b;`(음수 없음): glibc에서는 바르게 정렬되고, 그대로 바꾼 `sort_by`는 순서를 바꾸지 않습니다. `a.cmp(b)`로 옮겨야 합니다.
+    - `return a >= b;`(음수 없음)와 `return a < b ? -1 : 1;`(0 없음): glibc에서는 정렬되면서 같은 값끼리 순서가 뒤집힙니다. `a.cmp(b)`로 옮기면 같은 값의 순서가 다릅니다.
+    - `return -(a < b);`(양수 없음): glibc는 순서를 바꾸지 않고, 그대로 바꾼 `sort_by`는 정렬합니다.
 - `bsearch`가 찾는 원소(issue #219): 키와 같은 원소가 여럿이면 C 표준은 어느 것을 찾는지 정하지 않습니다. glibc는 늘 같은 순서로 가운데를 고르므로 원본의 결과는 정해져 있고, Rust의 `binary_search_by`는 다른 원소를 고릅니다. `[k, k, k]`에서 glibc는 1번, Rust 1.100은 2번입니다. 크기 64까지의 표에 같은 키가 둘 이상 이어지는 43,680가지 가운데 39,678가지가 다릅니다. 정렬되지 않은 배열을 찾을 때도 결과가 다를 수 있습니다. 그래서 `bsearch`를 부르는 프로그램에는 glibc와 같은 순서로 찾는 `c::bsearch_by`를 알리고 `binary_search_by`를 쓰지 말라고 적습니다. 모델이 그대로 따르는지는 따로 검사하지 않습니다.
 - 폭이 없는 `%s`와 `%[`(issue #184): 배열보다 긴 값은 C에서 정의되지 않은 동작입니다. 변환은 하고 `frontend_notes`에 남깁니다. 변환한 프로그램은 그런 값을 만나면 `outside rustport v1`이라는 말과 함께 멈춥니다.
 
