@@ -32,6 +32,9 @@ pub(super) enum SetValue {
     /// The same in an entry of a view that cannot change the map: each walk
     /// makes other ones, and an `equals` does not ask one about itself.
     ThrowsInView,
+    /// The same in an entry of `partitioningBy`: each walk makes other ones.
+    ThrowsAnew,
+    /// Each walk makes other ones here too.
     ThrowsNotSupported,
 }
 
@@ -106,7 +109,11 @@ impl SimpleEntry {
 
 impl<K: Object, V: Object> Entry<K, V> {
     pub(super) fn over(data: Rc<Pair<K, V>>, set: SetValue) -> Entry<K, V> {
-        let itself = (set == SetValue::ThrowsInView).then(|| Rc::new(()));
+        let is_anew = match set {
+            SetValue::Works | SetValue::WorksInTable | SetValue::Throws => false,
+            SetValue::ThrowsInView | SetValue::ThrowsAnew | SetValue::ThrowsNotSupported => true,
+        };
+        let itself = is_anew.then(|| Rc::new(()));
         Entry { data, set, itself }
     }
 
@@ -149,7 +156,9 @@ impl<K: Object, V: Object> Entry<K, V> {
                 }
                 self.data.set_value(value)
             }
-            SetValue::Throws | SetValue::ThrowsInView => unsupported_operation(),
+            SetValue::Throws | SetValue::ThrowsInView | SetValue::ThrowsAnew => {
+                unsupported_operation()
+            }
             SetValue::ThrowsNotSupported => throw(Throwable::new(
                 "java.lang.UnsupportedOperationException",
                 "not supported",

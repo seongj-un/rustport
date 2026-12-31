@@ -18,6 +18,8 @@ mod asked;
 mod cases;
 #[path = "tests_held.rs"]
 mod held;
+#[path = "tests_itself.rs"]
+mod itself;
 #[path = "tests_maps.rs"]
 mod maps;
 

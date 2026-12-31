@@ -70,6 +70,6 @@ impl<V: Object> MapOps<bool, V> for Partition<V> {
     }
 
     fn set_value(&self) -> SetValue {
-        SetValue::Throws
+        SetValue::ThrowsAnew
     }
 }
