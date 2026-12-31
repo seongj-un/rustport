@@ -190,11 +190,11 @@ func (x *extractor) holdsParts(t types.Type) bool {
 		return got
 	}
 	found := false
-	seen := map[types.Type]bool{}
+	seen, many := map[types.Type]bool{}, instances{}
 	for todo := []types.Type{t}; len(todo) > 0 && !found; {
 		t := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
-		if seen[t] {
+		if seen[t] || many.beyond(t) {
 			continue
 		}
 		seen[t] = true

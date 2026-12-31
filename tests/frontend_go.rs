@@ -949,6 +949,57 @@ func main() {
     }
 }
 
+/// Issue #231: `type grow[P any] struct{ next *grow[*P] }` is an error in Go,
+/// for it has no end. In a module that uses cgo the errors are passed over,
+/// and the frontend went on through the instances of it forever.
+#[test]
+fn a_generic_type_without_an_end_leaves_its_reason() {
+    let text = "import \"C\"
+
+type Command interface{ Run() }
+
+type say struct {
+	m map[string]int
+	g *grow[int]
+}
+
+func (s *say) Run() { s.m[\"a\"]++ }
+
+type grow[P any] struct {
+	n    int
+	next FIELD
+}
+
+var commands = map[string]Command{}
+
+var all grow[string]
+
+func open(g *grow[int]) *say {
+	s := &say{g: g}
+	commands[\"b\"] = s
+	return s
+}
+
+func main() {
+	var g grow[int]
+	h := g
+	commands[\"a\"] = &say{map[string]int{}, &h}
+	open(&g).Run()
+	all.next = g.next
+}
+";
+    for field in [
+        "*grow[*P]",
+        "*grow[[]P]",
+        "grow[*P]",
+        "map[string]grow[map[string]P]",
+    ] {
+        let program = program_of(&text.replace("FIELD", field));
+        let first = &program.unsupported[0];
+        assert_eq!(first.construct, "cgo (import \"C\")", "{field}");
+    }
+}
+
 /// Issue #231: a value of an outside package has no type here. Wherever it
 /// is next to a pointer that is followed, the reason is the import; a method
 /// that gave one to a standard function ended the frontend with a panic.
