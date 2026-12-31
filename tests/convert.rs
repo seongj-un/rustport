@@ -15,8 +15,9 @@ use std::path::Path;
 
 use common::{repo, rustport, shared_target, stderr_text, stdout_text};
 use rustport::convert::{self, ConvertOptions};
-use rustport::fill::Limits;
+use rustport::fill::{DEFAULT_LIMITS, Limits};
 use rustport::llm::{LlmBackend, LlmError, LlmRequest, LlmResponse};
+use rustport::skeleton::{Skeleton, Slot};
 
 /// Answers from a list, one per request, and keeps the prompts.
 struct Scripted {
@@ -237,6 +238,191 @@ fn a_function_that_keeps_failing_goes_back_to_todo_and_the_call_limit_stops() {
         report["stopped"].as_str().unwrap().contains("상한(2회)"),
         "{report:#}"
     );
+}
+
+/// Converts `project` in this process, at most `max_calls` requests, with
+/// an answer for every module of its skeleton (`body` writes each function
+/// asked for). The skeleton, the report, and how often the model was asked.
+fn convert_answering(
+    project: &Path,
+    out: &Path,
+    max_calls: usize,
+    body: impl Fn(&Slot) -> String,
+) -> (Skeleton, serde_json::Value, usize) {
+    let options = ConvertOptions {
+        project: project.to_path_buf(),
+        out: out.to_path_buf(),
+        lang: None,
+        model: "scripted".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(shared_target("convert-shout")),
+        skeleton_only: false,
+    };
+    let isolation = convert::isolation().unwrap();
+    let input = convert::read_input(project, None).unwrap();
+    convert::prepare_out(out).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let answers: Vec<String> = skeleton
+        .modules
+        .iter()
+        .map(|m| skeleton.module_slots(&m.name))
+        .map(|slots| slots.into_iter().filter(|s| s.rule_body.is_none()))
+        .map(|slots| slots.map(&body).collect::<Vec<_>>().join("\n"))
+        .filter(|code| !code.is_empty())
+        .map(|code| format!("```rust\n{code}\n```"))
+        .collect();
+    let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
+    let backend = Scripted::new(&answers);
+    let limits = Limits {
+        max_calls,
+        ..DEFAULT_LIMITS
+    };
+    let complete = rustport::verify::run_with(
+        &input, &skeleton, &options, isolation, &backend, None, limits,
+    )
+    .unwrap();
+    let report = fs::read_to_string(out.join("rustport-report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["complete"], complete);
+    let asked = backend.prompts.borrow().len();
+    (skeleton, report, asked)
+}
+
+/// Issue #416: each module with something to fill takes a request, so a
+/// program with more of them than the call limit stops before the first
+/// one. As many as the limit go on. A module the rules write whole is not
+/// asked about and not counted.
+#[test]
+fn more_modules_to_fill_than_calls_stop_before_the_first_call() {
+    let _serial = serial();
+    for (to_fill, calls) in [(40, 40), (41, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = vec![("limits.py".to_string(), "LIMIT = 3\n".to_string())];
+        let mut main = "from limits import LIMIT\n".to_string();
+        let mut sum = "LIMIT".to_string();
+        for i in 1..to_fill {
+            files.push((
+                format!("m{i}.py"),
+                format!("def f{i}(n: int) -> int:\n    return n\n"),
+            ));
+            main.push_str(&format!("from m{i} import f{i}\n"));
+            sum.push_str(&format!(" + f{i}({i})"));
+        }
+        main.push_str(&format!("\n\ndef total() -> int:\n    return {sum}\n"));
+        files.push(("main.py".to_string(), main));
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(file, text)| (file.as_str(), text.as_str()))
+            .collect();
+
+        // The command, with an empty replay folder: a call would keep its
+        // request there. A stop ends it like every other stop.
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let (code, stdout, report) = convert_python(
+            dir.path(),
+            &files,
+            &["--replay".as_ref(), replay.as_os_str()],
+        );
+        assert_eq!(code, Some(1), "{stdout}");
+        let kept = fs::read_dir(&replay).unwrap().count();
+        assert_eq!(kept, usize::from(calls > 0), "{stdout}");
+        assert_eq!(report["llm"]["calls"], usize::from(calls > 0));
+
+        let (skeleton, report, asked) = convert_answering(
+            &dir.path().join("project"),
+            &dir.path().join("answered"),
+            DEFAULT_LIMITS.max_calls,
+            |slot| {
+                let body = if slot.ts_name == "total" { "0" } else { "n" };
+                format!("{} {{ {body} }}", slot.signature.as_deref().unwrap())
+            },
+        );
+        assert_eq!(skeleton.modules.len(), to_fill + 1);
+        assert_eq!(asked, calls, "{report:#}");
+        assert_eq!(report["llm"]["calls"], calls);
+        assert_eq!(report["complete"], calls > 0, "{report:#}");
+        if calls > 0 {
+            assert!(report["stopped"].is_null(), "{report:#}");
+            continue;
+        }
+        let why = "채울 모듈이 41개로 LLM 호출 상한(40회)보다 많아 모델을 부르지 않고 멈췄습니다(모듈마다 한 번은 물어야 합니다). 케이스가 있는 샘플이면 함수를 골라 convert --partial로 옮길 수 있고(고를 함수는 suggest가 보여 줍니다), 뼈대만 쓰려면 --skeleton-only를 붙이세요";
+        assert_eq!(report["stopped"], why);
+        assert!(stdout.contains(&format!("멈춘 이유: {why}\n")), "{stdout}");
+        assert_eq!(report["builds"], 0);
+        assert_eq!(report["counts"]["failed"], to_fill);
+        // The skeleton is left, as after a stop at the first call.
+        let left = fs::read_to_string(dir.path().join("answered/src/m1.rs")).unwrap();
+        assert!(left.contains("todo!()"), "{left}");
+
+        // The skeleton alone asks nothing, so it does not stop.
+        let alone = tempfile::tempdir().unwrap();
+        let (code, stdout, _) = convert_python(alone.path(), &files, &["--skeleton-only".as_ref()]);
+        assert_eq!(code, Some(0), "{stdout}");
+    }
+}
+
+/// Issue #416: a C header whose type the rules leave to the model is asked
+/// about without a function in it, and counts. A Go package is one module,
+/// and Go has no partial conversion, so its stop does not name one.
+#[test]
+fn a_c_header_with_a_type_and_a_go_package_count_as_modules_to_fill() {
+    let _serial = serial();
+    let partial = "케이스가 있는 샘플이면 함수를 골라 convert --partial로 옮길 수 있고(고를 함수는 suggest가 보여 줍니다), 뼈대만 쓰려면 --skeleton-only를 붙이세요";
+    let no_partial =
+        "뼈대만 쓰려면 --skeleton-only를 붙이세요(이 언어는 부분 변환을 하지 않습니다)";
+    let programs: [(&[(&str, &str)], &str); 2] = [
+        (
+            &[
+                (
+                    "pair.h",
+                    "#ifndef PAIR_H\n#define PAIR_H\nstruct pair { char *name; int n; };\n#endif\n",
+                ),
+                (
+                    "main.c",
+                    "#include \"pair.h\"\n#include <stdio.h>\nint main(void) { struct pair p = {\"a\", 1}; printf(\"%s %d\\n\", p.name, p.n); return 0; }\n",
+                ),
+            ],
+            partial,
+        ),
+        (
+            &[
+                ("go.mod", "module app\n\ngo 1.21\n"),
+                (
+                    "twice/twice.go",
+                    "package twice\n\nfunc Twice(n int) int { return n * 2 }\n",
+                ),
+                (
+                    "main.go",
+                    "package main\n\nimport (\n\t\"app/twice\"\n\t\"fmt\"\n)\n\nfunc main() { fmt.Println(twice.Twice(2)) }\n",
+                ),
+            ],
+            no_partial,
+        ),
+    ];
+    for (files, instead) in programs {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("two");
+        for (file, text) in files {
+            let path = project.join("src").join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let convert = |max_calls: usize| {
+            let out = dir.path().join(format!("out-{max_calls}"));
+            convert_answering(&project, &out, max_calls, |_| "not Rust".into())
+        };
+        let (_, report, asked) = convert(1);
+        assert_eq!(asked, 0, "{report:#}");
+        let why = format!(
+            "채울 모듈이 2개로 LLM 호출 상한(1회)보다 많아 모델을 부르지 않고 멈췄습니다(모듈마다 한 번은 물어야 합니다). {instead}"
+        );
+        assert_eq!(report["stopped"], why);
+        // With a call for each it goes on.
+        let (_, report, asked) = convert(2);
+        assert_eq!(asked, 2, "{report:#}");
+    }
 }
 
 /// Issue #206: the report names a function and its file in the characters
@@ -4070,25 +4256,34 @@ fn conversion_input_and_prompts_leave_out_the_reference_crate() {
         assert!(!prompt.contains(MARKER), "{}", module.name);
         assert!(!prompt.contains("reference-rust"), "{}", module.name);
     }
-    // Nor does the recording of the real conversion hold it, a home folder
-    // or this machine's paths.
+}
+
+/// No committed recording (`tests/replay/*`, of whole and of partial
+/// conversions) holds an answer from a reference folder, a home folder, a
+/// temporary path or a login. A replay would not show it: only the prompt is
+/// part of the key, and the answer and the other fields are not.
+#[test]
+fn committed_recordings_hold_no_reference_path_or_login() {
     let home = std::env::var("HOME").unwrap_or_default();
-    for recordings in [
-        "tests/replay/ts-ledger",
-        "tests/replay/py-csvsum",
-        "tests/replay/c-wordstat",
-    ] {
+    let mut folders = std::collections::BTreeSet::new();
+    for folder in fs::read_dir(repo().join("tests/replay")).unwrap() {
+        let folder = folder.unwrap();
         let mut count = 0;
-        for entry in fs::read_dir(repo().join(recordings)).unwrap() {
+        for entry in fs::read_dir(folder.path()).unwrap() {
             let path = entry.unwrap().path();
             let text = fs::read_to_string(&path).unwrap();
             count += 1;
             for needle in [
                 MARKER,
                 "reference-rust",
+                "reference-partial",
                 "/home/",
+                "/Users/",
                 "/tmp/",
                 ".cache/rustport",
+                "sk-ant-",
+                "accessToken",
+                "refreshToken",
             ] {
                 assert!(!text.contains(needle), "{needle} in {}", path.display());
             }
@@ -4096,7 +4291,11 @@ fn conversion_input_and_prompts_leave_out_the_reference_crate() {
                 assert!(!text.contains(&home), "{}", path.display());
             }
         }
-        assert!(count > 0, "{recordings}");
+        assert!(count > 0, "{}", folder.path().display());
+        folders.insert(folder.file_name().to_string_lossy().into_owned());
+    }
+    for name in ["ts-ledger", "go-invstock", "partial-py-dupfind"] {
+        assert!(folders.contains(name), "{name} in {folders:?}");
     }
 }
 
