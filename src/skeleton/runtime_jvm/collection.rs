@@ -50,10 +50,10 @@ pub(super) trait CollectionOps<T: Object>: 'static {
         None
     }
 
-    /// Whether the JDK has only one object of this class and content, as
-    /// `List.of()`.
-    fn is_shared(&self) -> bool {
-        false
+    /// What makes this one, where the JDK has only one object for all that
+    /// it makes with this content, as for `List.of()`.
+    fn shared(&self) -> Option<&'static str> {
+        None
     }
 
     /// This same list, for one that is a `List`.
@@ -293,7 +293,7 @@ macro_rules! collection_handle {
             pub fn same(&self, other: &$handle<T>) -> bool {
                 let (a, b) = (&self.0, &other.0);
                 std::ptr::addr_eq(Rc::as_ptr(a), Rc::as_ptr(b))
-                    || a.is_shared() && b.is_shared() && a.class_name() == b.class_name()
+                    || a.shared().is_some() && a.shared() == b.shared()
                     || a.view_of().is_some() && a.view_of() == b.view_of()
             }
         }

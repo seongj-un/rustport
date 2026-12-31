@@ -236,8 +236,8 @@ impl<T: Object> CollectionOps<T> for FixedSet<T> {
         Sort::Set
     }
 
-    fn is_shared(&self) -> bool {
-        self.elements.len() == 0
+    fn shared(&self) -> Option<&'static str> {
+        (self.elements.len() == 0).then(|| self.class_name())
     }
 
     fn size(&self) -> i32 {

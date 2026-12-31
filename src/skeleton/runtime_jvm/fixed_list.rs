@@ -129,8 +129,14 @@ impl<T: Object> CollectionOps<T> for FixedList<T> {
         Some(self.list())
     }
 
-    fn is_shared(&self) -> bool {
-        self.elements.is_empty() && matches!(self.made_by, Fixed::Of | Fixed::Empty)
+    fn shared(&self) -> Option<&'static str> {
+        let maker = match self.made_by {
+            Fixed::Of => "List.of",
+            Fixed::Streamed => "Stream.toList",
+            Fixed::Empty => "Collections.emptyList",
+            _ => return None,
+        };
+        self.elements.is_empty().then_some(maker)
     }
 
     fn list_of(self: Rc<Self>) -> Option<List<T>> {

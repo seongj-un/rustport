@@ -4,8 +4,8 @@
 
 use super::super::jvm;
 use jvm::{
-    Collection, Entry, Iterator, JString, Map, Object, OrThrow, Stream, V, attempt, collectors,
-    objects,
+    ArrayList, Collection, Entry, IntStream, Iterator, JString, List, Map, Object, OrThrow, Stream,
+    V, attempt, collections, collectors, objects,
 };
 
 /// The first of the elements, of a new walk.
@@ -39,6 +39,29 @@ fn an_entry_that_each_walk_makes_is_another_one() {
     assert_eq!(told(of_two), [false, true, true]);
     assert_eq!(told(|| entry.clone()), [true, true, true]);
     assert_eq!(told(|| first(split.entry_set())), [false, true, true]);
+}
+
+/// `s.toList()` of no elements is one object, which `List.of()` is not.
+#[test]
+fn a_stream_of_nothing_gives_one_list() {
+    let none = Stream::of([1, 2]).filter(|x| Ok(x > 2)).to_list();
+    let none = none.or_throw();
+    let list = IntStream::empty().boxed().to_list().or_throw();
+    assert!(none.same(&list) && none.equals(&list));
+    let collected = Stream::empty().collect(&collectors::to_unmodifiable_list());
+    let of = List::of([]);
+    assert!(collected.or_throw().same(&of) && List::copy_of(&none).same(&of));
+    let others = [
+        of,
+        ArrayList::new(),
+        collections::empty_list(),
+        List::of([1]).sub_list(0, 0).or_throw(),
+        none.sub_list(0, 0).or_throw(),
+        Stream::of([1]).to_list().or_throw(),
+    ];
+    assert!(others.iter().all(|other| !none.same(other)));
+    let one = || Stream::of([1]).to_list().or_throw();
+    assert!(!one().same(&one()));
 }
 
 /// What `n` calls of `hasNext` and `next` give, after an exception too.
