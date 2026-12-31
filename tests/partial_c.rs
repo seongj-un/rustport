@@ -12036,6 +12036,110 @@ fn a_c_header_function_is_read_for_every_file_that_has_it() {
     }
 }
 
+const SHORTS_H: &str = r#"#ifndef SHORTS_H
+#define SHORTS_H
+long down_first(const int *p, int n);
+long down_in_step(const int *p, int n);
+long down_then(const int *p, int n);
+long down_beside_count(const int *p, int n);
+long down_from_n(const int *p, int n);
+#endif
+"#;
+
+/// Loops that start at `p[n - 1]`. The first two take the index down before
+/// they read, so they never read `p[n - 1]`.
+const SHORTS_C: &str = r#"#include "shorts.h"
+
+long down_first(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n - 1; i > 0;) {
+        i--;
+        s += p[i];
+    }
+    return s;
+}
+
+long down_in_step(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n - 1; i > 0; --i, s += p[i])
+        ;
+    return s;
+}
+
+long down_then(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n - 1; i >= 0;) {
+        s += p[i];
+        i--;
+    }
+    return s;
+}
+
+long down_beside_count(const int *p, int n)
+{
+    long s = 0, turns = 0;
+    for (int i = n - 1; i >= 0;) {
+        s += p[i];
+        i--;
+        turns++;
+    }
+    return s * turns;
+}
+
+long down_from_n(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n; i > 0;) {
+        i--;
+        s += p[i];
+    }
+    return s;
+}
+"#;
+
+const SHORTS_MAIN: &str = r#"#include <stdio.h>
+#include "shorts.h"
+
+int main(void)
+{
+    const int v[3] = {4, -1, 7};
+    printf("%ld %ld\n", down_first(v, 4), down_in_step(v, 4));
+    printf("%ld %ld %ld\n", down_then(v, 3), down_beside_count(v, 3), down_from_n(v, 3));
+    return 0;
+}
+"#;
+
+/// Issue #316: a loop down from n - 1 that takes one off before it reads
+/// reaches n - 1 items only (`main` hands three and says four), so n is no
+/// length. Before the fix the first two were candidates. One that reads
+/// first, whatever it counts after that, reaches the n-th item.
+#[test]
+fn a_c_loop_from_the_last_item_that_steps_first_is_no_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "shorts",
+        &[
+            ("shorts.h", SHORTS_H),
+            ("shorts.c", SHORTS_C),
+            ("main.c", SHORTS_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "shorts.c",
+        &[
+            ("down_first", "매개변수 n을"),
+            ("down_in_step", "매개변수 n을"),
+        ],
+        &["down_then", "down_beside_count", "down_from_n"],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every

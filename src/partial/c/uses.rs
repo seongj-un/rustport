@@ -34,13 +34,13 @@
 //!   what the loop itself changes, a flag that ends the reading early:
 //!   [`Bound::items`]); the same with an index that goes from n or n - 1
 //!   down to zero, one `--` every turn (`for (i = n; i-- > 0;)`, `while
-//!   (n) { .. p[n - 1] .. n--; }`); the end pointer `p + n`; a loop
-//!   counting n down (`while (n--)`) that steps the pointer by one `++`
-//!   every turn. Or a capacity: the byte
-//!   count of `memcpy`/`memset` and the like (an item count times `sizeof`
-//!   for wider items) being n or compared with it (`used > dst_size - 12`
-//!   before the copy); or the pair handed on to a project function whose
-//!   pair is a length ([`Uses::finish`] gives these;
+//!   (n) { .. p[n - 1] .. n--; }`), from n - 1 with the item read before
+//!   the `--`; the end pointer `p + n`; a loop counting n down
+//!   (`while (n--)`) that steps the pointer by one `++` every turn. Or a
+//!   capacity: the byte count of `memcpy`/`memset` and the like (an item
+//!   count times `sizeof` for wider items) being n or compared with it
+//!   (`used > dst_size - 12` before the copy); or the pair handed on to a
+//!   project function whose pair is a length ([`Uses::finish`] gives these;
 //!   [`crate::partial::c::facts`] follows them across functions). A bound
 //!   beside a test of an item (`i < maxlen && s[i]`) or another bound, and
 //!   a comparison after the loop (`j >= need`), are no evidence.
@@ -422,6 +422,10 @@ impl<'a> Body<'a> {
 enum Limit<'a> {
     /// The index goes up to this variable, or down from it: n as it is.
     By(&'a str),
+    /// The index goes down from this variable less one (`i = n - 1`): the
+    /// first turn is at the n-th item until it takes the index down, so
+    /// only what it reads before that is evidence.
+    LessOne(&'a str),
     /// The index is n, or a variable bound to it as it is, and the loop
     /// counts it down: its only change ([`count_down`]).
     Itself,
@@ -726,6 +730,8 @@ impl<'a> Bound<'a> {
         // a jump a carried variable decides). The first is this loop.
         let mut around = vec![(true, false)];
         let mut left = 0usize;
+        // The turn is past the n-th item ([`Limit::LessOne`]).
+        let mut past = false;
         let mut stack: Vec<Next<'a>> = self
             .turn
             .iter()
@@ -773,7 +779,10 @@ impl<'a> Bound<'a> {
                 }
                 _ => {}
             }
+            past |= matches!(self.limit, Limit::LessOne(_))
+                && change_of(n).is_some_and(|(v, _)| v == self.index);
             if !held
+                && !past
                 && let Some(p) = self.item(n, reach.own_bool)
                 && !subscript_parts(n).is_some_and(|(p, _)| carried.read_by(p, Depth::Value))
             {
@@ -2829,7 +2838,9 @@ impl<'a> Uses<'a> {
                 let below = positive && last;
                 match (as_it_is, from_last) {
                     (Some(n), _) => self.bounds.push(bound(count, Limit::By(n), last, below)),
-                    (_, Some(n)) => self.bounds.push(bound(count, Limit::By(n), last, false)),
+                    (_, Some(n)) => self
+                        .bounds
+                        .push(bound(count, Limit::LessOne(n), last, false)),
                     _ if own == Start::Untouched => {
                         self.bounds.push(bound(count, Limit::Itself, last, below));
                     }
@@ -3153,7 +3164,7 @@ impl<'a> Uses<'a> {
                     for i in resolve(&p) {
                         let n = i + 1;
                         let ends_there = match b.limit {
-                            Limit::By(v) => reaches(v, n),
+                            Limit::By(v) | Limit::LessOne(v) => reaches(v, n),
                             Limit::Itself => counts(b.index, n),
                         };
                         if params.get(n).is_some_and(|n| !n.pointer) && ends_there {
