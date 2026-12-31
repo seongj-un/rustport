@@ -159,8 +159,8 @@ target/debug/rustport convert <Java 프로젝트> --out /tmp/skel --skeleton-onl
 - 프런트엔드가 멈추는 것: 스레드, 리플렉션, 시각, 허용 목록(`frontends/java/LibraryTable.java`)에 없는 JDK 멤버와 라이브러리, 실행마다 달라지는 순서와 글. [ir.md](ir.md)의 `unsupported`에 있습니다.
   - 상위 클래스의 메서드가 실행할 때만 인터페이스의 메서드를 대신하는 클래스: `interface Greeter<T> { default String greet(T t) }`와 `class Base { public String greet(Object o) }`가 있을 때의 `class Hello extends Base implements Greeter<String>`. `javac`에게는 다른 메서드이지만 JVM은 `Base`의 것을 부릅니다. 컴파일러가 더한 메서드도 같습니다(`class Base implements Fn<CharSequence>`의 `greet(CharSequence)`는 JVM에 `greet(Object)`로도 있습니다). 한쪽 메서드의 이름을 바꾸면 됩니다(`Hello`에 `greet(String)`을 적으면 컴파일되지 않습니다).
 - 원문을 쓰인 그대로 읽으면 Java와 다른 낱말이 되는 글자(`frontends/java/Escapes.java`). Java는 낱말을 나누기 전에 유니코드 이스케이프를 그 글자로 바꾸므로 `"\u0022 + f() + \u0022"`는 `f()`를 부르는 코드인데, 규칙은 원문을 그대로 읽습니다.
-  - 멈추는 것: 리터럴과 주석 밖의 이스케이프(`spl\u0069t`), 따옴표·역슬래시·줄바꿈이 되는 이스케이프(주석 안도), 주석을 끝내는 이스케이프(`\u002a/`), 8진 이스케이프를 잇는 이스케이프(`"\1\u0032"`), 이름 속의 보이지 않는 글자(U+200D 등)
-  - 글자 하나를 나타낼 뿐인 것(`"\uAC00"`, `"\u001b[0m"`)과 이스케이프가 아닌 것(`"\\u0022"`)은 그대로 받습니다.
+  - 멈추는 것: 리터럴과 주석 밖의 이스케이프(`spl\u0069t`), 낱말을 끝내거나 다음 글자의 뜻을 바꾸는 따옴표·역슬래시·줄바꿈의 이스케이프(문자열 안의 `\u0022`, 리터럴 안의 `\u005c`, `//` 주석 안의 `\u000a`), 주석을 끝내는 이스케이프(`\u002a/`), 8진 이스케이프를 잇는 이스케이프(`"\1\u0032"`), 이름 속의 보이지 않는 글자(U+200D 등)
+  - 글자 하나를 나타낼 뿐인 것(`"\uAC00"`, `"\u001b[0m"`, `"it\u0027s"`, `'\u0022'`, 주석 안의 `\u0022`)과 이스케이프가 아닌 것(`"\\u0022"`)은 그대로 받습니다.
 - 위에 프로그램의 타입이 한 줄로 25개를 넘는 타입. 타입마다 아래의 모든 타입을 담는 enum과 위의 모든 타입으로 가는 변환을 쓰므로 뼈대가 깊이의 세제곱으로 커집니다(200단이면 139 MB).
 - 런타임에 없거나 규칙의 이름표에 아직 넣지 않은 JDK 멤버와 타입: `the JVM runtime has no java.lang.Math.sin(double)`.
   - 있는지는 런타임의 소스에서 읽습니다. 표(`library.rs`의 `TABLE`)는 어느 이름으로 찾을지만 정하므로, 런타임에 함수가 더해지면 따로 고치지 않아도 통과합니다. 본문이 `todo!()`이거나 그런 함수를 부르는 함수는 없는 것으로 칩니다.

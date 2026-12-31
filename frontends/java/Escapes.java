@@ -6,7 +6,8 @@ import java.util.BitSet;
  * the source into words (JLS 3.3), and leaves some invisible characters out of
  * names. The skeleton rules read the source as it is written.
  *
- * An escape that stands for a letter of a text, or of a comment, is read alike.
+ * An escape that stands for a letter of a text, or of a comment, is read alike:
+ * also a quote, a backslash or a line break where it is no more than that.
  */
 final class Escapes {
     private static final String OUTSIDE = "Unicode escape outside of a literal and a comment";
@@ -20,8 +21,10 @@ final class Escapes {
     /** The source as Java reads it, and where each character is written. */
     private final StringBuilder read;
     private final int[] places;
-    /** Those written as an escape that is not told of yet. */
+    /** Those written as an escape. */
     private final BitSet escaped = new BitSet();
+    /** Of these, a quote, a backslash or a line break that is a letter like any other where it stands. */
+    private final BitSet letters = new BitSet();
 
     private Escapes(Source.Unit unit, Report report) {
         this.unit = unit;
@@ -53,11 +56,7 @@ final class Escapes {
                     digits++;
                 }
                 c = (char) Integer.parseInt(text, digits, digits + 4, 16);
-                if ("\"'\\\n\r".indexOf(c) >= 0) {
-                    report.unsupported(unit, at, MARK);
-                } else {
-                    escaped.set(read.length());
-                }
+                escaped.set(read.length());
                 at = digits + 3;
             } else {
                 odd = c == '\\' && !odd;
@@ -70,15 +69,18 @@ final class Escapes {
         int at = 0;
         while (at < read.length()) {
             char c = read.charAt(at);
+            int start = at;
             if (starts("//", at)) {
                 written(at, at + 2, OUTSIDE);
                 while (at < read.length() && read.charAt(at) != '\n' && read.charAt(at) != '\r') {
                     at++;
                 }
+                letters.set(start, at);
             } else if (starts("/*", at)) {
                 written(at, at + 2, OUTSIDE);
                 at = read.indexOf("*/", at + 2) + 2;
                 written(at - 2, at, COMMENT_END);
+                letters.set(start, at);
             } else if (starts("\"\"\"", at)) {
                 at = literal("\"\"\"", at + 3);
             } else if (c == '"' || c == '\'') {
@@ -94,11 +96,22 @@ final class Escapes {
                 at = end;
             }
         }
+        for (int mark = escaped.nextSetBit(0); mark >= 0; mark = escaped.nextSetBit(mark + 1)) {
+            if (isMark(mark) && !letters.get(mark)) {
+                report.unsupported(unit, places[mark], MARK);
+            }
+        }
+    }
+
+    private boolean isMark(int at) {
+        return "\"'\\\n\r".indexOf(read.charAt(at)) >= 0;
     }
 
     /** The end of a literal whose text starts at {@code at}. */
     private int literal(String quote, int at) {
         while (!starts(quote, at)) {
+            // The other quote: a " in a '"', and a ' in a text.
+            letters.set(at, quote.equals("'") ? read.charAt(at) == '"' : read.charAt(at) == '\'');
             if (read.charAt(at++) == '\\') {
                 int first = at++;
                 int most = read.charAt(first) <= '3' ? 3 : 2;
@@ -129,7 +142,9 @@ final class Escapes {
     /** Tells of the escapes from {@code from} to {@code to}, which Java reads as something else. */
     private void written(int from, int to, String construct) {
         for (int at = escaped.nextSetBit(from); at >= 0 && at < to; at = escaped.nextSetBit(at + 1)) {
-            report.unsupported(unit, places[at], construct);
+            if (!isMark(at)) {
+                report.unsupported(unit, places[at], construct);
+            }
         }
     }
 }

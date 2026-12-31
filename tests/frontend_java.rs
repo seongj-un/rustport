@@ -6493,7 +6493,9 @@ class Texts {
     static String line = "c" @002f/ no
         + Main.secret();
     // @000a static int hidden = 1;
-    /* @000d and @0027 */
+    static char back = '@005c@005c';
+    static String block = """
+        a@0022b""";
 }
 "#;
     // None of these is a word of its own or the end of one.
@@ -6505,7 +6507,12 @@ class Texts {
         @0041 \\u0022 \7
         """,
     };
-    static final char LETTER = '@0041', BACK = '\\';
+    static final char LETTER = '@0041', BACK = '\\', QUOTE = '@0022';
+    static final String[] QUOTES = {"it@0027s", "\\@0027", "'@0027'", """
+        it@0027s
+        """};
+    /* @000d and @0027 or @0022 with @005c */
+    // @0022 + secret() + @0027 @005c
     static final int HALF = 4 / 2;
     // @002a/ and @002f, \\u000a, "@0041
     /** @2022 one @002a * / @002f ~ \\u0022 */
@@ -6552,6 +6559,7 @@ class Texts {
             ("Words.java", 6, outside),
             ("Words.java", 8, mark),
             ("Words.java", 9, mark),
+            ("Words.java", 11, mark),
         ]
     );
 }
