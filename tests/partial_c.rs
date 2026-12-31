@@ -12004,8 +12004,8 @@ int main(void)
 }
 "#;
 
-/// Issue #121: a function in a header is read once, in a file whose `bool`
-/// is the program's own if one of those that include it has one. `p += more`
+/// Issue #121: a function in a header is read in every file that includes it,
+/// also in one whose `bool` is the program's own. `p += more`
 /// moves back where `bool` is an enum with a -1, so the length goes for
 /// both. Before the fix the first file (`main.c`, with C's `bool`) alone
 /// said what it is, and `through_from` was a candidate. clang writes the
@@ -12034,6 +12034,1000 @@ fn a_c_header_function_is_read_for_every_file_that_has_it() {
         );
         assert!(wrong.is_empty(), "{main}\n{}", wrong.join("\n"));
     }
+}
+
+const SHORTS_H: &str = r#"#ifndef SHORTS_H
+#define SHORTS_H
+long down_first(const int *p, int n);
+long down_in_step(const int *p, int n);
+long down_then(const int *p, int n);
+long down_beside_count(const int *p, int n);
+long down_from_n(const int *p, int n);
+#endif
+"#;
+
+/// Loops that start at `p[n - 1]`. The first two take the index down before
+/// they read, so they never read `p[n - 1]`.
+const SHORTS_C: &str = r#"#include "shorts.h"
+
+long down_first(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n - 1; i > 0;) {
+        i--;
+        s += p[i];
+    }
+    return s;
+}
+
+long down_in_step(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n - 1; i > 0; --i, s += p[i])
+        ;
+    return s;
+}
+
+long down_then(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n - 1; i >= 0;) {
+        s += p[i];
+        i--;
+    }
+    return s;
+}
+
+long down_beside_count(const int *p, int n)
+{
+    long s = 0, turns = 0;
+    for (int i = n - 1; i >= 0;) {
+        s += p[i];
+        i--;
+        turns++;
+    }
+    return s * turns;
+}
+
+long down_from_n(const int *p, int n)
+{
+    long s = 0;
+    for (int i = n; i > 0;) {
+        i--;
+        s += p[i];
+    }
+    return s;
+}
+"#;
+
+const SHORTS_MAIN: &str = r#"#include <stdio.h>
+#include "shorts.h"
+
+int main(void)
+{
+    const int v[3] = {4, -1, 7};
+    printf("%ld %ld\n", down_first(v, 4), down_in_step(v, 4));
+    printf("%ld %ld %ld\n", down_then(v, 3), down_beside_count(v, 3), down_from_n(v, 3));
+    return 0;
+}
+"#;
+
+/// Issue #316: a loop down from n - 1 that takes one off before it reads
+/// reaches n - 1 items only (`main` hands three and says four), so n is no
+/// length. Before the fix the first two were candidates. One that reads
+/// first, whatever it counts after that, reaches the n-th item.
+#[test]
+fn a_c_loop_from_the_last_item_that_steps_first_is_no_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "shorts",
+        &[
+            ("shorts.h", SHORTS_H),
+            ("shorts.c", SHORTS_C),
+            ("main.c", SHORTS_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "shorts.c",
+        &[
+            ("down_first", "매개변수 n을"),
+            ("down_in_step", "매개변수 n을"),
+        ],
+        &["down_then", "down_beside_count", "down_from_n"],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const AGAINS_H: &str = r#"#ifndef AGAINS_H
+#define AGAINS_H
+long again_while(const int *p, int n);
+long again_for(const int *p, int n);
+long again_test(const int *p, int n);
+long once_outside(const int *p, int n);
+long once_copied(const int *p, int n);
+long once_nested(const int *p, int n, int rows);
+#endif
+"#;
+
+/// Loops that count n down beside a pointer stepped by one. In the first
+/// three the pointer is the turn's own and starts at `p` again.
+const AGAINS_C: &str = r#"#include "agains.h"
+
+long again_while(const int *p, int n)
+{
+    long s = 0;
+    while (n > 0) {
+        const int *q = p;
+        s += *q++;
+        n--;
+    }
+    return s;
+}
+
+long again_for(const int *p, int n)
+{
+    long s = 0;
+    for (; n > 0; n--) {
+        const int *q = p;
+        s += *q;
+        q += 1;
+    }
+    return s;
+}
+
+long again_test(const int *p, int n)
+{
+    long s = 0;
+    while (n-- > 0) {
+        const int *q = p, *r = q;
+        s += *r++;
+    }
+    return s;
+}
+
+long once_outside(const int *p, int n)
+{
+    long s = 0;
+    const int *q = p;
+    while (n > 0) {
+        s += *q++;
+        n--;
+    }
+    return s;
+}
+
+long once_copied(const int *p, int n)
+{
+    long s = 0;
+    while (n > 0) {
+        const int *at = p;
+        s += *at;
+        p++;
+        n--;
+    }
+    return s;
+}
+
+long once_nested(const int *p, int n, int rows)
+{
+    long s = 0;
+    for (int row = 0; row < rows; row++) {
+        const int *q = p;
+        int left = n;
+        while (left > 0) {
+            s += *q++;
+            left--;
+        }
+    }
+    return s;
+}
+"#;
+
+const AGAINS_MAIN: &str = r#"#include <stdio.h>
+#include "agains.h"
+
+int main(void)
+{
+    const int one[1] = {5}, v[3] = {4, -1, 7};
+    printf("%ld %ld %ld\n", again_while(one, 4), again_for(one, 4), again_test(one, 4));
+    printf("%ld %ld %ld\n", once_outside(v, 3), once_copied(v, 3), once_nested(v, 3, 2));
+    return 0;
+}
+"#;
+
+/// Issue #316: a pointer declared in the loop that counts n down is at `p`
+/// again every turn, so its `++` reaches `p[0]` only (`main` hands one item
+/// and says four). Before the fix the first three were candidates. One
+/// declared before the loop, also in a loop around it, walks on.
+#[test]
+fn a_c_pointer_made_anew_every_turn_is_no_walk_to_n() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "agains",
+        &[
+            ("agains.h", AGAINS_H),
+            ("agains.c", AGAINS_C),
+            ("main.c", AGAINS_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "agains.c",
+        &[
+            ("again_while", "매개변수 n을"),
+            ("again_for", "매개변수 n을"),
+            ("again_test", "매개변수 n을"),
+        ],
+        &["once_outside", "once_copied", "once_nested"],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const TWOSTEP_H: &str = r#"#ifndef TWOSTEP_H
+#define TWOSTEP_H
+long until_mark(const char *s, int n);
+long until_far_mark(const char *s, int n);
+long while_named(const char *s, int n);
+#endif
+"#;
+
+/// A flag set through a pointer to `const`: one function takes the `const`
+/// off and another stores. `skip` takes it off too, and nothing stores by
+/// what it returns.
+const TWOSTEP_C: &str = r#"#include "twostep.h"
+
+static int *unlocked(const int *p)
+{
+    return (int *)p;
+}
+
+static void mark(const int *flag)
+{
+    *unlocked(flag) = 1;
+}
+
+static int *again(const int *p)
+{
+    return unlocked(p);
+}
+
+static void put(int *to)
+{
+    *to = 1;
+}
+
+static void far_mark(const int *flag)
+{
+    put(again(flag));
+}
+
+static char *skip(const char *s)
+{
+    while (*s == ' ')
+        s++;
+    return (char *)s;
+}
+
+static int initial(const char *s)
+{
+    return skip(s)[0];
+}
+
+long until_mark(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                mark(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long until_far_mark(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                far_mark(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long while_named(const char *s, int n)
+{
+    char name[4] = " b";
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (name[0] == ' ')
+            k += s[i] == initial(name);
+    return k;
+}
+"#;
+
+const TWOSTEP_MAIN: &str = r#"#include <stdio.h>
+#include "twostep.h"
+
+int main(void)
+{
+    printf("%ld %ld %ld\n", until_mark("ab", 9), until_far_mark("ab", 9), while_named("abb", 3));
+    return 0;
+}
+"#;
+
+/// Issue #316: a function that stores by what another one took the `const`
+/// off changes what it is handed (`main` hands three bytes and says nine: C
+/// stops at the NUL). Before the fix the first two were candidates. Taking a
+/// `const` off alone changes nothing.
+#[test]
+fn a_c_const_taken_off_by_another_function_is_still_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "twostep",
+        &[
+            ("twostep.h", TWOSTEP_H),
+            ("twostep.c", TWOSTEP_C),
+            ("main.c", TWOSTEP_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "twostep.c",
+        &[
+            ("until_mark", "매개변수 n을"),
+            ("until_far_mark", "매개변수 n을"),
+        ],
+        &["while_named"],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const RECASTS_H: &str = r#"#ifndef RECASTS_H
+#define RECASTS_H
+long by_member(const char *s, int n);
+long by_first_member(const char *s, int n);
+long by_part(const char *s, int n);
+long by_struct(const char *s, int n);
+long by_copy(const char *s, int n);
+long by_number(const char *s, int n);
+long by_copied_number(const char *s, int n);
+long by_nothing(const char *s, int n);
+#endif
+"#;
+
+/// A flag set through a pointer that lost its `const`, or became a number,
+/// without a cast. `by_nothing` hands its name to a function that puts it in
+/// a union with no such member and copies the text.
+const RECASTS_C: &str = r#"#include "recasts.h"
+#include <string.h>
+
+typedef union {
+    const int *in;
+    int *out;
+} both;
+
+union address {
+    int *at;
+    unsigned long n;
+};
+
+struct view {
+    int *to;
+};
+
+static void set_member(const int *flag)
+{
+    both b;
+    b.in = flag;
+    *b.out = 1;
+}
+
+static void set_first(const int *flag)
+{
+    both b = {flag};
+    *b.out = 1;
+}
+
+static void set_part(const int *flag)
+{
+    union {
+        struct {
+            const int *p;
+        } in;
+        struct {
+            int *p;
+        } out;
+    } b;
+    b.in.p = flag;
+    *b.out.p = 1;
+}
+
+static void set_view(struct view v)
+{
+    *v.to = 1;
+}
+
+static void set_struct(const int *flag)
+{
+    struct view v = {(int *)flag};
+    set_view(v);
+}
+
+static void set_copy(const int *flag)
+{
+    int *to;
+    memcpy(&to, &flag, sizeof to);
+    *to = 1;
+}
+
+static unsigned long number_of(int *flag)
+{
+    union address a;
+    a.at = flag;
+    return a.n;
+}
+
+static unsigned long copied_number(int *flag)
+{
+    unsigned long n;
+    memcpy(&n, &flag, sizeof n);
+    return n;
+}
+
+static void set_at(unsigned long at)
+{
+    *(int *)at = 1;
+}
+
+static int letters(const char *text)
+{
+    union {
+        const char *s;
+        int n;
+    } held;
+    char copy[4];
+    held.s = text;
+    memcpy(copy, held.s, 3);
+    return copy[0] + copy[1];
+}
+
+long by_member(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_member(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_first_member(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_first(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_part(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_part(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_struct(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_struct(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_copy(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_copy(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_number(const char *s, int n)
+{
+    int done = 0;
+    unsigned long at = number_of(&done);
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_at(at);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_copied_number(const char *s, int n)
+{
+    int done = 0;
+    unsigned long at = copied_number(&done);
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                set_at(at);
+            else
+                k++;
+        }
+    return k;
+}
+
+long by_nothing(const char *s, int n)
+{
+    const char name[4] = "ab";
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (name[0] == 'a')
+            k += s[i] + letters(name);
+    return k;
+}
+"#;
+
+const RECASTS_MAIN: &str = r#"#include <stdio.h>
+#include "recasts.h"
+
+int main(void)
+{
+    printf("%ld %ld %ld %ld\n", by_member("ab", 9), by_first_member("ab", 9), by_part("ab", 9), by_struct("ab", 9));
+    printf("%ld %ld %ld %ld\n", by_copy("ab", 9), by_number("ab", 9), by_copied_number("ab", 9), by_nothing("ab", 2));
+    return 0;
+}
+"#;
+
+/// Issue #316: a `const` comes off, and an address becomes a number, also by
+/// a union, by a copy of the pointer's bytes and by a struct handed on
+/// whole (`main` hands three bytes and says nine: C stops at the NUL).
+/// Before the fix all seven were candidates.
+#[test]
+fn a_c_const_lost_without_a_cast_ends_the_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "recasts",
+        &[
+            ("recasts.h", RECASTS_H),
+            ("recasts.c", RECASTS_C),
+            ("main.c", RECASTS_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "recasts.c",
+        &[
+            ("by_member", "매개변수 n을"),
+            ("by_first_member", "매개변수 n을"),
+            ("by_part", "매개변수 n을"),
+            ("by_struct", "매개변수 n을"),
+            ("by_copy", "매개변수 n을"),
+            ("by_number", "매개변수 n을"),
+            ("by_copied_number", "매개변수 n을"),
+        ],
+        &["by_nothing"],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A header whose functions are not the same in each file that includes it:
+/// `idx` and `bool` are the file's own, and `HALF` chooses a body.
+const VARIED_H: &str = r#"#ifndef VARIED_H
+#define VARIED_H
+#include <stddef.h>
+static inline long sum_from(const int *p, int n, idx more)
+{
+    long s = 0;
+    p += more;
+    for (int i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+static inline long sum_when(const int *p, int n, bool more)
+{
+    long s = 0;
+    p += more;
+    for (int i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+static inline long sum_some(const int *p, int n)
+{
+    long s = 0;
+#ifdef HALF
+    for (int i = 0; i < n / 2; i++)
+        s += p[i];
+#else
+    for (int i = 0; i < n; i++)
+        s += p[i];
+#endif
+    return s;
+}
+static inline void saw(const int *flag)
+{
+#ifdef HALF
+    *(int *)flag = 1;
+#else
+    (void)flag;
+#endif
+}
+static inline long sum_all(const int *p, int n)
+{
+    long s = 0;
+#ifdef HALF
+    for (int i = n; i-- > 0;)
+        s += p[i];
+#else
+    for (int i = 0; i < n; i++)
+        s += p[i];
+#endif
+    return s;
+}
+static inline long sum_either(const int *p, int n)
+{
+#ifdef HALF
+    return sum_all(p, n);
+#else
+    long s = 0;
+    for (int i = 0; i < n; i++)
+        s += p[i];
+    return s;
+#endif
+}
+#endif
+"#;
+
+const VARIED_C: &str = r#"typedef int idx;
+#define bool int
+#define HALF 1
+#include "parts.h"
+
+long through_from(const int *p, int n)
+{
+    return sum_from(p, n, -1);
+}
+
+long through_when(const int *p, int n)
+{
+    return sum_when(p, n, -1);
+}
+
+long through_some(const int *p, int n)
+{
+    return sum_some(p, n);
+}
+
+long until_seen(const char *s, int n)
+{
+    int done = 0;
+    long k = 0;
+    for (int i = 0; i < n; i++)
+        if (!done) {
+            if (s[i] == 0)
+                saw(&done);
+            else
+                k++;
+        }
+    return k;
+}
+
+long through_all(const int *p, int n)
+{
+    return sum_all(p, n);
+}
+
+long through_either(const int *p, int n)
+{
+    return sum_either(p, n);
+}
+"#;
+
+const VARIED_MAIN: &str = r#"typedef unsigned idx;
+#include <stdbool.h>
+#include <stdio.h>
+#include "parts.h"
+
+long through_from(const int *p, int n);
+long through_when(const int *p, int n);
+long through_some(const int *p, int n);
+long until_seen(const char *s, int n);
+long through_all(const int *p, int n);
+long through_either(const int *p, int n);
+
+int main(void)
+{
+    const int v[4] = {1, 2, 3, 4};
+    int seen = 0;
+    saw(&seen);
+    printf("%ld %ld %ld %ld\n", through_from(v + 1, 3), through_when(v + 1, 3), through_some(v, 8), until_seen("ab", 9));
+    printf("%ld %ld\n", through_all(v, 4), through_either(v, 4));
+    printf("%ld %ld %ld %d\n", sum_from(v, 3, 1), sum_when(v, 3, true), sum_some(v, 4) + sum_either(v, 4), seen);
+    return 0;
+}
+"#;
+
+/// Issue #316: a header's function is judged in every file that includes it.
+/// `main.c` comes first: with its `idx`, its `bool` and without `HALF` all six
+/// were candidates before the fix. In `varied.c` the first two start one item
+/// before what they are handed, the third reads half of n, and `saw` sets the
+/// flag. The last two reach n in each file in its own way.
+#[test]
+fn a_c_header_function_is_what_every_file_makes_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "varied",
+        &[
+            ("parts.h", VARIED_H),
+            ("varied.c", VARIED_C),
+            ("main.c", VARIED_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "varied.c",
+        &[
+            ("through_from", "매개변수 n을"),
+            ("through_when", "매개변수 n을"),
+            ("through_some", "매개변수 n을"),
+            ("until_seen", "매개변수 n을"),
+        ],
+        &["through_all", "through_either"],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const LARGES_H: &str = r#"#ifndef LARGES_H
+#define LARGES_H
+#include <stddef.h>
+size_t len_masked(const char *s, int from);
+size_t len_added(const char *s, size_t at, int from);
+size_t len_taken(const char *s, size_t at);
+size_t len_literal(const char *s);
+size_t len_literal_added(const char *s, size_t at);
+size_t len_moved(const char *s);
+long sum_float(const int *p, int n);
+size_t len_low_bits(const char *s, size_t at);
+size_t len_aligned(const char *s, size_t at);
+size_t len_unsigned_added(const char *s, size_t at, size_t by);
+size_t len_three_on(const char *s);
+long sum_double(const int *p, int n);
+#endif
+"#;
+
+/// A negative made large in what is added to a pointer, and a bound cut to
+/// what a `float` holds.
+const LARGES_C: &str = r#"#include "larges.h"
+
+size_t len_masked(const char *s, int from)
+{
+    const char *q = s + ((size_t)from & 0xfffffffffffffff0ul);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t len_added(const char *s, size_t at, int from)
+{
+    const char *q = s + (at += from);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k + at;
+}
+
+size_t len_taken(const char *s, size_t at)
+{
+    const char *q = s + (at -= 1);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k + at;
+}
+
+size_t len_literal(const char *s)
+{
+    const char *q = s + 0xfffffffffffffffful;
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t len_literal_added(const char *s, size_t at)
+{
+    const char *q = s + (at + 0xfffffffffffffffful);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t len_moved(const char *s)
+{
+    size_t k = 0;
+    s += 0xfffffffffffffffful;
+    while (*s) {
+        s++;
+        k++;
+    }
+    return k;
+}
+
+long sum_float(const int *p, int n)
+{
+    long s = 0;
+    for (int i = 0; i < (float)n; i++)
+        s += p[i];
+    return s;
+}
+
+size_t len_low_bits(const char *s, size_t at)
+{
+    const char *q = s + (at & 0x7ffffffffffffff0ul);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t len_aligned(const char *s, size_t at)
+{
+    const char *q = s + (at & 0xfffffffffffffff0ul);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t len_unsigned_added(const char *s, size_t at, size_t by)
+{
+    const char *q = s + (at += by);
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k + at;
+}
+
+size_t len_three_on(const char *s)
+{
+    const char *q = s + 3;
+    size_t k = 0;
+    while (*q) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+long sum_double(const int *p, int n)
+{
+    long s = 0;
+    for (int i = 0; i < (double)n; i++)
+        s += p[i];
+    return s;
+}
+
+"#;
+
+const LARGES_MAIN: &str = r#"#include <stdio.h>
+#include "larges.h"
+
+int main(void)
+{
+    const char text[] = "a text of more than sixteen";
+    const int v[3] = {4, -1, 7};
+    const char *mid = text + 20;
+    printf("%zu %zu %zu\n", len_masked(mid, -16), len_added(mid, 2, -4), len_taken(mid, 0));
+    printf("%zu %zu %zu\n", len_literal(mid), len_literal_added(mid, 0), len_moved(mid));
+    printf("%zu %zu %zu\n", len_low_bits(text, 17), len_unsigned_added(text, 2, 3), len_three_on(text));
+    printf("%zu\n", len_aligned(text, 17));
+    printf("%ld %ld\n", sum_float(v, 3), sum_double(v, 3));
+    return 0;
+}
+"#;
+
+/// Issue #316: what is added to a pointer goes back when a negative is made
+/// large in it by a mask, by an assignment on the way or by a literal past
+/// `LONG_MAX` (`main` counts from before the pointer it hands), and a `float`
+/// does not hold every `int`. Before the fix the first seven were candidates.
+#[test]
+fn a_c_large_number_added_to_a_pointer_goes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "larges",
+        &[
+            ("larges.h", LARGES_H),
+            ("larges.c", LARGES_C),
+            ("main.c", LARGES_MAIN),
+        ],
+    );
+    let wrong = not_as_expected(
+        &suggest(&sample, dir.path()),
+        "larges.c",
+        &[
+            ("len_masked", "char 포인터"),
+            ("len_added", "char 포인터"),
+            ("len_taken", "char 포인터"),
+            ("len_literal", "char 포인터"),
+            ("len_literal_added", "char 포인터"),
+            ("len_moved", "char 포인터"),
+            ("sum_float", "매개변수 n을"),
+        ],
+        &[
+            "len_low_bits",
+            "len_aligned",
+            "len_unsigned_added",
+            "len_three_on",
+            "sum_double",
+        ],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the

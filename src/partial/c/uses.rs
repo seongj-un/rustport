@@ -34,13 +34,13 @@
 //!   what the loop itself changes, a flag that ends the reading early:
 //!   [`Bound::items`]); the same with an index that goes from n or n - 1
 //!   down to zero, one `--` every turn (`for (i = n; i-- > 0;)`, `while
-//!   (n) { .. p[n - 1] .. n--; }`); the end pointer `p + n`; a loop
-//!   counting n down (`while (n--)`) that steps the pointer by one `++`
-//!   every turn. Or a capacity: the byte
-//!   count of `memcpy`/`memset` and the like (an item count times `sizeof`
-//!   for wider items) being n or compared with it (`used > dst_size - 12`
-//!   before the copy); or the pair handed on to a project function whose
-//!   pair is a length ([`Uses::finish`] gives these;
+//!   (n) { .. p[n - 1] .. n--; }`), from n - 1 with the item read before
+//!   the `--`; the end pointer `p + n`; a loop counting n down
+//!   (`while (n--)`) that steps the pointer by one `++` every turn. Or a
+//!   capacity: the byte count of `memcpy`/`memset` and the like (an item
+//!   count times `sizeof` for wider items) being n or compared with it
+//!   (`used > dst_size - 12` before the copy); or the pair handed on to a
+//!   project function whose pair is a length ([`Uses::finish`] gives these;
 //!   [`crate::partial::c::facts`] follows them across functions). A bound
 //!   beside a test of an item (`i < maxlen && s[i]`) or another bound, and
 //!   a comparison after the loop (`j >= need`), are no evidence.
@@ -358,6 +358,8 @@ struct Body<'a> {
     enters: bool,
     /// Variables a store, `++`, `--` or `&` changes.
     changes: Vec<Change<'a>>,
+    /// Variables it declares: each turn makes them anew.
+    declared: Vec<&'a str>,
     /// Variables the body stores to by name, the whole or a part of them
     /// (`done = 1`, `st.done = 1`, `seen[k]++`).
     named: Vec<&'a str>,
@@ -422,6 +424,10 @@ impl<'a> Body<'a> {
 enum Limit<'a> {
     /// The index goes up to this variable, or down from it: n as it is.
     By(&'a str),
+    /// The index goes down from this variable less one (`i = n - 1`): the
+    /// first turn is at the n-th item until it takes the index down, so
+    /// only what it reads before that is evidence.
+    LessOne(&'a str),
     /// The index is n, or a variable bound to it as it is, and the loop
     /// counts it down: its only change ([`count_down`]).
     Itself,
@@ -726,6 +732,8 @@ impl<'a> Bound<'a> {
         // a jump a carried variable decides). The first is this loop.
         let mut around = vec![(true, false)];
         let mut left = 0usize;
+        // The turn is past the n-th item ([`Limit::LessOne`]).
+        let mut past = false;
         let mut stack: Vec<Next<'a>> = self
             .turn
             .iter()
@@ -773,7 +781,10 @@ impl<'a> Bound<'a> {
                 }
                 _ => {}
             }
+            past |= matches!(self.limit, Limit::LessOne(_))
+                && change_of(n).is_some_and(|(v, _)| v == self.index);
             if !held
+                && !past
                 && let Some(p) = self.item(n, reach.own_bool)
                 && !subscript_parts(n).is_some_and(|(p, _)| carried.read_by(p, Depth::Value))
             {
@@ -876,6 +887,9 @@ fn is_one(e: &Value) -> bool {
 struct Step<'a> {
     count: &'a str,
     changes: Vec<Change<'a>>,
+    /// What the body declares: a pointer it steps starts over every turn
+    /// (`const int *q = p; s += *q++;`).
+    declared: Vec<&'a str>,
 }
 
 /// What one function's body does with its variables, gathered per node.
@@ -1208,15 +1222,24 @@ fn roots(e: &Value, how: As, own_bool: bool) -> Option<Vec<&str>> {
     Some(out)
 }
 
-/// An integer added to a pointer that cannot be negative: a literal, or a
-/// value of an unsigned type (`size_t`) or a truth value, and no negative
-/// number made large on the way ([`upward`]). `p + off` for an `int off`
-/// may point before `p`.
+/// An integer added to a pointer that cannot be negative: a literal
+/// ([`forward_literal`]), or a value of an unsigned type (`size_t`) or a
+/// truth value, and no negative number made large on the way ([`upward`]).
+/// `p + off` for an `int off` may point before `p`.
 fn nonnegative(e: &Value, own_bool: bool) -> bool {
     let e = bare(e);
-    clang::kind(e) == "IntegerLiteral"
+    forward_literal(e)
         || ((type_of(e).starts_with("unsigned ") || value_type(e, own_bool) == "_Bool")
             && upward(e, own_bool))
+}
+
+/// An integer literal no larger than a `long`: `p + 0xfffffffffffffff0ul` is
+/// 16 before `p`.
+fn forward_literal(e: &Value) -> bool {
+    clang::kind(e) == "IntegerLiteral"
+        && e.get("value")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.parse::<i64>().is_ok())
 }
 
 /// Nothing in the arithmetic of `e` makes a negative number, taking each
@@ -1254,7 +1277,8 @@ fn upward(e: &Value, own_bool: bool) -> bool {
                         by_type() || !(wide(from) && unsigned(from))
                     }
                 },
-                "IntegerLiteral" | "UnaryExprOrTypeTraitExpr" | "OffsetOfExpr" => true,
+                "IntegerLiteral" => forward_literal(n),
+                "UnaryExprOrTypeTraitExpr" | "OffsetOfExpr" => true,
                 "CharacterLiteral" => n
                     .get("value")
                     .and_then(Value::as_u64)
@@ -1265,10 +1289,11 @@ fn upward(e: &Value, own_bool: bool) -> bool {
                             || matches!(children, [size, one] if takes_a_byte(size) && is_one(one))
                     }
                     // `c & 7` holds no more than the 7.
-                    "&" if children
-                        .iter()
-                        .any(|c| clang::kind(bare(c)) == "IntegerLiteral") =>
+                    "&" if children.iter().any(|c| forward_literal(bare(c))) => true,
+                    // `at & 0xfffffffffffffff0ul` is no more than `at`.
+                    "&" if matches!(children, [_, mask] if clang::kind(bare(mask)) == "IntegerLiteral") =>
                     {
+                        stack.extend(children.first());
                         true
                     }
                     "+" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
@@ -1297,11 +1322,12 @@ fn upward(e: &Value, own_bool: bool) -> bool {
                     }
                     _ => by_type(),
                 },
-                "DeclRefExpr"
-                | "MemberExpr"
-                | "ArraySubscriptExpr"
-                | "CallExpr"
-                | "CompoundAssignOperator" => by_type(),
+                "DeclRefExpr" | "MemberExpr" | "ArraySubscriptExpr" | "CallExpr" => by_type(),
+                // What the variable holds after `at += from`.
+                "CompoundAssignOperator" => {
+                    stack.extend(children.get(1));
+                    opcode(n) != "-=" && by_type()
+                }
                 _ => false,
             };
         if !good {
@@ -1638,17 +1664,19 @@ pub(super) fn stored(lhs: &Value) -> Option<&str> {
 
 /// A cast that keeps no number past what a type narrower than `int` holds:
 /// `(unsigned char)n` for a `size_t n` counts to 255 at most, whatever n
-/// is. One to `int` is taken for the number itself (`(int)n`). A type not
-/// known here (an enum, which may be packed, one the program names `bool`,
-/// a `_BitInt(4)`) may hold less than an `int`, so another number cast to
-/// it is cut short.
+/// is. One to `int` is taken for the number itself (`(int)n`); a `float`
+/// holds every number up to 2^24 only (`i < (float)n`). A type not known
+/// here (an enum, which may be packed, one the program names `bool`, a
+/// `_BitInt(4)`) may hold less than an `int`, so another number cast to it
+/// is cut short.
 fn narrows(cast: &Value, own_bool: bool) -> bool {
     let of = |e: &Value| unqualified(value_type(e, own_bool));
     let width = |ty: &str| match ty {
         "_Bool" => Some(0),
         "char" | "signed char" | "unsigned char" => Some(1),
         "short" | "unsigned short" => Some(2),
-        "float" | "double" | "long double" | "__int128" | "unsigned __int128" => Some(4),
+        "float" => Some(3),
+        "double" | "long double" | "__int128" | "unsigned __int128" => Some(4),
         _ if wide(ty) || ty.contains('*') => Some(4),
         _ => None,
     };
@@ -2386,6 +2414,9 @@ fn scan_body<'a>(
         }
         let kind = clang::kind(n);
         let children = clang::children(n);
+        if kind == "VarDecl" {
+            body.declared.extend(n.get("id").and_then(Value::as_str));
+        }
         match kind {
             "ReturnStmt" | "GotoStmt" | "IndirectGotoStmt" => body.leaves = true,
             "BreakStmt" if !in_loop && !in_switch => body.leaves = true,
@@ -2829,14 +2860,21 @@ impl<'a> Uses<'a> {
                 let below = positive && last;
                 match (as_it_is, from_last) {
                     (Some(n), _) => self.bounds.push(bound(count, Limit::By(n), last, below)),
-                    (_, Some(n)) => self.bounds.push(bound(count, Limit::By(n), last, false)),
+                    (_, Some(n)) => self
+                        .bounds
+                        .push(bound(count, Limit::LessOne(n), last, false)),
                     _ if own == Start::Untouched => {
                         self.bounds.push(bound(count, Limit::Itself, last, below));
                     }
                     _ => {}
                 }
             }
-            self.steps.push(Step { count, changes });
+            let declared = body.declared;
+            self.steps.push(Step {
+                count,
+                changes,
+                declared,
+            });
             return;
         }
         let c = bare(cond);
@@ -3109,8 +3147,8 @@ impl<'a> Uses<'a> {
         // A count-down loop: n's own `n--` its only change, the pointer
         // stepped by one `++` every turn and changed no other way in it
         // (through any local that may hold it), by a variable that holds
-        // the pointer as it is and nothing else (`reaches`): the loop ends
-        // at `p + n`.
+        // the pointer as it is and nothing else (`reaches`) from before the
+        // loop: the loop ends at `p + n`.
         for step in &self.steps {
             let counted = through(&[step.count], &inexact);
             let Some(&n) = counted.iter().next().filter(|_| counted.len() == 1) else {
@@ -3127,6 +3165,7 @@ impl<'a> Uses<'a> {
                 .collect();
             if let [(v, true, By::Up)] = moves.as_slice()
                 && through(&[*v], &inexact) == BTreeSet::from([i])
+                && !step.declared.contains(v)
             {
                 reached.insert(i);
             }
@@ -3153,7 +3192,7 @@ impl<'a> Uses<'a> {
                     for i in resolve(&p) {
                         let n = i + 1;
                         let ends_there = match b.limit {
-                            Limit::By(v) => reaches(v, n),
+                            Limit::By(v) | Limit::LessOne(v) => reaches(v, n),
                             Limit::Itself => counts(b.index, n),
                         };
                         if params.get(n).is_some_and(|n| !n.pointer) && ends_there {

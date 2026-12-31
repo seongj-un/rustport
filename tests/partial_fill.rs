@@ -3041,6 +3041,88 @@ fn a_c_difference_goes_back_as_counts_by_function() {
     assert_eq!(report["accepted"], true);
 }
 
+/// Issue #246: a table another `.c` defines, which a header only declares,
+/// and a `#define` past the part of the headers a request shows, are in the
+/// request, and the rest of that file is not. Before the fix the request had
+/// neither value, and a model could not write the function.
+#[test]
+fn a_c_fill_shows_the_values_the_functions_read_elsewhere() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("weights");
+    write(
+        &project.join("sample.toml"),
+        "name = \"weights\"\nlang = \"c\"\ndescription = \"다른 파일의 표\"\n\n[original]\nbuild = [\"cc\", \"-std=c11\", \"-O2\", \"-o\", \"{bin}\", \"{src}/main.c\", \"{src}/weights.c\", \"{src}/tables.c\"]\nrun = [\"{bin}\"]\n\n[rust]\nbin = \"weights\"\n",
+    );
+    write(&project.join("cases/plain/case.toml"), "args = []\n");
+    let long = "/* what the numbers mean, line by line, for whoever reads it */\n".repeat(600);
+    for (file, text) in [
+        ("notes.h", format!("#ifndef NOTES_H\n#define NOTES_H\n{long}#define UNNAMED 11\n#define STEP 3\n#define SCALED(x) \\\n    ((x) * STEP)\n#endif\n")),
+        ("tables.h", "extern const int WEIGHTS[4];\nextern const int OTHERS[2];\n".into()),
+        (
+            "tables.c",
+            "#include \"tables.h\"\n#define LAST (40 + 1)\nstatic int hidden(void)\n{\n    return 5;\n}\nconst int WEIGHTS[4] = {7, 1, 9, LAST};\nconst int OTHERS[2] = {77, 78};\nint other(void)\n{\n    return hidden();\n}\n".into(),
+        ),
+        ("weights.h", "int weigh(int n);\n".into()),
+        (
+            "weights.c",
+            "#include \"notes.h\"\n#include \"tables.h\"\n#include \"weights.h\"\n\nint weigh(int n)\n{\n    return SCALED(WEIGHTS[n & 3]);\n}\n".into(),
+        ),
+        (
+            "main.c",
+            "#include <stdio.h>\n#include \"weights.h\"\nint other(void);\n\nint main(void)\n{\n    for (int i = 0; i < 5; i++)\n        printf(\"%d\\n\", weigh(i));\n    printf(\"%d\\n\", other());\n    return 0;\n}\n".into(),
+        ),
+    ] {
+        write(&project.join("src").join(file), &text);
+    }
+    let recorded = rustport().arg("record").arg(&project).output().unwrap();
+    assert!(recorded.status.success(), "{}", stderr_text(&recorded));
+    let run = fill_of(
+        "weights.c:weigh",
+        &project,
+        &dir.path().join("out"),
+        vec![Ok(block(
+            "pub fn weigh(mut n: i32) -> i32 {\n    [7, 1, 9, 41][(n & 3) as usize] * 3\n}\n",
+        ))],
+        DEFAULT_LIMITS,
+        None,
+    );
+    let prompt = &run.requests[0].prompt;
+    for shown in [
+        "Constants of C `tables.c`, which is not in the core, that the functions read (write the ones you need as consts of your own):\n\n```c\n#define LAST (40 + 1)\nconst int WEIGHTS[4] = {7, 1, 9, LAST}\n```\n",
+        "The `#define`s the functions name in the headers' parts that are not shown:\n\n```c\n#define STEP 3\n#define SCALED(x) \\\n    ((x) * STEP)\n```\n",
+    ] {
+        assert!(prompt.contains(shown), "{shown}:\n{prompt}");
+    }
+    for hidden in ["77, 78", "hidden", "UNNAMED"] {
+        assert!(!prompt.contains(hidden), "{hidden}:\n{prompt}");
+    }
+    assert!(run.accepted(), "{}", run.report());
+    assert_eq!(run.requests.len(), 1);
+
+    // The screen says that a header is cut, before anything is asked (the
+    // folder has no answer).
+    let empty = dir.path().join("no-answers");
+    fs::create_dir(&empty).unwrap();
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--partial", "weights.c:weigh", "--model", MODEL, "--replay"])
+        .arg(&empty)
+        .arg("--out")
+        .arg(dir.path().join("again"))
+        .arg("--target-dir")
+        .arg(target())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stdout_text(&out).contains("헤더가 커서 요청마다 앞부분만 넣습니다"),
+        "{}",
+        stdout_text(&out)
+    );
+}
+
 /// What a C fill refuses before it writes anything: a project without
 /// cases, and a recording made for something else.
 #[test]

@@ -87,6 +87,19 @@ const TAKES_CONST_OFF: &[&str] = &[
     "strtoumax",
 ];
 
+/// Library functions that copy bytes, and which arguments they copy to and
+/// from.
+const COPIES: &[(&str, usize, usize)] = &[
+    ("memcpy", 0, 1),
+    ("memmove", 0, 1),
+    ("mempcpy", 0, 1),
+    ("bcopy", 1, 0),
+    ("__builtin_memcpy", 0, 1),
+    ("__builtin_memmove", 0, 1),
+    ("__builtin___memcpy_chk", 0, 1),
+    ("__builtin___memmove_chk", 0, 1),
+];
+
 /// The places one variable is followed to: past that every place may be
 /// every other ([`Points`] `lost`).
 const MAX_PLACES: usize = 64;
@@ -101,7 +114,9 @@ pub type Defined = BTreeMap<String, Vec<(String, bool)>>;
 pub struct Project {
     pub defined: Defined,
     /// Those that may store to what they are handed a pointer to `const`
-    /// to.
+    /// to: one that stores and takes a `const` off, itself or by a function
+    /// it hands such a pointer to (`*unlocked(flag) = 1`), and those that
+    /// hand one to it.
     unconst: BTreeSet<String>,
     /// Those that may give an address back as a number.
     numbers: BTreeSet<String>,
@@ -114,10 +129,12 @@ pub struct Project {
 
 impl Project {
     pub fn new(defined: Defined, hands: &BTreeMap<String, Hands>) -> Self {
+        let drops = callers(hands, |_, h| h.drops, |h| &h.lends);
+        let unconst = |f: &str, h: &Hands| h.stores && drops.contains(f);
         Self {
             defined,
-            unconst: callers(hands, |h| h.drops && h.stores, |h| &h.lends),
-            numbers: callers(hands, |h| h.numbers, |h| &h.calls),
+            unconst: callers(hands, unconst, |h| &h.lends),
+            numbers: callers(hands, |_, h| h.numbers, |h| &h.calls),
             hides: hands.values().any(|h| h.numbers || h.recasts),
         }
     }
@@ -138,7 +155,7 @@ impl Project {
 /// (`calls`). One walk from callee to caller.
 fn callers(
     hands: &BTreeMap<String, Hands>,
-    first: impl Fn(&Hands) -> bool,
+    first: impl Fn(&str, &Hands) -> bool,
     calls: impl Fn(&Hands) -> &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut called_by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -148,7 +165,7 @@ fn callers(
         }
     }
     let mut queue: Vec<&str> = Vec::new();
-    queue.extend(hands.iter().filter(|(_, h)| first(h)).map(|(f, _)| &**f));
+    queue.extend(hands.iter().filter(|(f, h)| first(f, h)).map(|(f, _)| &**f));
     // A call that names no function may be of any of them.
     let unnamed = if queue.is_empty() {
         Vec::new()
@@ -167,6 +184,59 @@ fn callers(
 
 /// The callee of a call that names no function.
 const UNNAMED: &str = "";
+
+/// What a pointer put in a member of a union may be read back as, by another
+/// member.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Reread {
+    /// One that stores where it may not.
+    unconst: bool,
+    /// A number.
+    number: bool,
+}
+
+/// The members of unions where that is possible, by id.
+pub type Unions<'a> = BTreeMap<&'a str, Reread>;
+
+/// Adds the unions the declaration `n` makes. A member that is a struct may
+/// hold all there is.
+pub fn unions<'a>(n: &'a Value, out: &mut Unions<'a>) {
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        let parts = clang::children(n);
+        stack.extend(parts.iter().filter(|p| clang::kind(p) == "RecordDecl"));
+        if n.get("tagUsed").and_then(Value::as_str) != Some("union") {
+            continue;
+        }
+        let fields = || parts.iter().filter(|p| clang::kind(p) == "FieldDecl");
+        let (mut constant, mut stores, mut numbers) = (false, false, false);
+        for ty in fields().map(type_of) {
+            let item = ty.split_once('[').map_or(ty, |(item, _)| item);
+            let holds_all = !ty.contains('*') && !number(item);
+            constant |= holds_all || (ty.contains('*') && !may_store(ty));
+            stores |= holds_all || (ty.contains('*') && may_store(ty));
+            numbers |= holds_all || holds_address(ty) || (item != ty && number(item));
+        }
+        let reread = Reread {
+            unconst: constant && stores,
+            number: numbers && (constant || stores),
+        };
+        let ids = fields().filter_map(|f| f.get("id").and_then(Value::as_str));
+        out.extend(ids.map(|id| (id, reread)));
+    }
+}
+
+/// The members the place `e` is, or is a part of (`u.c.p`: `p` and `c`), up
+/// to a pointer it follows.
+fn members(e: &Value) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(e), |e| {
+        deref_base(e)
+            .or(clang::children(e).first())
+            .filter(|_| !follows(e))
+    })
+    .take(MAX_EXPR_NODES)
+    .filter_map(|e| e.get("referencedMemberDecl")?.as_str())
+}
 
 /// What one function's body does with pointers, past what its type says.
 #[derive(Debug, Default)]
@@ -190,8 +260,10 @@ pub struct Hands {
 
 impl Hands {
     /// Reads one definition, and adds what it does (two files may define
-    /// functions of one name). Every node of it is read once.
-    pub fn read(&mut self, function: &Value, defined: &Defined) {
+    /// functions of one name). Every node of it is read once, in its order.
+    /// `outside` are the unions its file declares.
+    pub fn read(&mut self, function: &Value, defined: &Defined, outside: &Unions) {
+        let mut own = Unions::new();
         // (node, an argument of a library function)
         let mut stack = vec![(function, false)];
         while let Some((n, to_library)) = stack.pop() {
@@ -211,7 +283,18 @@ impl Hands {
                 }
                 "BinaryOperator" if opcode(n) == "=" => {
                     self.stores |= place.is_some_and(|p| follows(base_of(p)));
+                    for id in place.into_iter().flat_map(members) {
+                        self.put_in(own.get(id).or(outside.get(id)), type_of(n));
+                    }
                 }
+                "InitListExpr" => {
+                    let id = n.get("field").and_then(|f| f.get("id")?.as_str());
+                    let member = id.and_then(|id| own.get(id).or(outside.get(id)));
+                    self.put_in(member, place.map_or("", type_of));
+                }
+                "RecordDecl" => unions(n, &mut own),
+                // Whoever calls it may have handed a pointer to `const`.
+                "VAArgExpr" => self.drops |= is_pointer(n) && may_store(type_of(n)),
                 "CompoundAssignOperator" => {
                     self.stores |= place.is_some_and(|p| follows(base_of(p)));
                 }
@@ -221,10 +304,14 @@ impl Hands {
                     self.calls.insert(name.to_string());
                     let args = children.iter().skip(1);
                     let mut lends = false;
-                    for arg in args.filter(|a| is_pointer(a)) {
+                    for arg in args {
                         let stores = may_store(type_of(arg));
                         self.stores |= stores;
-                        lends |= !stores;
+                        lends |= !stores && is_pointer(arg);
+                    }
+                    if library && let Some((_, to, from)) = COPIES.iter().find(|c| c.0 == name) {
+                        let ty = |at: usize| children.get(at + 1).map_or("", handed_type);
+                        self.copies(at_last(ty(*from)), ty(*to));
                     }
                     if lends {
                         self.lends.insert(name.to_string());
@@ -233,7 +320,26 @@ impl Hands {
                 }
                 _ => {}
             }
-            stack.extend(children.iter().map(|c| (c, library)));
+            stack.extend(children.iter().rev().map(|c| (c, library)));
+        }
+    }
+
+    /// A value of type `ty` is put in a `member` of a union.
+    fn put_in(&mut self, member: Option<&Reread>, ty: &str) {
+        if let Some(member) = member.filter(|_| !number(ty)) {
+            let stores = ty.contains('*') && may_store(ty);
+            self.numbers |= member.number;
+            self.drops |= !stores && (member.unconst || member.number);
+        }
+    }
+
+    /// Values of type `ty` are copied, byte for byte, to where a pointer of
+    /// type `to` leads: pointers become what is read there.
+    fn copies(&mut self, ty: &str, to: &str) {
+        if ty.contains('*') {
+            let number = passes_for_numbers(to);
+            self.numbers |= number;
+            self.drops |= takes_const_off(ty, at_last(to)) || (number && !may_store(ty));
         }
     }
 }
