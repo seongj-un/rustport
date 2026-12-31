@@ -2218,6 +2218,68 @@ fn two_elements_that_are_one_map_stop() {
     }
 }
 
+/// Issue #231: the `else` of an `if` and the later cases of a `switch` do not
+/// run in the turn that gave the map away, but in the next one. What they do
+/// counts when it may be done with that map: by a name from outside of the
+/// loop, not with the map that the next turn has itself.
+#[test]
+fn the_branch_that_the_next_turn_runs_counts() {
+    const DECLS: &str = "func show(m map[string]int) { fmt.Println(m) }";
+    const MAPS: &str = "groups := []map[string]int{{}, {}}; ";
+    const LAST: &str = "var last map[string]int; ";
+    // (the line that stops, body of `main`)
+    for (stops, body) in [
+        (
+            Some("register(\"a\", add{g})"),
+            "MAPS for i, g := range groups { if i == 0 {; register(\"a\", add{g}); } else {; show(groups[0]); } }",
+        ),
+        (
+            Some("register(\"c\", &count{g})"),
+            "MAPS for i, g := range groups { if i == 0 {; register(\"c\", &count{g}); } else {; groups[0][\"q\"] = 1; } }",
+        ),
+        (
+            Some("register(\"a\", add{g})"),
+            "MAPS for i, g := range groups { if i == 0 {; register(\"a\", add{g}); } else if i == 1 {; fmt.Println(i); } else {; show(groups[0]); } }",
+        ),
+        (
+            Some("register(\"a\", add{g})"),
+            "MAPS for i, g := range groups { switch i {; case 0:; register(\"a\", add{g}); case 1:; show(groups[0]); } }",
+        ),
+        (
+            Some("register(\"a\", add{m})"),
+            "LAST for i := range 2 { m := map[string]int{}; if i == 0 {; last = m; register(\"a\", add{m}); } else {; show(last); } }",
+        ),
+        // Before it, in the turn of a loop around the one it is in.
+        (
+            Some("register(fmt.Sprint(i), &count{m})"),
+            "LAST for i := range 2 { if last != nil { last[\"q\"] = 1 }; m := map[string]int{}; last = m; for range 1 {; register(fmt.Sprint(i), &count{m}); } }",
+        ),
+        // The `else` has the map of its own turn, or no turn comes after.
+        (
+            None,
+            "MAPS for i, g := range groups { if i == 0 {; register(\"a\", add{g}); } else {; show(g); } }",
+        ),
+        (
+            None,
+            "MAPS for i, g := range groups { switch i {; case 0:; register(\"a\", add{g}); default:; g[\"q\"] = 1; } }",
+        ),
+        (
+            None,
+            "for i := range 2 { m := map[string]int{}; if i == 0 {; register(\"a\", add{m}); } else {; show(m); } }",
+        ),
+        (
+            None,
+            "MAPS if len(groups) > 1 { for i, g := range groups {; register(fmt.Sprint(i), add{g}); } } else {; show(groups[0]); }",
+        ),
+    ] {
+        kept_stops_at(
+            stops,
+            DECLS,
+            &body.replace("MAPS ", MAPS).replace("LAST ", LAST),
+        );
+    }
+}
+
 /// Issue #231: more ways for a local variable to have the map of another
 /// one, or to be used after the map was given away.
 #[test]

@@ -1217,6 +1217,14 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 				counted[of] = c
 			}
 			later := c.between(i+1, len(all))
+			// turn counts what other turns do with what they share with this one.
+			var turn *turnCount
+			if u.turn.IsValid() && (!u.loop.IsValid() || u.turn < u.loop) {
+				if turn = c.turns[u.turn]; turn == nil {
+					turn = &turnCount{of: c, all: all, loop: u.turn, from: at(u.turn), before: []done{{}}}
+					c.turns[u.turn] = turn
+				}
+			}
 			switch {
 			case u.last && !u.literal:
 				later = done{}
@@ -1224,22 +1232,15 @@ func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
 				later = c.between(at(u.loop), len(all))
 			case !u.literal:
 				for _, other := range u.others {
-					later = later.minus(c.between(at(other.from), at(other.to)))
-				}
-			}
-			if u.turn.IsValid() && !u.loop.IsValid() {
-				// `show(groups)` above it, which the next turn runs again.
-				t := c.turns[u.turn]
-				if t == nil {
-					t = &turnCount{upto: at(u.turn)}
-					c.turns[u.turn] = t
-				}
-				for ; t.upto < i; t.upto++ {
-					if of := all[t.upto]; of.loop.IsValid() && of.loop <= u.turn {
-						t.done = t.done.plus(c.done[t.upto])
+					from, to := at(other.from), at(other.to)
+					later = later.minus(c.between(from, to))
+					if turn != nil && other.from > u.turn { // the next turn may run it
+						later = later.plus(turn.between(from, to))
 					}
 				}
-				later = later.plus(t.done)
+			}
+			if turn != nil { // `show(groups)` above it, which the next turn runs again
+				later = later.plus(turn.between(turn.from, i))
 			}
 			later = later.plus(c.anytime).plus(c.atEnd).plus(c.elsewhere)
 			if u.deferred {
@@ -1264,17 +1265,31 @@ func (d done) minus(o done) done { return done{d.used - o.used, d.changed - o.ch
 // each of them, the ones before each, the ones in function literals, which
 // may run at any time, the ones that a `defer` leaves for the end, and what
 // is done elsewhere, by the receiver's value or a package variable that has
-// it too. turns has, by the start of a loop, the ones in it so far that may
-// be of what another turn had.
+// it too. turns has the ones in a loop, by its start.
 type useCounts struct {
 	done, before              []done
 	anytime, atEnd, elsewhere done
 	turns                     map[token.Pos]*turnCount
 }
 
+// turnCount counts the uses in a loop that may be of what another turn had.
 type turnCount struct {
-	done
-	upto int
+	of     *useCounts
+	all    []localUse
+	loop   token.Pos
+	from   int    // the first one in the loop
+	before []done // the ones before each, as far as was asked
+}
+
+func (t *turnCount) between(i, k int) done {
+	for n := t.from + len(t.before) - 1; n < k; n++ {
+		d := t.before[len(t.before)-1]
+		if u := t.all[n]; u.loop.IsValid() && u.loop <= t.loop {
+			d = d.plus(t.of.done[n])
+		}
+		t.before = append(t.before, d)
+	}
+	return t.before[k-t.from].minus(t.before[i-t.from])
 }
 
 func (c *useCounts) between(i, k int) done { return c.before[k].minus(c.before[i]) }
