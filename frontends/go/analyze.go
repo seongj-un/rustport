@@ -597,12 +597,14 @@ climb:
 			f.stored = true
 		}
 		x.keptInLiteral(stack, i, cur, info, f)
+		x.keptInCall(stack, i, cur, info, f)
 	case *ast.KeyValueExpr:
 		if p.Value == cur && (!inside || isRefType(info.TypeOf(cur))) {
 			f.stored = true
 		}
 		if p.Value == cur {
 			x.keptInLiteral(stack, i, cur, info, f)
+			x.keptInCall(stack, i, cur, info, f)
 		}
 	case *ast.BinaryExpr:
 		if (p.Op == token.EQL || p.Op == token.NEQ) && !inside {

@@ -253,6 +253,24 @@ func (u *localUses) changed(v *types.Var) []token.Pos {
 	return at
 }
 
+// late: a function literal, or what is given the address of v, may read or
+// change v when the function has returned: `defer func() { m["n"]++ }()`
+// of a named result m.
+func (u *localUses) late(v *types.Var) bool {
+	got, known := u.after[v]
+	for k := 0; k < len(u.of[v]) && !known && !got; k++ {
+		n := ast.Node(u.of[v][k])
+		at, ok := u.parent[n].(*ast.UnaryExpr)
+		got = ok && at.Op == token.AND
+		for ; n != nil && !got; n = u.parent[n] {
+			_, lit := n.(*ast.FuncLit)
+			got = lit && v.Pos() < n.Pos()
+		}
+	}
+	u.after[v] = got
+	return got
+}
+
 // usedPart is the part of the variable at the top of stack that is used:
 // `groups["x"].items`.
 func usedPart(stack []ast.Node) ast.Expr {
@@ -299,4 +317,97 @@ func isElement(e ast.Expr) bool {
 			return true
 		}
 	}
+}
+
+// findRemembered fills x.remembered: the package variables that a function
+// puts what a parameter has in, itself or by a function it gives that to
+// (`func remember(m map[string]int) { last = m }`). As in analyzeParams, a
+// chain of calls is followed a limited way.
+func (x *extractor) findRemembered() {
+	x.remembered = map[*types.Var][]*types.Var{}
+	read := map[*ast.FuncDecl]bool{}
+	for v := range x.usedIn {
+		if x.mayShare(v.Type()) && x.varWritten(v) {
+			x.eachPkgUse(v, func(_ *codeIndex, _ *ast.Ident, stack []ast.Node) {
+				if d, ok := stack[1].(*ast.FuncDecl); ok {
+					read[d] = true
+				}
+			})
+		}
+	}
+	funcs := x.allFuncs()
+	var callers map[*types.Func][]*ast.FuncDecl
+	for round := 0; round < 20 && len(read) > 0; round++ {
+		var grew []*types.Func
+		for _, fd := range funcs {
+			fn, ok := fd.p.info.Defs[fd.d.Name].(*types.Func)
+			if !ok || !read[fd.d] || !x.takesParts(fn) {
+				continue
+			}
+			same, more := x.sameIn(fd.d, fd.p.info), false
+			for p := range fn.Type().(*types.Signature).Params().Variables() {
+				for _, v := range same.global[same.find(p)] {
+					if !slices.Contains(x.remembered[p], v) {
+						x.remembered[p] = append(x.remembered[p], v)
+						more = true
+					}
+				}
+			}
+			if more {
+				grew = append(grew, fn)
+			}
+		}
+		if len(grew) > 0 && callers == nil {
+			callers = x.callersOf(funcs)
+		}
+		clear(read)
+		for _, fn := range grew {
+			for _, d := range callers[fn] {
+				read[d] = true
+			}
+		}
+	}
+}
+
+// takesParts: a parameter of fn may share something with a package variable.
+func (x *extractor) takesParts(fn *types.Func) bool {
+	for p := range fn.Type().(*types.Signature).Params().Variables() {
+		if x.mayShare(p.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+// callersOf are the functions that name each function.
+func (x *extractor) callersOf(funcs []funcDecl) map[*types.Func][]*ast.FuncDecl {
+	callers := map[*types.Func][]*ast.FuncDecl{}
+	for _, fd := range funcs {
+		ast.Inspect(fd.d.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				if fn, ok := fd.p.info.Uses[id].(*types.Func); ok {
+					if of := callers[fn.Origin()]; len(of) == 0 || of[len(of)-1] != fd.d {
+						callers[fn.Origin()] = append(of, fd.d)
+					}
+				}
+			}
+			return true
+		})
+	}
+	return callers
+}
+
+// rememberedBy are the package variables that the function call calls puts
+// its argument arg in.
+func (x *extractor) rememberedBy(call *ast.CallExpr, arg ast.Expr, info *types.Info) (vars []*types.Var) {
+	fn := calleeOf(call, info)
+	if fn == nil || len(x.remembered) == 0 {
+		return nil
+	}
+	if sig := fn.Origin().Type().(*types.Signature); sig.Params().Len() > 0 {
+		if k := slices.Index(call.Args, arg); k >= 0 {
+			vars = slices.Clone(x.remembered[paramOf(sig, k)])
+		}
+	}
+	return vars
 }

@@ -128,6 +128,30 @@ func (x *extractor) keptInLiteral(stack []ast.Node, i int, e ast.Expr, info *typ
 	}
 }
 
+// keptInCall: e is an element of the literal at stack[i], or of one in it,
+// which may be given to a function: `setup(conf{items: m})` does with m what
+// setup does with its parameter.
+func (x *extractor) keptInCall(stack []ast.Node, i int, e ast.Expr, info *types.Info, f *useFlags) {
+	if len(x.keepers) == 0 || !x.mayShare(info.TypeOf(e)) {
+		return
+	}
+	for ; i >= 0; i-- {
+		switch p := stack[i].(type) {
+		case *ast.CompositeLit, *ast.KeyValueExpr, *ast.ParenExpr, *ast.UnaryExpr:
+			continue
+		case *ast.CallExpr:
+			for k, arg := range p.Args {
+				if arg == stack[i+1] {
+					var given useFlags
+					x.argUse(p, k, false, info, &given)
+					f.mergeKept(given)
+				}
+			}
+		}
+		return
+	}
+}
+
 // keptInPlace: e is assigned to lhs, a field, an element or a package
 // variable. A local variable is followed instead (aliasedInto).
 func (x *extractor) keptInPlace(lhs, e ast.Expr, info *types.Info, f *useFlags) {
@@ -264,6 +288,8 @@ type flow struct {
 	// place is that part, when it is all that is put there.
 	part  bool
 	place ast.Expr
+	// result: a `return` gives it back as the first, second .. result.
+	result int
 }
 
 // goesInto are the variables that get what the use of a variable in stack
@@ -391,6 +417,9 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 				break
 			}
 			name := builtinName(p, info)
+			if name == "" {
+				f.to = x.rememberedBy(p, cur, info)
+			}
 			if name != "append" && name != "copy" || !shares(elemType(info.TypeOf(p.Args[0]))) {
 				return // what is copied are the elements
 			}
@@ -417,6 +446,9 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 					put(p.Names[j])
 				}
 			}
+			return
+		case *ast.ReturnStmt:
+			f.result, f.part = slices.Index(p.Results, cur)+1, wrapped
 			return
 		default:
 			return
@@ -541,6 +573,7 @@ func (x *extractor) checkKept() {
 	if x.bodies == nil {
 		x.indexCode()
 	}
+	x.findRemembered()
 	for _, p := range x.m.order {
 		for _, f := range p.files {
 			for _, d := range f.ast.Decls {
@@ -825,7 +858,8 @@ func (s *sameParts) find(v *types.Var) *types.Var {
 // linked: another variable may have what v has.
 func (s *sameParts) linked(v *types.Var) bool { return s.first[s.find(v)].IsValid() }
 
-func (x *extractor) sameIn(body ast.Node, info *types.Info) *sameParts {
+func (x *extractor) sameIn(fd *ast.FuncDecl, info *types.Info) *sameParts {
+	body := fd.Body
 	s := &sameParts{
 		from: map[*types.Var][]taken{}, one: map[*types.Var]*types.Var{},
 		first: map[*types.Var]token.Pos{}, last: map[*types.Var]token.Pos{},
@@ -837,6 +871,22 @@ func (x *extractor) sameIn(body ast.Node, info *types.Info) *sameParts {
 	own := func(at *ast.IndexExpr) *ast.RangeStmt { return s.uses().ownElements(at) }
 	global := map[*types.Var][]*types.Var{}
 	callers, all := map[*types.Var]bool{}, map[*types.Var]bool{}
+	link := func(v, to *types.Var, into flow, id *ast.Ident, src ast.Expr) {
+		if into.part {
+			s.puts[to] = append(s.puts[to], putIn{id, src, into.place, slices.Contains(into.behind, to)})
+		} else if into.in == nil {
+			s.sets[to] = append(s.sets[to], src)
+		}
+		if to == v {
+			return
+		}
+		s.from[to] = append(s.from[to], taken{v, into.in, into.part, isElement(src)})
+		all[v], all[to] = true, true
+		if a, b := s.find(v), s.find(to); a != b {
+			s.one[a] = b
+		}
+	}
+	var returned []func() // the ones that give v back in a result a `defer` may read
 	withStack(body, func(n ast.Node, stack []ast.Node) {
 		id, ok := n.(*ast.Ident)
 		if !ok {
@@ -862,22 +912,23 @@ func (x *extractor) sameIn(body ast.Node, info *types.Info) *sameParts {
 				global[v] = append(global[v], to)
 				continue
 			}
-			src := usedPart(stack)
-			if into.part {
-				s.puts[to] = append(s.puts[to], putIn{id, src, into.place, slices.Contains(into.behind, to)})
-			} else if into.in == nil {
-				s.sets[to] = append(s.sets[to], src)
-			}
-			if to == v {
-				continue
-			}
-			s.from[to] = append(s.from[to], taken{v, into.in, into.part, isElement(src)})
-			all[v], all[to] = true, true
-			if a, b := s.find(v), s.find(to); a != b {
-				s.one[a] = b
-			}
+			link(v, to, into, id, usedPart(stack))
+		}
+		if into.result == 0 {
+			return
+		}
+		if named := results(fd, stack, info); into.result <= len(named) {
+			to, src := named[into.result-1], usedPart(stack)
+			returned = append(returned, func() {
+				if s.uses().late(to) {
+					link(v, to, into, id, src)
+				}
+			})
 		}
 	})
+	for _, read := range returned {
+		read()
+	}
 	for v := range all {
 		one := s.find(v)
 		if at, ok := s.first[one]; !ok || v.Pos() < at {
@@ -1076,7 +1127,7 @@ const manyReturned = 1 << 14
 // that may have the same one (sameParts) count as one; a use that has
 // nothing to do with what was given does not count (touched.meets).
 func (x *extractor) keptLocals(fd *ast.FuncDecl, info *types.Info) []token.Pos {
-	same := x.sameIn(fd.Body, info)
+	same := x.sameIn(fd, info)
 	uses := map[*types.Var][]localUse{}
 	returned, unread := 0, map[*types.Var]bool{} // the sets with a result beyond manyReturned
 	note := func(u localUse, stack []ast.Node) {

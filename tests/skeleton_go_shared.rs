@@ -2280,6 +2280,125 @@ fn the_branch_that_the_next_turn_runs_counts() {
     }
 }
 
+/// Issue #231: a `defer` changes a named result after `return n`, a literal
+/// takes the map into the function it is given to, and a function puts what it
+/// is given in a package variable.
+#[test]
+fn a_map_in_a_late_result_a_given_literal_or_a_function_that_keeps_it_stops() {
+    const CONF: &str = "type conf struct{ name string; items map[string]int }\nfunc setup(c conf) { register(\"a\", add{c.items}) }\nfunc read(c conf) { register(\"c\", &count{c.items}) }\nfunc size(c conf) int { return len(c.items) }";
+    const LAST: &str = "var last map[string]int\nfunc remember(m map[string]int) { last = m }";
+    const GIVE: &str = "m := map[string]int{}; ";
+    for (stops, decls, body) in [
+        // `return n` puts n in the named result first.
+        (
+            true,
+            "func build() (m map[string]int) { defer func() { m[\"q\"]++ }(); n := map[string]int{}; register(\"c\", &count{n}); return n }",
+            "build()",
+        ),
+        (
+            true,
+            "",
+            "build := func() (m map[string]int, err error) { defer func() { m[\"q\"]++ }(); n := map[string]int{}; register(\"c\", &count{n}); return n, nil }; build()",
+        ),
+        (
+            true,
+            "func build() (c conf) { defer func() { c.items[\"q\"]++ }(); n := map[string]int{}; register(\"c\", &count{n}); return conf{items: n} }\nCONF",
+            "build()",
+        ),
+        (
+            true,
+            "func late(m *map[string]int) { (*m)[\"q\"]++ }\nfunc build() (m map[string]int) { defer late(&m); n := map[string]int{}; register(\"c\", &count{n}); return n }",
+            "build()",
+        ),
+        // Nothing reads or changes that result then.
+        (
+            false,
+            "func build(b bool) (m map[string]int, err error) { if b { n := map[string]int{}; register(\"c\", &count{n}); return n, nil }; m = map[string]int{}; m[\"q\"]++; return m, nil }",
+            "build(true)",
+        ),
+        (
+            false,
+            "func build() (m map[string]int, err error) { defer func() { if err != nil { m = nil } }(); n := map[string]int{}; register(\"c\", &count{n}); return n, nil }",
+            "build()",
+        ),
+        // A literal that is given to a function, a method or a function value.
+        (true, CONF, "GIVE setup(conf{items: m}); show(m)"),
+        (true, CONF, "GIVE read(conf{\"x\", m}); m[\"q\"] = 1"),
+        (
+            true,
+            "CONF\nfunc (c *conf) use(n int, o *conf) { setup(*o) }",
+            "GIVE c := &conf{}; c.use(1, &conf{items: m}); show(m)",
+        ),
+        (
+            true,
+            "func all(ms []map[string]int) { for i, m := range ms { register(fmt.Sprint(i), add{m}) } }",
+            "GIVE all([]map[string]int{m}); show(m)",
+        ),
+        (
+            true,
+            "func all(ms []map[string]int) { for i, m := range ms { register(fmt.Sprint(i), add{m}) } }",
+            "GIVE all([]map[string]int{m, m})",
+        ),
+        (
+            true,
+            "CONF\nfunc outer(m map[string]int) { setup(conf{items: m}) }",
+            "GIVE outer(m); show(m)",
+        ),
+        (
+            true,
+            CONF,
+            "GIVE f := func(c conf) { register(\"a\", add{c.items}) }; f(conf{items: m}); show(m)",
+        ),
+        (
+            true,
+            "CONF\nvar items = map[string]int{}",
+            "setup(conf{items: items}); show(items)",
+        ),
+        (false, CONF, "GIVE m[\"q\"]++; setup(conf{items: m})"),
+        (
+            false,
+            CONF,
+            "GIVE fmt.Println(size(conf{items: m})); register(\"a\", add{m})",
+        ),
+        (false, CONF, "GIVE read(conf{items: m}); show(m)"),
+        // A function that puts it in a package variable.
+        (true, LAST, "GIVE remember(m); register(\"a\", add{m})"),
+        (
+            true,
+            LAST,
+            "GIVE register(\"c\", &count{m}); remember(m); last[\"q\"] = 1",
+        ),
+        (
+            true,
+            "LAST\nfunc note(n int, m map[string]int) { one := m; remember(one) }",
+            "GIVE note(1, m); register(\"a\", add{m}); show(last)",
+        ),
+        (
+            true,
+            "var all = map[string]map[string]int{}\nfunc remember(ms ...map[string]int) { for i, m := range ms { all[fmt.Sprint(i)] = m } }",
+            "GIVE remember(nil, m); register(\"a\", add{m}); show(all[\"1\"])",
+        ),
+        (
+            false,
+            LAST,
+            "GIVE n := map[string]int{}; remember(n); register(\"a\", add{m}); show(last)",
+        ),
+        (
+            false,
+            "var last int\nfunc remember(m map[string]int) { last = len(m) }",
+            "GIVE remember(m); register(\"a\", add{m}); fmt.Println(last)",
+        ),
+    ] {
+        let decls = format!(
+            "func show(m map[string]int) {{ fmt.Println(m) }}\n{}",
+            decls.replace("CONF", CONF).replace("LAST", LAST)
+        );
+        let body = body.replace("GIVE ", GIVE);
+        let found = kept_stops(&decls, &body);
+        assert_eq!(!found.is_empty(), stops, "{decls}\n{body}\n{found:?}");
+    }
+}
+
 /// Issue #231: more ways for a local variable to have the map of another
 /// one, or to be used after the map was given away.
 #[test]
