@@ -29,12 +29,12 @@ These are the samples in this repository, with the number of cases where the Rus
 | C | `samples/c/wordstat` 17/17 | `samples/c/blockpack` 14/14 |
 | Go | `samples/go/invstock` 31/31 | not supported |
 
-**No conversion with a live model has been run on this version yet.** The numbers mean the following.
+**On this version a live model has filled only three partial conversions, all samples of this repository.** No whole program has been converted with a live model on it. The numbers mean the following.
 
 - **Whole program:** CI replays answers that Claude gave in December 2026 (`tests/replay/`). Nobody edited the converted code. The rules and prompts have changed since then, and how well a model converts other programs with this version has not been tested.
 - **Partial:** the function bodies are Rust written by hand (`reference-partial/`). The numbers show that the code joining the two languages works. They do not show that a model can write the bodies.
 - **Java:** `convert` takes a Java program too, as a whole only. Its function bodies have been filled only with answers written by hand (`tests/convert_java.rs`), never by a live model. `samples/java/tabbook` still stops at a `split` that needs a regular expression.
-- **Partial with a model:** tested in Python, TypeScript and C, but only with a fake model that returns prepared answers (`tests/partial_fill.rs`). No live model has filled a partial conversion yet.
+- **Partial with a model:** on December 31, 2026 a live model (`sonnet`) filled the first three functions that `suggest` lists for `samples/python/dupfind`, `samples/ts/namematch` and `samples/c/blockpack`, one run each. All three were accepted (15/15, 14/14 and 14/14 cases, 4 model calls in total), and CI replays the recorded answers (`tests/replay/partial-*`). How well this works on other programs has not been tested.
 
 Not supported yet:
 

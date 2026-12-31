@@ -40,6 +40,13 @@ pub const DEFAULT_LIMITS: Limits = Limits {
 pub enum Stop {
     /// [`Limits::max_calls`] reached.
     CallLimit(usize),
+    /// More modules to fill than [`Limits::max_calls`], so nothing was
+    /// asked (issue #416). `instead` says what the user can do.
+    TooManyModules {
+        modules: usize,
+        max_calls: usize,
+        instead: &'static str,
+    },
     /// The backend reported a rate limit (429); not retried.
     RateLimited(String),
     /// Any other backend failure; not retried.
@@ -50,6 +57,14 @@ impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Stop::CallLimit(n) => write!(f, "LLM 호출 상한({n}회)에 닿아 멈췄습니다"),
+            Stop::TooManyModules {
+                modules,
+                max_calls,
+                instead,
+            } => write!(
+                f,
+                "채울 모듈이 {modules}개로 LLM 호출 상한({max_calls}회)보다 많아 모델을 부르지 않고 멈췄습니다(모듈마다 한 번은 물어야 합니다). {instead}"
+            ),
             Stop::RateLimited(m) => write!(f, "사용 한도 오류(429)로 멈췄습니다: {m}"),
             Stop::Backend(m) => write!(f, "모델 호출이 실패해 멈췄습니다: {m}"),
         }
@@ -157,6 +172,24 @@ impl<'a> Llm<'a> {
     pub fn with_system(mut self, system: &'static str) -> Self {
         self.system = system;
         self
+    }
+
+    /// Stops before the first request when `modules`, the modules that
+    /// each take a request of their own, are more than the call limit
+    /// (issue #416): the run could not end, and every call would be spent
+    /// on it. As many modules as calls go on, though an answer that has to
+    /// be asked for again then reaches the limit.
+    pub fn expect_modules(&mut self, modules: usize, instead: &'static str) -> Result<(), Stop> {
+        if modules <= self.max_calls {
+            return Ok(());
+        }
+        let stop = Stop::TooManyModules {
+            modules,
+            max_calls: self.max_calls,
+            instead,
+        };
+        self.stopped = Some(stop.clone());
+        Err(stop)
     }
 
     /// Sends one prompt (with the fixed system prompt) and returns the

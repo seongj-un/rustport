@@ -1,0 +1,9 @@
+{
+  "kind": "partial",
+  "lang": "ts",
+  "selected": [
+    "matchcore.ts:matchAll",
+    "matchcore.ts:rank",
+    "minihttp.ts:text"
+  ]
+}

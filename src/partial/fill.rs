@@ -607,6 +607,12 @@ fn fill_modules(
         say!("{note}");
         state.notes.push(note);
     }
+    // Each module with a function to ask for takes a request of its own.
+    let modules: BTreeSet<&str> = asked.iter().map(|s| s.module.as_str()).collect();
+    let instead = "--partial에 함수를 더 적게 고르거나, 뼈대만 쓰려면 --skeleton-only를 붙이세요";
+    if llm.expect_modules(modules.len(), instead).is_err() {
+        return Ok(());
+    }
     for module in &job.core.modules {
         let slots: Vec<&Slot> = asked
             .iter()
