@@ -313,6 +313,10 @@ impl<K: Object, V: Object> MapOps<K, V> for HashTable<K, V> {
         })
     }
 
+    fn wait(&self, waits: bool) {
+        self.wait_for_entries(waits);
+    }
+
     fn put_in_any_order(&self, pairs: Vec<(K, V)>, by: By) -> bool {
         if self.order == Order::Used && pairs.len() > 1 {
             return false;

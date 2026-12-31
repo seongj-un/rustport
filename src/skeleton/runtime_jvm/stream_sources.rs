@@ -271,6 +271,29 @@ impl<T: Clone> Source<T> for OfArray<T> {
     }
 }
 
+/// The element of `Stream.of(x)`. It stays until a call has taken it: after
+/// an exception it comes again.
+struct One<T>(Option<T>);
+
+impl<T: Clone> Source<T> for One<T> {
+    fn size(&mut self) -> Option<i64> {
+        Some(i64::from(self.0.is_some()))
+    }
+
+    fn all(&mut self, to: &mut Action<'_, T>) -> Step {
+        self.one(to).map(drop)
+    }
+
+    fn one(&mut self, to: &mut Action<'_, T>) -> Result<bool, Throwable> {
+        let Some(x) = self.0.clone() else {
+            return Ok(false);
+        };
+        to(x)?;
+        self.0 = None;
+        Ok(true)
+    }
+}
+
 /// The numbers from `next` to `last`; none when `next` is past it.
 pub(super) struct Range {
     pub(super) next: i64,
@@ -310,20 +333,24 @@ impl<T: 'static> Source<T> for (Range, fn(i64) -> T) {
 
 /// `iterate(seed, has, next)`; without `has` it has no end.
 pub(super) struct Iterated<T, H, N> {
-    /// The element before the one to come, and whether that is the seed
-    /// itself. `None` at the end.
-    at: Option<(T, bool)>,
+    at: At<T>,
     has: Option<H>,
     next: N,
 }
 
+/// Where an [`Iterated`] is.
+enum At<T> {
+    /// At the seed. `None` after it for a `null` that `T` does not have.
+    Seed(T, Option<T>),
+    After(Option<T>),
+    End,
+}
+
 impl<T, H, N> Iterated<T, H, N> {
-    pub(super) fn new(seed: T, has: Option<H>, next: N) -> Iterated<T, H, N> {
-        Iterated {
-            at: Some((seed, true)),
-            has,
-            next,
-        }
+    /// `unset` is what a variable for an element is at first: 0 or `null`.
+    pub(super) fn new(seed: T, has: Option<H>, next: N, unset: Option<T>) -> Iterated<T, H, N> {
+        let at = At::Seed(seed, unset);
+        Iterated { at, has, next }
     }
 }
 
@@ -342,20 +369,25 @@ where
     }
 
     fn one(&mut self, to: &mut Action<'_, T>) -> Result<bool, Throwable> {
-        let Some((x, is_seed)) = self.at.clone() else {
-            return Ok(false);
-        };
-        let x = match is_seed {
-            true => x,
-            false => (self.next)(x)?,
+        let x = match &self.at {
+            At::Seed(x, _) => x.clone(),
+            At::After(Some(x)) => (self.next)(x.clone())?,
+            At::After(None) => {
+                super::unsupported("a Stream.iterate that goes on after its first hasNext threw")
+            }
+            At::End => return Ok(false),
         };
         if let Some(has) = &mut self.has {
+            // When this throws, there is no element that `next` goes on from.
+            if let At::Seed(_, unset) = &self.at {
+                self.at = At::After(unset.clone());
+            }
             if !has(x.clone())? {
-                self.at = None;
+                self.at = At::End;
                 return Ok(false);
             }
         }
-        self.at = Some((x.clone(), false));
+        self.at = At::After(Some(x.clone()));
         to(x)?;
         Ok(true)
     }
@@ -384,6 +416,14 @@ impl<T, F: FnMut() -> Result<T, Throwable>> Source<T> for Generated<F> {
 /// A stream of the elements of an array, as they are when it runs.
 pub(super) fn of_array<'a, T: Object>(array: &Array<T>) -> Pipe<'a, T> {
     of_places(array, 0, array.length())
+}
+
+/// A stream of the elements that `Stream.of` was given one by one.
+pub(super) fn of_given<'a, T: Object>(mut elements: Vec<T>) -> Pipe<'a, T> {
+    match elements.len() {
+        1 => Pipe::of(One(elements.pop()), Facts::default()),
+        _ => of_array(&elements.into()),
+    }
 }
 
 pub(super) fn of_places<'a, T: Object>(array: &Array<T>, from: i32, to: i32) -> Pipe<'a, T> {

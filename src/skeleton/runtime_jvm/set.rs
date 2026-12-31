@@ -85,6 +85,10 @@ impl<T: Object> CollectionOps<T> for SetOf<T> {
         super::views::keys(self.map.clone()).in_any_order()
     }
 
+    fn wait(&self, waits: bool) {
+        self.map.wait(waits);
+    }
+
     fn contains(self: Rc<Self>, x: &T) -> bool {
         self.map.find(x).is_some()
     }
@@ -93,26 +97,31 @@ impl<T: Object> CollectionOps<T> for SetOf<T> {
         self.map.put(x, ()).is_none()
     }
 
+    /// The size of a part of a tree asks its comparator, so it is asked for
+    /// where the JDK does and nowhere else.
     fn add_all(self: Rc<Self>, other: &Collection<T>) -> bool {
-        let size = self.size();
-        let is_filled = match other.0.clone().order() {
-            Some(order) if other.0.sort_of() == Sort::Set && size == 0 && other.size() > 0 => {
+        let is_tree = self.map.order().is_some();
+        if is_tree && self.size() == 0 && other.size() > 0 && other.0.sort_of() == Sort::Set {
+            if let Some(order) = other.0.clone().order() {
                 let elements = || other.into_iter().take(other.size() as usize);
                 let entries = || elements().map(|x| (x, ())).collect();
-                self.map.fill_sorted(&order, &entries)
-            }
-            _ if other.0.varies() => {
-                let entries = other.any_order().map(|x| (x, ()));
-                self.map.put_in_any_order(entries.collect(), By::Put)
-            }
-            _ => false,
-        };
-        if !is_filled {
-            for x in other {
-                self.map.put(x, ());
+                if self.map.fill_sorted(&order, &entries) {
+                    return true;
+                }
             }
         }
-        self.size() > size
+        if other.0.varies() {
+            let size = self.size();
+            let entries = other.any_order().map(|x| (x, ()));
+            if self.map.put_in_any_order(entries.collect(), By::Put) {
+                return self.size() > size;
+            }
+        }
+        let mut changed = false;
+        for x in other {
+            changed |= self.map.put(x, ()).is_none();
+        }
+        changed
     }
 
     fn remove(self: Rc<Self>, x: &T) -> bool {

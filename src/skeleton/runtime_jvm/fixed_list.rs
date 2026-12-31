@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use super::array::bad_index;
-use super::collection::{Action, CollectionOps, ListKind, Sort, Test};
+use super::collection::{Action, CollectionOps, ListKind, Sort, Test, add_none};
 use super::exceptions::{
     illegal_state, index_out_of_bounds, no_such_element, null_pointer, unsupported_operation,
 };
@@ -55,9 +55,11 @@ pub(super) fn of<T: Object>(elements: Vec<T>) -> List<T> {
 
 /// `List.copyOf(c)`.
 pub(super) fn copy_of<T: Object>(c: &Collection<T>) -> List<T> {
-    c.0.clone()
-        .list_of()
-        .unwrap_or_else(|| of(c.0.clone().to_vec()))
+    match c.0.clone().list_of() {
+        Some(list) => list,
+        None if c.is_empty() => of(Vec::new()),
+        None => of(c.0.clone().to_vec()),
+    }
 }
 
 impl<T: Object> FixedList<T> {
@@ -121,6 +123,10 @@ impl<T: Object> CollectionOps<T> for FixedList<T> {
         }
     }
 
+    fn is_empty_one(&self) -> bool {
+        self.made_by == Fixed::Empty
+    }
+
     fn sort_of(&self) -> Sort {
         Sort::List
     }
@@ -129,8 +135,14 @@ impl<T: Object> CollectionOps<T> for FixedList<T> {
         Some(self.list())
     }
 
-    fn is_shared(&self) -> bool {
-        self.elements.is_empty() && matches!(self.made_by, Fixed::Of | Fixed::Empty)
+    fn shared(&self) -> Option<&'static str> {
+        let maker = match self.made_by {
+            Fixed::Of => "List.of",
+            Fixed::Streamed => "Stream.toList",
+            Fixed::Empty => "Collections.emptyList",
+            _ => return None,
+        };
+        self.elements.is_empty().then_some(maker)
     }
 
     fn list_of(self: Rc<Self>) -> Option<List<T>> {
@@ -170,10 +182,10 @@ impl<T: Object> CollectionOps<T> for FixedList<T> {
     }
 
     fn add_all(self: Rc<Self>, other: &Collection<T>) -> bool {
-        if self.strict() || !other.is_empty() {
+        if self.strict() {
             unsupported_operation();
         }
-        false
+        add_none(other)
     }
 
     fn remove(self: Rc<Self>, x: &T) -> bool {
@@ -240,13 +252,11 @@ impl<T: Object> ListOps<T> for FixedList<T> {
     }
 
     fn insert_all(&self, index: i32, other: &Collection<T>) -> Result<bool, Throwable> {
-        if !self.strict() {
-            super::list::check_position(index, self.size())?;
-            if other.is_empty() {
-                return Ok(false);
-            }
+        if self.strict() {
+            unsupported_operation();
         }
-        unsupported_operation()
+        super::list::check_position(index, self.size())?;
+        Ok(add_none(other))
     }
 
     fn index_of(self: Rc<Self>, x: &T) -> i32 {

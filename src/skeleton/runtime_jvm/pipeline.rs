@@ -38,6 +38,34 @@ pub(super) trait Source<T> {
     fn in_any_order(&mut self, _varied: &Varied) {}
 }
 
+thread_local! {
+    /// How many [`NoOrder`] there are.
+    static NO_ORDER: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Is there while a source gives elements in an order that changes from run
+/// to run.
+pub(super) struct NoOrder(());
+
+impl NoOrder {
+    pub(super) fn start(varies: bool) -> Option<NoOrder> {
+        varies.then(|| {
+            NO_ORDER.set(NO_ORDER.get() + 1);
+            NoOrder(())
+        })
+    }
+
+    pub(super) fn is_at_work() -> bool {
+        NO_ORDER.get() > 0
+    }
+}
+
+impl Drop for NoOrder {
+    fn drop(&mut self) {
+        NO_ORDER.set(NO_ORDER.get() - 1);
+    }
+}
+
 /// What takes the elements.
 pub(super) trait Sink<T> {
     /// Before the first element, with how many there will be, when that is
@@ -108,6 +136,8 @@ pub(super) trait Running {
 struct Flow<'s, T> {
     source: Box<dyn Source<T> + 's>,
     sink: Box<dyn Sink<T> + 's>,
+    /// Whether the order of the source changes from run to run.
+    varies: bool,
 }
 
 impl<T> Running for Flow<'_, T> {
@@ -116,7 +146,8 @@ impl<T> Running for Flow<'_, T> {
         if short {
             while !self.sink.done() && self.one()? {}
         } else {
-            let Flow { source, sink } = self;
+            let _no_order = NoOrder::start(self.varies);
+            let Flow { source, sink, .. } = self;
             source.all(&mut |x| sink.accept(x))?;
         }
         self.end()
@@ -127,7 +158,8 @@ impl<T> Running for Flow<'_, T> {
     }
 
     fn one(&mut self) -> Result<bool, Throwable> {
-        let Flow { source, sink } = self;
+        let _no_order = NoOrder::start(self.varies);
+        let Flow { source, sink, .. } = self;
         source.one(&mut |x| sink.accept(x))
     }
 
@@ -231,10 +263,17 @@ impl<T> Stage<T> for Head<'_, T> {
         Self: 's,
     {
         let mut source = self.take()?;
+        let before = how.varied.replace(false);
         if how.any_order {
             source.in_any_order(&how.varied);
         }
-        Ok(Box::new(Flow { source, sink }))
+        let varies = how.varied.get();
+        how.varied.set(before || varies);
+        Ok(Box::new(Flow {
+            source,
+            sink,
+            varies,
+        }))
     }
 
     fn source<'s>(&self) -> Result<Option<Box<dyn Source<T> + 's>>, Throwable>

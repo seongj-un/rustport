@@ -1,5 +1,6 @@
 //! `java.util.Optional`.
 
+use super::erased::Erased;
 use super::exceptions::null_pointer;
 use super::map::not_null;
 use super::{JString, Object, Stream, Throwable};
@@ -163,6 +164,10 @@ impl<T: Object> Object for Optional<T> {
 
     fn asks(&self) -> bool {
         super::object::asks_within(&self.0.to_v())
+    }
+
+    fn erased(&self) -> Option<Erased> {
+        Erased::optional(self.clone())
     }
 
     /// Of the same value: an `equals` of the program can take others for it.

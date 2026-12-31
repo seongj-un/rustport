@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use super::collection::{Action, CollectionOps, Sort, Test};
+use super::collection::{Action, CollectionOps, Sort, Test, add_none};
 use super::entry::{Pair, Slot};
 use super::exceptions::{
     illegal_argument, illegal_state, no_such_element, null_pointer, null_pointer_message,
@@ -232,12 +232,16 @@ impl<T: Object> CollectionOps<T> for FixedSet<T> {
         }
     }
 
+    fn is_empty_one(&self) -> bool {
+        self.made_by == Fixed::Empty
+    }
+
     fn sort_of(&self) -> Sort {
         Sort::Set
     }
 
-    fn is_shared(&self) -> bool {
-        self.elements.len() == 0
+    fn shared(&self) -> Option<&'static str> {
+        (self.elements.len() == 0).then(|| self.class_name())
     }
 
     fn size(&self) -> i32 {
@@ -277,10 +281,7 @@ impl<T: Object> CollectionOps<T> for FixedSet<T> {
 
     fn add_all(self: Rc<Self>, other: &Collection<T>) -> bool {
         self.check();
-        if !other.is_empty() {
-            unsupported_operation();
-        }
-        false
+        add_none(other)
     }
 
     fn remove(self: Rc<Self>, x: &T) -> bool {
@@ -418,6 +419,10 @@ impl<T: Object> CollectionOps<T> for ReadOnly<T> {
 
     fn viewed(&self) -> Option<Collection<T>> {
         (self.class != COLLECTION).then(|| self.of.clone())
+    }
+
+    fn told_by(&self) -> Option<Collection<T>> {
+        Some(self.of.clone())
     }
 
     fn order(self: Rc<Self>) -> Option<Option<Comparator<T>>> {

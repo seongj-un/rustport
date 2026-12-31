@@ -41,10 +41,10 @@ enum Place {
     Below(u32, usize),
 }
 
-/// Whether two maps have the same comparator, or none.
+/// Whether two maps have equal comparators, or none.
 fn same_order<K: Object>(a: &Option<Comparator<K>>, b: &Option<Comparator<K>>) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => a.same(b),
+        (Some(a), Some(b)) => a.equals(b),
         _ => a.is_none() && b.is_none(),
     }
 }
@@ -564,11 +564,15 @@ impl<K: Object, V: Object> MapOps<K, V> for Tree<K, V> {
 
     fn groups(self: Rc<Self>) -> Option<Groups<K, V>> {
         let tree = Rc::new(Tree::new(self.comparator()));
-        self.unfilled.start();
+        self.unfilled.start("a groupingBy");
         Some(Groups {
             numbers: Map(tree.clone()),
             fill: Box::new(move |_, value| self.take_all_of(&tree, value)),
         })
+    }
+
+    fn wait(&self, waits: bool) {
+        self.unfilled.wait(waits);
     }
 
     /// Two keys that the order takes for one show it: the first stays.

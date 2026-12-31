@@ -3,11 +3,11 @@
 use std::cell::{Cell, RefCell};
 
 use super::exceptions::illegal_argument;
-use super::object::asks_within;
+use super::object::told_apart;
 use super::pipeline::{
     Closing, Facts, How, LONGEST, Link, Order, Pipe, Rules, Sink, Size, Step, Varied, check_length,
 };
-use super::{Comparator, HashSet, Object, Set, Throwable, sorting, unsupported};
+use super::{Comparator, HashMap, Map, Object, Throwable, sorting, unsupported};
 
 /// An operation that looks at one element at a time. Its step hands on what
 /// becomes of the element, and says whether it takes more.
@@ -279,8 +279,10 @@ struct DistinctSink<'s, T: Object> {
     natural: bool,
     /// The one before, in natural order.
     last: Option<T>,
-    /// All so far, in any other.
-    seen: Option<Set<T>>,
+    /// All so far, in any other, and whether `null` was one.
+    seen: Option<Map<T, T>>,
+    null: bool,
+    varied: Varied,
 }
 
 impl<T: Object> Link<T, T> for Distinct {
@@ -289,7 +291,7 @@ impl<T: Object> Link<T, T> for Distinct {
         next: Box<dyn Sink<T> + 's>,
         _size: Size,
         _how: &How,
-        _varied: &Varied,
+        varied: &Varied,
     ) -> Box<dyn Sink<T> + 's>
     where
         Self: 's,
@@ -299,6 +301,8 @@ impl<T: Object> Link<T, T> for Distinct {
             natural: self.natural,
             last: None,
             seen: None,
+            null: false,
+            varied: varied.clone(),
         })
     }
 }
@@ -306,16 +310,29 @@ impl<T: Object> Link<T, T> for Distinct {
 impl<T: Object> Sink<T> for DistinctSink<'_, T> {
     fn begin(&mut self, _size: Option<i64>) -> Step {
         // A `sorted()` before it that goes on after an exception begins again.
-        (self.last, self.seen) = (None, None);
+        (self.last, self.seen, self.null) = (None, None, false);
         self.next.begin(None)
     }
 
     fn accept(&mut self, x: T) -> Step {
-        let is_new = match self.natural {
-            true => !self.last.as_ref().is_some_and(|last| is_again(&x, last)),
-            false => self.seen.get_or_insert_with(HashSet::new).add(x.clone()),
+        let there = match self.natural {
+            true => self
+                .last
+                .as_ref()
+                .filter(|last| is_again(&x, last))
+                .cloned(),
+            // As a value `null` would be none.
+            false if x.is_null() => std::mem::replace(&mut self.null, true).then(|| x.clone()),
+            false => {
+                let seen = self.seen.get_or_insert_with(HashMap::new);
+                seen.put_if_absent(x.clone(), x.clone())
+            }
         };
-        if !is_new {
+        if let Some(there) = there {
+            // The first of them stays, and the program sees which one it is.
+            if self.varied.get() && told_apart(&x.to_v(), &there.to_v()) {
+                unsupported(TIE);
+            }
             return Ok(());
         }
         if self.natural {
@@ -601,12 +618,11 @@ impl<T: Object> SortSink<'_, T> {
     }
 }
 
-/// Whether a comparator takes two elements for equal and `equals` does not:
-/// in a source without a fixed order it changes from run to run which of
-/// them is the first. An `equals` of the program is not asked: the JDK does
-/// not, and it can say so of two that the program tells apart.
+/// Whether a comparator takes two elements for equal that the program can
+/// tell apart: in a source without a fixed order it changes from run to run
+/// which of them is the first.
 fn is_tie<T: Object>(order: i32, a: &T, b: &T) -> bool {
-    order == 0 && !a.same(b) && (asks_within(&a.to_v()) || !a.equals(b))
+    order == 0 && told_apart(&a.to_v(), &b.to_v())
 }
 
 const TIE: &str = "the order of equal elements of a Set or Map without a fixed order";
@@ -704,7 +720,7 @@ impl<T: Object> Pipe<'_, T> {
 
 /// The handle all kinds of streams are: what they do in the same way.
 macro_rules! stream_handle {
-    ($stream:ident, [$($param:ident)?], $t:ty) => {
+    ($stream:ident, [$($param:ident)?], $t:ty, $unset:expr) => {
         impl<$($param: Object)?> Clone for $stream<'_, $($param)?> {
             fn clone(&self) -> Self {
                 $stream(self.0.clone())
@@ -847,7 +863,8 @@ macro_rules! stream_handle {
                 next: impl FnMut($t) -> Result<$t, super::Throwable> + 'a,
             ) -> $stream<'a, $($param)?> {
                 type Has<T> = fn(T) -> Result<bool, super::Throwable>;
-                let source = super::stream_sources::Iterated::new(seed, None::<Has<$t>>, next);
+                let has = None::<Has<$t>>;
+                let source = super::stream_sources::Iterated::new(seed, has, next, $unset);
                 $stream(super::pipeline::Pipe::of(source, Default::default()))
             }
 
@@ -857,7 +874,7 @@ macro_rules! stream_handle {
                 has: impl FnMut($t) -> Result<bool, super::Throwable> + 'a,
                 next: impl FnMut($t) -> Result<$t, super::Throwable> + 'a,
             ) -> $stream<'a, $($param)?> {
-                let source = super::stream_sources::Iterated::new(seed, Some(has), next);
+                let source = super::stream_sources::Iterated::new(seed, Some(has), next, $unset);
                 $stream(super::pipeline::Pipe::of(source, Default::default()))
             }
 
@@ -872,7 +889,7 @@ macro_rules! stream_handle {
             /// `Stream.of(a, b)`: `of([a, b])`. For an array,
             /// `arrays::stream(&array)` and the others there.
             pub fn of(elements: impl IntoIterator<Item = $t>) -> $stream<'a, $($param)?> {
-                $stream(super::stream_sources::of_array(&elements.into_iter().collect()))
+                $stream(super::stream_sources::of_given(elements.into_iter().collect()))
             }
 
             /// `Stream.empty()`.

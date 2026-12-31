@@ -19,7 +19,7 @@ use super::{Comparator, DoubleStream, IntStream, List, LongStream, Object, Optio
 /// operation and in the `Result` of the last one.
 pub struct Stream<'a, T: Object>(pub(super) Pipe<'a, T>);
 
-stream_handle!(Stream, [T], T);
+stream_handle!(Stream, [T], T, T::null());
 
 impl<'a, T: Object> Stream<'a, T> {
     /// `s.map(change)`: `s.map(|x| Ok(x.name()))`. When `change` may give

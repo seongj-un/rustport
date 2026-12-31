@@ -50,10 +50,10 @@ pub(super) trait CollectionOps<T: Object>: 'static {
         None
     }
 
-    /// Whether the JDK has only one object of this class and content, as
-    /// `List.of()`.
-    fn is_shared(&self) -> bool {
-        false
+    /// What makes this one, where the JDK has only one object for all that
+    /// it makes with this content, as for `List.of()`.
+    fn shared(&self) -> Option<&'static str> {
+        None
     }
 
     /// This same list, for one that is a `List`.
@@ -83,6 +83,17 @@ pub(super) trait CollectionOps<T: Object>: 'static {
         None
     }
 
+    /// The collection whose `toString` an unmodifiable view of it asks.
+    fn told_by(&self) -> Option<Collection<T>> {
+        self.viewed()
+    }
+
+    /// Whether this is an empty one of `Collections`, or an unmodifiable view
+    /// of one: its `containsAll` asks only whether the other is empty.
+    fn is_empty_one(&self) -> bool {
+        self.told_by().is_some_and(|of| of.0.is_empty_one())
+    }
+
     /// Whether `equals` is `false` where `contains` throws a
     /// `NullPointerException` or a `ClassCastException`.
     fn equals_all(&self) -> bool {
@@ -102,7 +113,10 @@ pub(super) trait CollectionOps<T: Object>: 'static {
         (Box::new(ByIterator::new(OfCollection(self))), facts)
     }
 
+    /// `toArray`, which asks for the size first: that of a part of a tree
+    /// asks its comparator.
     fn to_vec(self: Rc<Self>) -> Vec<T> {
+        self.size();
         self.iterator().into_iter().collect()
     }
 
@@ -115,6 +129,10 @@ pub(super) trait CollectionOps<T: Object>: 'static {
     fn in_any_order(self: Rc<Self>) -> Vec<T> {
         self.to_vec()
     }
+
+    /// Says that a collector keeps elements for this one, or that they come
+    /// now.
+    fn wait(&self, _waits: bool) {}
 
     fn contains(self: Rc<Self>, x: &T) -> bool {
         self.iterator().into_iter().any(|y| x.equals(&y))
@@ -222,8 +240,11 @@ macro_rules! collection_handle {
 
             /// `c.containsAll(other)`.
             pub fn contains_all(&self, other: &impl super::ToCollection<T>) -> bool {
-                let mut others = other.to_collection().any_order();
-                others.all(|x| self.contains(&x))
+                let other = other.to_collection();
+                if self.0.is_empty_one() {
+                    return other.is_empty();
+                }
+                other.any_order().all(|x| self.contains(&x))
             }
 
             /// `c.add(x)`: whether it changed the collection.
@@ -293,7 +314,7 @@ macro_rules! collection_handle {
             pub fn same(&self, other: &$handle<T>) -> bool {
                 let (a, b) = (&self.0, &other.0);
                 std::ptr::addr_eq(Rc::as_ptr(a), Rc::as_ptr(b))
-                    || a.is_shared() && b.is_shared() && a.class_name() == b.class_name()
+                    || a.shared().is_some() && a.shared() == b.shared()
                     || a.view_of().is_some() && a.view_of() == b.view_of()
             }
         }
@@ -487,7 +508,7 @@ object_of_collection!(
         _ => None,
     },
     Collection: |held| match held.family() {
-        Family::Map | Family::Entry => None,
+        Family::Map | Family::Entry | Family::Optional => None,
         _ => Some(held.give("Collection")),
     },
     Queue: |held| held.is_class(QUEUES).then(|| held.cannot_give("Queue")),
@@ -518,6 +539,15 @@ impl<T: Object> Collection<T> {
     }
 }
 
+/// `addAll` of a collection whose `add` throws. It walks the other one, and
+/// that asks the comparator of a part of a tree more than `isEmpty` does.
+pub(super) fn add_none<T: Object>(other: &Collection<T>) -> bool {
+    if other.any_order().next().is_some() {
+        unsupported_operation();
+    }
+    false
+}
+
 pub(super) fn equal<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
     if a.same(b) {
         return true;
@@ -527,7 +557,7 @@ pub(super) fn equal<T: Object>(a: &Collection<T>, b: &Collection<T>) -> bool {
     }
     match (a.0.sort_of(), b.0.sort_of()) {
         (Sort::List, Sort::List) => equal_lists(a, b),
-        (Sort::Set, Sort::Set) if a.size() != b.size() => false,
+        (Sort::Set, Sort::Set) if b.size() != a.size() => false,
         (Sort::Set, Sort::Set) if a.0.equals_all() => holds(|| a.contains_all(b)),
         (Sort::Set, Sort::Set) => a.contains_all(b),
         _ => false,
@@ -692,14 +722,21 @@ fn hash_code<T: Object>(c: &Collection<T>) -> i32 {
     }
 }
 
-/// `[a, b]`.
+/// `[a, b]`, where `(this Collection)` stands for the collection itself.
 fn text<T: Object>(c: &Collection<T>) -> JString {
+    let mut this = c.clone();
+    while let Some(of) = this.0.told_by() {
+        this = of;
+    }
     let text = super::StringBuilder::from_text("[");
     for (i, x) in c.into_iter().enumerate() {
         if i > 0 {
             text.append(", ");
         }
-        text.append(&x);
+        match super::object::is_held(&x, || this.erased()) {
+            true => text.append("(this Collection)"),
+            false => text.append(&x),
+        };
     }
     text.append("]").to_jstring()
 }
