@@ -10158,6 +10158,24 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
             "const all: Sink[] = [new Memory(\"m\")];\nfunction present<T>(x: T | null | undefined): x is T { return x != null; }\nall.map((s) => (s.size() > 0 ? s : undefined)).filter(present).forEach(lend);",
             None,
         ),
+        // `T | Sink` takes any object too, and gives one that is no `Sink`
+        // a second type.
+        (
+            "const all = [new Memory(\"a\")];\nconst count = <T>(x: T | Sink): number => 1;\nconsole.log(all.map(count));",
+            Some((3, OTHER)),
+        ),
+        (
+            "const all = [[new Memory(\"a\")]];\nconst count = <T>(x: T | Sink[]): number => 1;\nconsole.log(all.map(count));",
+            Some((3, OTHER)),
+        ),
+        (
+            "const all = [new Memory(\"a\")];\nfunction more<T>(x: T): (T | Sink)[] { return [...all, x]; }\nmore(1);",
+            Some((2, OTHER)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"a\")];\nconst count = <T>(x: T | Sink): number => 1;\nconst groups = <T>(x: T | Sink[]): number => 1;\nconst same = <T>(x: T | string): T | string => x;\nconsole.log(all.map(count), [all].map(groups), [1].map(count), [[1]].map(groups), [new Memory(\"b\")].map(same));",
+            None,
+        ),
         // Classes and interfaces no trait is written for.
         (
             "class Arrow { name = \"\"; lines: string[] = []; write = (l: string): void => { this.lines.push(l); }; size() { return 0; } }\nnew Logger(new Arrow());",

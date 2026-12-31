@@ -62,6 +62,8 @@ export function classObjects({
   const NO_OBJECT = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike
     | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Never;
 
+  const isParameter = (type) => (type.flags & ts.TypeFlags.TypeParameter) !== 0;
+
   const declared = (type) => (type.objectFlags & ts.ObjectFlags.Reference ? type.target : type);
 
   function interfaceOf(type) {
@@ -141,7 +143,7 @@ export function classObjects({
     if (seen.get(from).get(to) <= depth) return [];
     seen.get(from).set(to, depth);
     const reference = (t) => t.flags & ts.TypeFlags.Object && t.objectFlags & ts.ObjectFlags.Reference;
-    const [a, b] = [parts(from), parts(to)];
+    const [a, b] = [parts(from), parts(to).filter((t) => !isParameter(t))];
     if (a.length === 1 && b.length === 1 && reference(a[0]) && reference(b[0]) && a[0].target === b[0].target) {
       const given = checker.getTypeArguments(a[0]);
       return checker.getTypeArguments(b[0]).flatMap((wanted, i) => {
@@ -363,8 +365,12 @@ export function classObjects({
   /** A value of type `given` goes where `wanted` is expected and has no
    * expression of its own there: `e` stands for more than it. */
   function flow(e, given, wanted) {
-    // `T`, or `T | undefined` as in `filter(Boolean)`: whatever is given.
-    if (given === undefined || wanted === undefined || parts(wanted).some((t) => t.flags & ts.TypeFlags.TypeParameter)) return;
+    if (given === undefined || wanted === undefined) return;
+    // `T`, or `T | undefined` as in `filter(Boolean)`: whatever is given. So
+    // is what fits only the `T` of `T | Shape`.
+    const named = parts(wanted).filter((t) => !isParameter(t));
+    if (named.length < parts(wanted).length
+      && (mentions(wanted).size === 0 || !parts(given).some((from) => named.some((to) => checker.isTypeAssignableTo(from, to))))) return;
     if (isAny(wanted)) {
       for (const own of mentions(given)) refuse(own, e, OTHER_USE);
       return;
