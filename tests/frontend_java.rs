@@ -2970,6 +2970,93 @@ InBoundedRow | static class X<T extends Comparable<T>> { T v; X(T v) { this.v = 
     assert_eq!(facts(&compared).traps, ["java.lang.NullPointerException"]);
 }
 
+/// `Node<?, ?>` names the types of its two parameters by each other without an
+/// end. What is read there far out is still what the object holds.
+#[test]
+fn what_types_that_name_each_other_hold_is_followed_through_their_wildcards() {
+    let own = "@Override public String toString() { return \"own\"; }";
+    let top = format!(
+        "static class Top<N extends Top<N, T>, T> {{ N next; N[] all; T held; }} static class Low extends Top<Low, $X> {{ {own} }} static final Low c = new Low(); static {{ c.next = c; c.all = new Low[] {{c}}; c.held = $V; }}"
+    );
+    let two = format!(
+        "static class Node<N extends Node<N, E, T>, E extends Edge<N, E, T>, T> {{ N next; E edge; T held; }} static class Edge<N extends Node<N, E, T>, E extends Edge<N, E, T>, T> {{ N from; }} static class City extends Node<City, Road, $X> {{ {own} }} static class Road extends Edge<City, Road, $X> {{ {own} }} static final City c = new City(); static {{ c.next = c; c.edge = new Road(); c.edge.from = c; c.held = $V; }}"
+    );
+    let ways = [
+        (
+            "Field",
+            &top,
+            "Object o = c; Top<?, ?> n = (Top<?, ?>) o; System.out.println(n.next.next.held);",
+        ),
+        (
+            "Element",
+            &top,
+            "Object o = c; Top<?, ?> n = (Top<?, ?>) o; System.out.println(n.all[0].all[0].held);",
+        ),
+        (
+            "Given",
+            &top,
+            "new Object() { void show(Top<?, ?> n) { System.out.println(n.next.next.next.held); } }.show(c);",
+        ),
+        (
+            "Crossed",
+            &two,
+            "Object o = c; System.out.println(((Node<?, ?, ?>) o).next.edge.from.next.held);",
+        ),
+        (
+            "CrossedFar",
+            &two,
+            "Object o = c; Node<?, ?, ?> n = (Node<?, ?, ?>) o; System.out.println(n.edge.from.edge.from.next.edge.from.held);",
+        ),
+    ];
+    assert_only_what_differs_is_listed(&ways.map(|(n, c, s)| (n, c.as_str(), s)));
+
+    let classes = "static class Node<N extends Node<N, E>, E extends Edge<N, E>> { N next; E edge; List<N> all = new ArrayList<>(); } static class Edge<N extends Node<N, E>, E extends Edge<N, E>> { N from; } static class City extends Node<City, Road> { String name() { return \"c\"; } } static class Road extends Edge<City, Road> { } static City made() { City c = new City(); c.next = c; c.edge = new Road(); c.edge.from = c; return c; }";
+    let clear = "static <N extends Node<N, E>, E extends Edge<N, E>> void clear(Node<N, E> n) { n.next.edge.from.all.add(null); }";
+    let more = format!("{classes} {clear}");
+    let program = put_in_what_is_found_again(&[vec![
+        "InCrossed",
+        &more,
+        "City c = made()",
+        "Object o = c; clear((Node<?, ?>) o);",
+        "c.all.get(0).name()",
+    ]]);
+    let read = function(&program, "InCrossed", "read()");
+    assert_eq!(
+        facts(&read).traps,
+        [
+            "java.lang.IndexOutOfBoundsException",
+            "java.lang.NullPointerException"
+        ]
+    );
+}
+
+/// Each parameter more once took as many times the memory for every level that
+/// the bounds were followed: one such cast was too much.
+#[test]
+fn types_that_name_each_other_are_read_in_little_memory() {
+    let mut text = String::new();
+    for name in ["G", "H", "I"] {
+        writeln!(
+            text,
+            "class {name}<N extends G<N, E, X>, E extends H<N, E, X>, X extends I<N, E, X>> {{ N n; E e; X x; }}"
+        )
+        .unwrap();
+    }
+    text.push_str("public class Main {\n");
+    for i in 0..100 {
+        writeln!(
+            text,
+            "    static Object f{i}(Object o) {{ G<?, ?, ?> g = (G<?, ?, ?>) o; return g.n.e.x; }}"
+        )
+        .unwrap();
+    }
+    text.push_str("    public static void main(String[] args) { }\n}\n");
+    let program = read_files(&[("Main.java", &text)]);
+    assert_eq!(unsupported(&program), []);
+    let last = function(&program, "Main", "f99(java.lang.Object)");
+    assert_eq!(header(&last), "(java.lang.Object) -> java.lang.Object?");
+}
+
 /// The parameter of a lambda that is given what a `Bag<?>` holds has the type
 /// behind the `?`. Where its bound names it again there is a `?`.
 #[test]

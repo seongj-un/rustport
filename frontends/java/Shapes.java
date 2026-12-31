@@ -168,22 +168,32 @@ final class Shapes {
     }
 
     Shape fresh(TypeMirror type) {
-        return fresh(type, 0);
+        return fresh(type, 0, new ArrayList<>());
     }
 
-    private Shape fresh(TypeMirror type, int depth) {
+    /** {@code around} are the captured types whose bounds this one is in. */
+    private Shape fresh(TypeMirror type, int depth, List<Element> around) {
         if (type.getKind().isPrimitive() || type.getKind() == TypeKind.VOID || type.getKind() == TypeKind.NONE) {
             return new Shape(type, Graph.NONE, NO_ARGS, false);
         }
-        TypeMirror core = core(type);
+        int outside = around.size();
+        TypeMirror core = core(type, around);
         int node = graph.node();
-        if (depth > MAX_DEPTH && core.getKind() != TypeKind.ARRAY) {
+        // The N of a Node<N, E> in the bound of N itself: each level more would have as many again for every parameter.
+        if (isCaptured(core) || depth > MAX_DEPTH && core.getKind() != TypeKind.ARRAY) {
             graph.mayBeNull(node);
+            around.subList(outside, around.size()).clear();
             return new Shape(type, node, NO_ARGS, false);
         }
+        Shape made = fresh(type, core, node, depth, around);
+        around.subList(outside, around.size()).clear();
+        return made;
+    }
+
+    private Shape fresh(TypeMirror type, TypeMirror core, int node, int depth, List<Element> around) {
         switch (core.getKind()) {
             case ARRAY -> {
-                Shape element = fresh(((ArrayType) core).getComponentType(), depth + 1);
+                Shape element = fresh(((ArrayType) core).getComponentType(), depth + 1, around);
                 return new Shape(type, node, new Shape[] {element}, element.generic());
             }
             case TYPEVAR -> {
@@ -197,7 +207,7 @@ final class Shapes {
                 Shape[] args = new Shape[written.size()];
                 boolean generic = false;
                 for (int i = 0; i < args.length; i++) {
-                    args[i] = fresh(written.get(i), depth + 1);
+                    args[i] = fresh(written.get(i), depth + 1, around);
                     generic |= args[i].generic();
                 }
                 Shape made = new Shape(type, node, args, generic);
@@ -355,6 +365,11 @@ final class Shapes {
         return other;
     }
 
+    /** Whether its type has arguments that it does not: {@link #fresh} ended there. What it holds goes along as in an Object. */
+    private boolean isCut(Shape shape) {
+        return shape.args().length == 0 && core(shape.type()) instanceof DeclaredType type && !arguments(type).isEmpty();
+    }
+
     /** A value that may be anything as far as the frontend can tell. */
     Shape unsure(Shape shape) {
         graph.mayBeNull(shape.node());
@@ -488,7 +503,8 @@ final class Shapes {
             places.isAlso(from.element(), to.element());
             return;
         }
-        if (to.args().length > 0 && element(to) != null) {
+        boolean named = !isCut(from) && !isCut(to);
+        if (named && to.args().length > 0 && element(to) != null) {
             Shape above = asSuper(from, element(to));
             if (above != null) {
                 pair(above, to);
@@ -508,7 +524,7 @@ final class Shapes {
                 return;
             }
         }
-        if (both && to.args().length == 0 && element(from) != null) {
+        if (named && both && to.args().length == 0 && element(from) != null) {
             // A List<Box<Item>> given as a List<? super Low>: a Low goes in where a Box<Item> comes out.
             Shape below = asSuper(to, element(from));
             if (below != null) {
@@ -521,6 +537,9 @@ final class Shapes {
         }
         if (source.getKind() != TypeKind.NULL) {
             recover(to.args(), null, to.node());
+        }
+        if (both && !named) {
+            recover(from.args(), null, from.node());
         }
     }
 

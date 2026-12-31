@@ -1030,7 +1030,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         if (isSelf(tree)) {
             return open.isEmpty() ? null : self(open.peek().element);
         }
-        return element(tree) instanceof VariableElement variable ? variable(tree, variable, null) : null;
+        return element(tree) instanceof VariableElement variable ? shapes.retype(variable(tree, variable, null), type(tree)) : null;
     }
 
     private Shapes.Shape variable(ExpressionTree tree, VariableElement variable, Shapes.Env env) {
@@ -1088,7 +1088,8 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
         if (type(tree.getExpression()).getKind() == TypeKind.ARRAY) {
             return shapes.fresh(type(tree));
         }
-        return variable(tree, variable, envOf(on, (TypeElement) variable.getEnclosingElement()));
+        // Of a Top<?> the next.next is a T too: by its bound that is a Top, which the first ? does not say.
+        return shapes.retype(variable(tree, variable, envOf(on, (TypeElement) variable.getEnclosingElement())), type(tree));
     }
 
     private boolean isTypeName(ExpressionTree tree) {
@@ -1115,7 +1116,7 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
     /** Where a value assigned to {@code target} goes. */
     private Shapes.Shape place(ExpressionTree target) {
         if (target instanceof ArrayAccessTree access) {
-            return visitArrayAccess(access, null);
+            return element(access);
         }
         if (!(element(target) instanceof VariableElement variable)) {
             return null;
@@ -1242,6 +1243,10 @@ final class Flow extends TreePathScanner<Shapes.Shape, Void> {
 
     @Override
     public Shapes.Shape visitArrayAccess(ArrayAccessTree tree, Void unused) {
+        return shapes.retype(element(tree), type(tree));
+    }
+
+    private Shapes.Shape element(ArrayAccessTree tree) {
         Shapes.Shape array = scan(tree.getExpression(), null);
         needs(tree, tree.getExpression(), array);
         unbox(tree, tree.getIndex(), scan(tree.getIndex(), null));
