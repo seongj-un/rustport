@@ -5955,6 +5955,18 @@ fn a_function_of_a_stream_changes_only_what_it_made() {
         collected("Set.of(1, 2, x + 3)", "Collectors.mapping((Integer y) -> { System.out.println(y); return y; }, Collectors.counting())"),
     ];
     file("Flat", 0, order.to_vec(), true);
+    // The collector gets them in that order, whatever it is.
+    let to = [
+        collected("Set.of(1, 2, x + 3)", "Collectors.toList()") + ".size()",
+        collected("Set.of(1, 2, x + 3)", "listed") + ".size()",
+        collected("Set.of(1, 2, x + 3)", "counting()"),
+        collected("Set.of(1, 2, x + 3)", "Collectors.reducing(0, (y, z) -> z)"),
+        "List.of(1, 2).stream().collect(Collectors.groupingBy(x -> x, Collectors.flatMapping(x -> Set.of(1, 2, x + 3).stream(), Collectors.toList()))).size()".into(),
+    ];
+    file("Collected", 0, to.to_vec(), true);
+    // Not the one of `Collectors`.
+    let own = ["Set.of(1, 2, 3).stream().collect(toSet()).size()".to_string()];
+    file("Own", 0, own.to_vec(), true);
     let none = [
         flat("Set.of(1, 2, x + 3).stream()", ".count()"),
         flat("Set.of(1, 2, x + 3).stream()", ".sorted().toList().size()"),
@@ -5967,6 +5979,8 @@ fn a_function_of_a_stream_changes_only_what_it_made() {
             "List.of(1, 2, x + 3)",
             "Collectors.filtering((Integer y) -> list.add(y), Collectors.counting())",
         ),
+        collected("Set.of(1, 2, x + 3)", "Collectors.toSet()") + ".size()",
+        collected("List.of(1, 2, x + 3)", "listed") + ".size()",
     ];
     file("Level", 0, none.to_vec(), false);
     let main = r#"import java.util.*;
@@ -5975,6 +5989,9 @@ class Base {
     static List<Integer> all() { return kept; }
     static int[] one() { return new int[1]; }
     static int twice(int x) { return x * 2; }
+    static final java.util.stream.Collector<Integer, ?, List<Integer>> listed = java.util.stream.Collectors.toList();
+    static java.util.stream.Collector<Integer, ?, Long> counting() { return java.util.stream.Collectors.counting(); }
+    static java.util.stream.Collector<Integer, ?, List<Integer>> toSet() { return java.util.stream.Collectors.toList(); }
 }
 class Item {
     int count;

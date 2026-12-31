@@ -637,8 +637,9 @@ final class LibraryUse {
             } else if (name.equals("removeIf") || name.equals("replaceAll") ? !isQuiet(trees) : !ORDER_FREE.contains(name)) {
                 flow.order(site, receiver);
             }
-        } else if (name.equals("flatMapping") && args.get(0).args().length > 0 && Loud.isLoud(project, flow, trees)) {
-            // As for flatMap: the elements come in the order of the streams that the function gives.
+        } else if (name.equals("flatMapping") && args.get(0).args().length > 0
+                && (trees == null || !isFree(trees.get(1)) || Loud.isLoud(project, flow, trees))) {
+            // As for flatMap: the elements come in the order of the streams that the function gives, and so go to the collector.
             flow.order(site, args.get(0).args()[args.get(0).args().length - 1]);
         }
         for (int i = 0; i < args.size(); i++) {
@@ -779,9 +780,10 @@ final class LibraryUse {
                 || shapes.unboxed(shapes.core(shape.type())) != null || element.getQualifiedName().contentEquals("java.math.BigInteger"));
     }
 
-    /** Whether a collector gives the same whatever the order. */
-    private static boolean isFree(ExpressionTree collector) {
-        if (!(collector instanceof MethodInvocationTree call)) {
+    /** Whether a collector gives the same whatever the order. One that a method of the program gives may be any. */
+    private boolean isFree(ExpressionTree collector) {
+        if (!(collector instanceof MethodInvocationTree call) || !(flow.element(call) instanceof ExecutableElement method)
+                || !((TypeElement) method.getEnclosingElement()).getQualifiedName().contentEquals("java.util.stream.Collectors")) {
             return false;
         }
         String name = call.getMethodSelect() instanceof MemberSelectTree select ? select.getIdentifier().toString()
