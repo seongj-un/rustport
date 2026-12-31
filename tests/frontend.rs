@@ -5513,10 +5513,12 @@ console.log(cwd.size, root.size);
         let file = format!("case{i}.ts");
         // One case has an `async` callback, which stops for its own reason.
         // Another sets `rows.length`, so any array may have empty places
-        // and is not printed (issue #268).
+        // and is not printed (issue #268). Three keep a function that changes
+        // one of `rows`, which stops there too (issue #275).
         let found = program.unsupported.iter().filter(|u| {
             u.file == file
                 && !u.construct.starts_with(rustport::ir::ASYNC_OUTSIDE_V1)
+                && !u.construct.starts_with(CALLBACK_OUTSIDE_V1)
                 && !u.construct.starts_with(NODE_OUTSIDE_V1)
         });
         let lines: Vec<u32> = found.map(|u| u.line).collect();
@@ -8302,6 +8304,8 @@ function ofModule(): void { for (const row of known) jobs.push(() => row.n); } /
 function whole(): void { const all = known; jobs.push(() => all.length); } // refused
 function byName(): void { jobs.push(() => known[0].n); }
 function change(): void { known[0].n = 5; known.push({ n: 2 }); }
+for (const row of known) jobs.push(() => row.n); // refused
+for (const row of known) { const mine = { n: row.n }; jobs.push(() => mine.n); mine.n += 1; }
 
 // An object that a variable of the module, or a pattern, gets.
 interface Store { rows: number[] }
@@ -8339,7 +8343,7 @@ console.log(jobs.map((job) => job()).join());
 #[test]
 fn a_kept_function_over_one_of_a_list_is_refused_where_that_changes() {
     let (found, expected) = refused_lines(OVER_ONE_OF_A_LIST);
-    assert_eq!(expected.len(), 18);
+    assert_eq!(expected.len(), 19);
     assert_eq!(found, expected);
 }
 

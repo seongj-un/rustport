@@ -616,9 +616,9 @@ export function functionValues({
 
   /** The function parameters of the units: `{ param, where }`. */
   const held = [];
-  /** The functions written in the units, and in other functions at the top of
-   * a module: `{ node, owner }`, `owner` the declaration of the unit they are
-   * in. */
+  /** The functions written in the units, and in other functions, blocks and
+   * loops at the top of a module: `{ node, owner }`, `owner` the declaration
+   * of the unit they are in. */
   const made = [];
   /** All the code: `{ body, owner }`. */
   const code = [];
@@ -633,7 +633,7 @@ export function functionValues({
     const known = namesOf.get(at) ?? new Map(); // a file's top level is read in parts
     for (const [symbol, places] of names) known.set(symbol, [...(known.get(symbol) ?? []), ...places]);
     if (at !== undefined) namesOf.set(at, known);
-    const isInside = (node) => owner !== undefined || ts.findAncestor(node.parent, isLiteral) !== undefined;
+    const isInside = (node) => owner !== undefined || ts.findAncestor(node.parent, (at) => isLiteral(at) || ts.isBlock(at) || ts.isForOfStatement(at)) !== undefined;
     const visit = (node) => {
       if (ts.isTypeNode(node)) return;
       if (isLiteral(node)) {
@@ -1223,7 +1223,7 @@ export function functionValues({
    * `{ e, steps }`, `steps` the way from the value of `e`. */
   function boundTo(symbol) {
     const { decl, steps } = declared(symbol);
-    if (decl === undefined || ts.findAncestor(decl.parent, ts.isFunctionLike) === undefined) return undefined;
+    if (decl === undefined || isOfModule(symbol)) return undefined;
     if (ts.isParameter(decl)) {
       const call = decl.parent.parent;
       const isEach = isLiteral(decl.parent) && ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && CALLS_ONLY.has(methodOf(call)) && inLibrary(call)
@@ -1386,8 +1386,11 @@ export function functionValues({
     const { decl } = declared(targetSymbol(symbolOf(at)));
     return decl !== undefined && ts.findAncestor(decl, (outer) => outer === node) === undefined ? sourceOf(at) : { ...rootOf(at), by: new Set() };
   };
-  const isOfModule = (symbol) => !isNode(symbol) && inProject(symbol.valueDeclaration) && ts.isVariableDeclaration(declared(symbol).decl ?? symbol.valueDeclaration)
-    && ts.findAncestor(symbol.valueDeclaration.parent, ts.isFunctionLike) === undefined;
+  /** Whether a variable is one of a module, not of a function or a loop. */
+  function isOfModule(symbol) {
+    const decl = isNode(symbol) ? undefined : declared(symbol).decl;
+    return decl !== undefined && ts.isVariableDeclaration(decl) && inProject(decl) && ts.isVariableStatement(decl.parent.parent) && ts.isSourceFile(decl.parent.parent.parent);
+  }
 
   /** Whether what a kept function uses by the name `name` of the object of
    * the class `cls` (`const self = this`), or of a part of it (`const rows =
