@@ -358,13 +358,13 @@ target/debug/rustport convert samples/python/dupfind \
 
 **실제 모델로 돌린 결과.** 2026-12-31에 `sonnet`으로 샘플마다 한 번씩 돌렸고, 고른 함수는 그때 `suggest`가 앞세운 세 개입니다. 셋 다 다섯 조건으로 수락됐고 컴파일 수정이나 되먹임 요청은 없었습니다. 시간은 케이스의 합이고, macOS의 Docker(aarch64, 2코어)에서 한 번 잰 값이라 실행마다 조금씩 다릅니다.
 
-| 샘플 | 고른 함수 | 모델 호출 | 케이스 | 원본 | 부분 변환 |
+| 샘플 | 고른 함수 | 모델 호출 | 케이스 | 합계(원본 → 부분 변환) | 벤치 케이스(원본 → 부분 변환) |
 |---|---|---|---|---|---|
-| `samples/python/dupfind` | `near_pairs`, `edit_distance`, `group_pairs` | 1회 | 15/15 | 652.3ms | 349.7ms |
-| `samples/ts/namematch` | `matchAll`, `rank`, `minihttp.ts`의 `text` | 2회 | 14/14 | 903.5ms | 897.2ms |
-| `samples/c/blockpack` | `pack_block`, `rle_encode`, `unpack_block` | 1회 | 14/14 | 207.8ms | 200.6ms |
+| `samples/python/dupfind` | `near_pairs`, `edit_distance`, `group_pairs` | 1회 | 15/15 | 652.3 → 349.7ms | 340.3 → 32.4ms |
+| `samples/ts/namematch` | `matchAll`, `rank`, `minihttp.ts`의 `text` | 2회 | 14/14 | 903.5 → 897.2ms | 152.7 → 92.9ms |
+| `samples/c/blockpack` | `pack_block`, `rle_encode`, `unpack_block` | 1회 | 14/14 | 207.8 → 200.6ms | 190.0 → 190.9ms |
 
-셋 다 언어마다 둔 속도 기준을 채웠지만, namematch와 blockpack의 차이는 재는 때마다 뒤집힐 수 있는 크기입니다. namematch의 `text`는 호출당으로는 느려졌습니다([docs/partial-ts.md](partial-ts.md)의 속도 절에 적은 이유와 같습니다).
+셋 다 언어마다 둔 속도 기준을 채웠습니다. 다만 namematch의 합계는 기준(원본보다 빠름) 자체가 재는 때마다 뒤집힐 수 있습니다. 예외로 끝나 원본의 길로 돌아간 케이스 `bad-limit` 하나의 차이(74.3 → 59.7ms)가 합계의 차이보다 크고, 손으로 쓴 답으로 쟀을 때는 합계가 기준을 채우지 못했습니다. 이득은 벤치 케이스에서 보입니다. blockpack은 원본과 거의 같고, 기준(10% 이내)에는 여유가 있습니다. namematch의 `text`는 호출당으로는 느려졌습니다([docs/partial-ts.md](partial-ts.md)의 속도 절에 적은 이유와 같습니다).
 
 **시험**(`tests/partial_fill.rs`). `claude`는 실행하지 않습니다. 시험이 넣는 가짜 백엔드가 손으로 쓴 답(`tests/fixtures/partial-fill/dupfind/textcore.rs`. 샘플의 원본만 보고 쓴 것)을 돌려주고, 샘플은 `reference-partial/` 없이 복사해 씁니다. 고른 함수는 `near_pairs`, `edit_distance`, `group_pairs`로 고정합니다(`suggest`의 3위부터는 잰 시간에 따라 바뀜).
 

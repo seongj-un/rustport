@@ -2080,6 +2080,10 @@ fn every_recorded_partial_conversion_replays_and_is_accepted() {
         .filter(|name| name.starts_with("partial-"))
         .collect();
     names.sort();
+    for name in ["c-blockpack", "py-dupfind", "ts-namematch"] {
+        let name = format!("partial-{name}");
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
     for name in &names {
         let rest = name.strip_prefix("partial-").unwrap();
         let (lang, sample) = rest
