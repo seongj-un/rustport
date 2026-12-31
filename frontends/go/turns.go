@@ -83,8 +83,8 @@ func deletes(body ast.Node, info *types.Info) (found bool) {
 
 // localUses are the uses of the variables of one function's body, the names
 // that declare them, and what every node is in: one map for all the uses,
-// which may be deep in one long expression. loops, once and made hold what
-// loopOf, onceEach and madeInPlace found.
+// which may be deep in one long expression. loops, once, made, keys and
+// given hold what loopOf, onceEach, madeInPlace, partKey and changed found.
 type localUses struct {
 	x        *extractor
 	info     *types.Info
@@ -93,10 +93,12 @@ type localUses struct {
 	loops    map[*types.Var]*ast.RangeStmt
 	once     map[*types.Var]bool
 	made     map[*types.Var]bool
+	keys     map[*types.Var]partKey
+	given    map[*types.Var][]token.Pos
 }
 
 func (x *extractor) usesInBody(body ast.Node, info *types.Info) *localUses {
-	u := &localUses{x, info, map[ast.Node]ast.Node{}, map[*types.Var][]*ast.Ident{}, map[*types.Var][]*ast.Ident{}, map[*types.Var]*ast.RangeStmt{}, map[*types.Var]bool{}, map[*types.Var]bool{}}
+	u := &localUses{x, info, map[ast.Node]ast.Node{}, map[*types.Var][]*ast.Ident{}, map[*types.Var][]*ast.Ident{}, map[*types.Var]*ast.RangeStmt{}, map[*types.Var]bool{}, map[*types.Var]bool{}, map[*types.Var]partKey{}, map[*types.Var][]token.Pos{}}
 	var stack []ast.Node
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil {

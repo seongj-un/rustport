@@ -6,6 +6,7 @@ import (
 	"go/types"
 	"slices"
 	"sort"
+	"sync"
 )
 
 // keptShared: Go shares a slice or map between a value a package variable
@@ -259,6 +260,10 @@ type flow struct {
 	in *ast.RangeStmt
 	// behind are the ones of to that have it where others may see it.
 	behind []*types.Var
+	// part: it is put in a part of them, or in a new value that they get;
+	// place is that part, when it is all that is put there.
+	part  bool
+	place ast.Expr
 }
 
 // goesInto are the variables that get what the use of a variable in stack
@@ -274,6 +279,7 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 	// one. A pointer that is taken out of a slice or a map is none: what that
 	// is in Rust is for the model to say.
 	pointer := isPointer(info.TypeOf(cur))
+	wrapped := false // cur is a new value with it in it
 	shares := func(t types.Type) bool {
 		return x.mayShare(t) || pointer && t != nil && !x.isShared(t)
 	}
@@ -285,6 +291,9 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 		f.to = append(f.to, v)
 		if behind {
 			f.behind = append(f.behind, v)
+		}
+		if f.part = wrapped || isElement(place); !wrapped {
+			f.place = place
 		}
 	}
 	inLiteral := func(lit *ast.CompositeLit, e ast.Expr) bool {
@@ -364,12 +373,12 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 			if !ok || !inLiteral(lit, p) {
 				return
 			}
-			cur = lit
+			cur, wrapped = lit, true
 		case *ast.CompositeLit:
 			if !inLiteral(p, cur) {
 				return
 			}
-			cur = p
+			cur, wrapped = p, true
 		case *ast.CallExpr:
 			if p.Fun == cur {
 				return
@@ -385,6 +394,7 @@ func (x *extractor) goesInto(stack []ast.Node, info *types.Info, own func(*ast.I
 			if name != "append" && name != "copy" || !shares(elemType(info.TypeOf(p.Args[0]))) {
 				return // what is copied are the elements
 			}
+			wrapped = wrapped || p.Args[0] != cur
 			if name == "copy" {
 				if len(p.Args) == 2 && p.Args[1] == cur {
 					put(p.Args[0])
@@ -773,6 +783,15 @@ type sameParts struct {
 	// repeated what again found of them, by the loop.
 	getters  []*types.Var
 	repeated map[ast.Node]map[*types.Var]bool
+	// puts are the uses that put something in a part of each, sets what each
+	// was given itself, into the ones that got what each has or a part of it,
+	// doubled what twice found, and read how much it read for that.
+	puts    map[*types.Var][]putIn
+	sets    map[*types.Var][]ast.Expr
+	into    map[*types.Var][]*types.Var
+	doubled map[*types.Var]bool
+	read    int
+	uses    func() *localUses
 	// global are the package variables that have what a set has.
 	global map[*types.Var][]*types.Var
 	// callers are the sets of which a caller has a value too, for it was put
@@ -785,10 +804,12 @@ type sameParts struct {
 
 // taken tells that a variable was given what from has, or a part of it. in
 // is the `range` that gives it another part in every turn: it is one of its
-// variables, or was taken out by one (ownElements).
+// variables, or was taken out by one (ownElements). part: it was put in a
+// part of the variable; element: only a part of from was.
 type taken struct {
-	from *types.Var
-	in   *ast.RangeStmt
+	from          *types.Var
+	in            *ast.RangeStmt
+	part, element bool
 }
 
 func (s *sameParts) find(v *types.Var) *types.Var {
@@ -810,14 +831,10 @@ func (x *extractor) sameIn(body ast.Node, info *types.Info) *sameParts {
 		first: map[*types.Var]token.Pos{}, last: map[*types.Var]token.Pos{},
 		repeated: map[ast.Node]map[*types.Var]bool{},
 		global:   map[*types.Var][]*types.Var{}, callers: map[*types.Var]bool{}, given: map[*ast.Ident]bool{},
+		puts: map[*types.Var][]putIn{}, sets: map[*types.Var][]ast.Expr{}, doubled: map[*types.Var]bool{},
+		uses: sync.OnceValue(func() *localUses { return x.usesInBody(body, info) }),
 	}
-	var uses *localUses
-	own := func(at *ast.IndexExpr) *ast.RangeStmt {
-		if uses == nil {
-			uses = x.usesInBody(body, info)
-		}
-		return uses.ownElements(at)
-	}
+	own := func(at *ast.IndexExpr) *ast.RangeStmt { return s.uses().ownElements(at) }
 	global := map[*types.Var][]*types.Var{}
 	callers, all := map[*types.Var]bool{}, map[*types.Var]bool{}
 	withStack(body, func(n ast.Node, stack []ast.Node) {
@@ -845,10 +862,16 @@ func (x *extractor) sameIn(body ast.Node, info *types.Info) *sameParts {
 				global[v] = append(global[v], to)
 				continue
 			}
+			src := usedPart(stack)
+			if into.part {
+				s.puts[to] = append(s.puts[to], putIn{id, src, into.place, slices.Contains(into.behind, to)})
+			} else if into.in == nil {
+				s.sets[to] = append(s.sets[to], src)
+			}
 			if to == v {
 				continue
 			}
-			s.from[to] = append(s.from[to], taken{v, into.in})
+			s.from[to] = append(s.from[to], taken{v, into.in, into.part, isElement(src)})
 			all[v], all[to] = true, true
 			if a, b := s.find(v), s.find(to); a != b {
 				s.one[a] = b
@@ -887,7 +910,8 @@ func (s *sameParts) outside(v *types.Var, start, end token.Pos) bool {
 // again: v may have the same value the next time that node runs, a loop or
 // a function literal, where what is between start and end runs each time.
 // It is declared outside of that, or was given what such a variable has;
-// each value a `range` gives is another one.
+// each value a `range` gives is another one, unless two may be the same
+// (twice).
 func (s *sameParts) again(v *types.Var, node ast.Node, start, end token.Pos) bool {
 	if v.Pos() < start || v.Pos() > end {
 		return true
@@ -905,7 +929,7 @@ func (s *sameParts) again(v *types.Var, node ast.Node, start, end token.Pos) boo
 		for ; k < len(s.getters) && s.getters[k].Pos() <= end; k++ {
 			v := s.getters[k]
 			for _, t := range s.from[v] {
-				if at := t.from.Pos(); ast.Node(t.in) == node {
+				if at := t.from.Pos(); ast.Node(t.in) == node && !s.twice(t.from) {
 					continue
 				} else if start <= at && at <= end {
 					to[t.from] = append(to[t.from], v)

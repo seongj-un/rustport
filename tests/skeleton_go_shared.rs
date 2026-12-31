@@ -2103,6 +2103,121 @@ fn elements_that_got_the_same_map_later_stop() {
     }
 }
 
+/// Issue #231: `for n, m := range groups` gives another element in every
+/// turn, but the function may have put one map in two of them: Go prints
+/// `map[k:1]` and `map[k:2]` for what the two commands do with it.
+#[test]
+fn two_elements_that_are_one_map_stop() {
+    const DECLS: &str = "type group struct { name string; items map[string]int; n int }";
+    const EACH: &str = "for n, m := range groups { register(n, add{m}) }";
+    const LIST: &str = "for _, g := range all { register(g.name, add{g.items}) }";
+    const ROWS: &str = "for i, m := range rows { register(fmt.Sprint(i), add{m}) }";
+    const MAPS: &str = "one := map[string]int{}; groups := map[string]map[string]int{}; ";
+    // (the line that stops, body of `main`)
+    for (stops, body) in [
+        // One map in two places, by its name or another one.
+        (
+            Some(EACH),
+            "one := map[string]int{}; groups := map[string]map[string]int{\"x\": one, \"y\": one}; EACH",
+        ),
+        (
+            Some(EACH),
+            "one := map[string]int{}; two := one; groups := map[string]map[string]int{\"x\": one, \"y\": two}; EACH",
+        ),
+        (
+            Some(EACH),
+            "MAPS groups[\"x\"] = one; groups[\"y\"] = one; EACH",
+        ),
+        (
+            Some(EACH),
+            "MAPS p := &groups; (*p)[\"x\"], (*p)[\"y\"] = one, one; EACH",
+        ),
+        // In every turn of a loop.
+        (
+            Some(EACH),
+            "MAPS for _, n := range []string{\"x\", \"y\"} { groups[n] = one }; EACH",
+        ),
+        (
+            Some(EACH),
+            "MAPS for _, n := range []string{\"x\", \"y\"} { m := one; if n == \"z\" { m = map[string]int{} }; groups[n] = m }; EACH",
+        ),
+        // Of another element.
+        (
+            Some(EACH),
+            "MAPS groups[\"x\"] = one; groups[\"y\"] = groups[\"x\"]; EACH",
+        ),
+        (
+            Some(ROWS),
+            "rows := []map[string]int{{}, {}}; rows = append(rows, rows[0]); ROWS",
+        ),
+        (
+            Some(ROWS),
+            "old := []map[string]int{{}, {}}; rows := append([]map[string]int{}, old...); rows = append(rows, old...); ROWS",
+        ),
+        // In what is put in the elements, or in what they point at.
+        (
+            Some(LIST),
+            "one := map[string]int{}; all := []group{{\"x\", one, 0}, {\"y\", one, 0}}; LIST",
+        ),
+        (
+            Some(LIST),
+            "one := map[string]int{}; a, b := group{\"x\", one, 0}, group{\"y\", one, 0}; all := []group{a, b}; LIST",
+        ),
+        (
+            Some(LIST),
+            "one := map[string]int{}; all := []*group{{name: \"x\"}, {name: \"y\"}}; for _, g := range all { g.items = one }; LIST",
+        ),
+        // The loop changes it, the commands only read it.
+        (
+            Some("register(n, &count{m}) }"),
+            "MAPS groups[\"x\"], groups[\"y\"] = one, one; for n, m := range groups { m[n] = 1; register(n, &count{m}) }",
+        ),
+        (
+            None,
+            "MAPS groups[\"x\"], groups[\"y\"] = one, one; for n, m := range groups { register(n, &count{m}) }",
+        ),
+        // Each has its own.
+        (
+            None,
+            "one, two := map[string]int{}, map[string]int{}; groups := map[string]map[string]int{\"x\": one, \"y\": two}; EACH",
+        ),
+        (
+            None,
+            "groups := map[string]map[string]int{}; for _, n := range []string{\"x\", \"y\"} { m := map[string]int{}; groups[n] = m }; EACH",
+        ),
+        (None, "MAPS for range 2 { groups[\"x\"] = one }; EACH"),
+        (None, "for range 2 { MAPS groups[\"x\"] = one; EACH }"),
+        // The usual ways to fill a list.
+        (
+            None,
+            "by := map[string]*group{}; all := []*group{}; for _, n := range []string{\"x\", \"y\", \"x\"} { g := by[n]; if g == nil { g = &group{name: n, items: map[string]int{}}; by[n] = g; all = append(all, g) }; g.items[n]++ }; LIST",
+        ),
+        (
+            None,
+            "all := map[string]group{\"x\": {items: map[string]int{}}, \"y\": {items: map[string]int{}}}; for _, n := range []string{\"x\", \"y\"} { g := all[n]; g.n++; all[n] = g }; LIST",
+        ),
+        (
+            None,
+            "var last *group; all := []*group{}; for _, l := range []string{\"[x]\", \"a\", \"[y]\"} { if l[0] == '[' { last = &group{name: l, items: map[string]int{}}; all = append(all, last) } else { last.items[l]++ } }; LIST",
+        ),
+        (
+            None,
+            "old := []map[string]int{{}, {}}; rows := []map[string]int{}; for i := range old { m := old[i]; if m != nil { rows = append(rows, m) } }; ROWS",
+        ),
+        (
+            None,
+            "rows := []map[string]int{{}, {}}; for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 { rows[i], rows[j] = rows[j], rows[i] }; ROWS",
+        ),
+    ] {
+        let body = body
+            .replace("MAPS ", MAPS)
+            .replace("EACH", EACH)
+            .replace("LIST", LIST)
+            .replace("ROWS", ROWS);
+        kept_stops_at(stops, DECLS, &body);
+    }
+}
+
 /// Issue #231: more ways for a local variable to have the map of another
 /// one, or to be used after the map was given away.
 #[test]
