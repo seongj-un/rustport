@@ -9863,6 +9863,14 @@ fn classes_are_known_where_no_place_names_the_interface() {
     for code in [
         "Object.assign(all, { m: new Memory(\"m\") });",
         "class Deps { sink?: Sink; constructor() { Object.assign(this, { sink: new Memory(\"m\") }); } }\nnew Deps();",
+        "function size<T extends Sink>(s: T | undefined): number { return s ? s.size() : 0; }\nsize(new Memory(\"m\"));",
+        "function first<T extends Sink>(all: T[]): number { return all[0]!.size(); }\nfirst([new Memory(\"m\")]);",
+        "function first<T extends Sink>(...all: T[]): number { return all[0]!.size(); }\nfirst(...[new Memory(\"m\")]);",
+        "const size = <T extends Sink>(s: T): number => s.size();\n[new Memory(\"m\")].map(size);",
+        "class Group<T extends Sink> { all: T[] = []; add(s: T): void { this.all.push(s); } }\nnew Group<Memory>().add(new Memory(\"m\"));",
+        "function size<T extends Sink>(this: void, s: T): number { return s.size(); }\nsize(new Memory(\"m\"));",
+        "function size<T extends Sink & { lines: string[] }>(s: T): number { return s.lines.length; }\nsize(new Memory(\"m\"));",
+        "function first<T extends Sink>(...all: T[][]): number { return all.length; }\nconst loose: any = [];\nfirst(...loose, [new Memory(\"m\")]);",
     ] {
         let program = read_main(&format!(
             "{SINKS}const all: Record<string, Sink> = {{ s: new Strict() }};\n{code}\n"
@@ -9872,6 +9880,15 @@ fn classes_are_known_where_no_place_names_the_interface() {
         assert_eq!(classes, ["Strict", "Memory"], "{code}");
         assert_eq!(objects.refused, None, "{code}");
     }
+    // What is changed through the type parameter is changed through the trait.
+    let program = read_main(&format!(
+        "{SINKS}function rename<T extends Sink>(s: T): void {{ s.name = \"b\"; }}\nrename(new Memory(\"m\"));\n"
+    ));
+    let objects = interface(&program, "Sink").objects.clone().unwrap();
+    assert_eq!(
+        (objects.changed, objects.refused),
+        (vec!["name".into()], None)
+    );
 }
 
 /// Issue #157: `&mut dyn Sink` borrows the object for the whole call. A
@@ -10235,6 +10252,27 @@ fn objects_a_trait_cannot_stand_for_are_refused() {
         ),
         (
             "const all: Record<string, Sink> = { s: new Strict() };\nObject.assign(all, { m: new Memory(\"m\") }, all, { n: all[\"m\"] });\nconsole.log(Object.assign({ n: 1 }, { n: 2 }).n);",
+            None,
+        ),
+        // By a type argument, and for `T extends Sink`.
+        (
+            "const all = [new Memory(\"a\")];\nconst same = <T>(x: T): T => x;\nconsole.log(all.map<Sink>(same).length);",
+            Some((3, OTHER)),
+        ),
+        (
+            "const make = (n: number): Memory => new Memory(String(n));\nconsole.log([1].map<Sink>(make).length);",
+            Some((2, OTHER)),
+        ),
+        (
+            "const all: Sink[] = [new Memory(\"a\")];\nconst same = <T>(x: T): T => x;\nconsole.log(all.map<Sink>(same).length, [1].map<Sink>((n) => new Memory(String(n))).length);",
+            None,
+        ),
+        (
+            "function big<T extends Sink>(s: T): number { return s.size(); }\nbig(new Memory(\"m\"));\nbig({ name: \"\", lines: [], write() {}, size: () => 0 });",
+            Some((3, OTHER)),
+        ),
+        (
+            "class Tag { text = \"t\"; }\nfunction big<T extends Sink | Tag | string>(s: T): number { return 1; }\nconst s: Sink = new Memory(\"m\");\nbig(new Tag()); big(\"a\"); big(s); big(s.size() > 0 ? s : \"b\");",
             None,
         ),
         // Classes and interfaces no trait is written for.

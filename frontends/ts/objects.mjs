@@ -76,6 +76,10 @@ export function classObjects({
     return interfaces.get(type.symbol);
   }
 
+  /** `Shape` where `type` is a `T extends Shape`; both of `Shape & Named`. */
+  const boundsIn = (type) => parts(type).filter(isParameter).flatMap((t) => parts(checker.getBaseConstraintOfType(t)))
+    .flatMap((t) => (t.isIntersection() ? t.types : [t])).filter(interfaceOf);
+
   /** The declaration of the project class `type` is an object of. */
   function classOf(type) {
     if (type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
@@ -375,7 +379,10 @@ export function classObjects({
     const target = parts(wanted).map(interfaceOf).find(Boolean);
     if (isLiteral(e)) {
       if (ts.isObjectLiteralExpression(e) && target) target.literal ??= e;
-      if (ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e)) refuseWhole(e, wanted);
+      if (ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e)) {
+        refuseWhole(e, wanted);
+        lookBound(e);
+      }
       if (ts.isSpreadElement(e)) lookSpread(e);
       if ((ts.isArrowFunction(e) || ts.isFunctionExpression(e)) && wanted) lookCalled(e, checker.getTypeAtLocation(e), wanted);
       return;
@@ -385,6 +392,9 @@ export function classObjects({
     // in one that gives the promise on.
     if (target || waits) type = settled(type);
     lookAssigned(e, type);
+    lookBound(e);
+    // `s.name = "b"` of an `s: T`
+    for (const bound of boundsIn(type)) isUse(e, interfaceOf(bound), undefined);
     const narrowed = narrowedFrom(e, type);
     if (narrowed) refuse(narrowed, e, OTHER_USE);
     if (target) {
@@ -425,7 +435,10 @@ export function classObjects({
     // is what fits only the `T` of `T | Shape`.
     const named = parts(wanted).filter((t) => !isParameter(t));
     if (named.length < parts(wanted).length
-      && (mentions(wanted).size === 0 || !parts(given).some((from) => named.some((to) => checker.isTypeAssignableTo(from, to))))) return;
+      && (mentions(wanted).size === 0 || !parts(given).some((from) => named.some((to) => checker.isTypeAssignableTo(from, to))))) {
+      bind(e, given, wanted);
+      return;
+    }
     if (isAny(wanted)) {
       for (const own of mentions(given)) refuse(own, e, OTHER_USE);
       return;
@@ -444,7 +457,9 @@ export function classObjects({
   function lookSpread(e) {
     const type = checker.getTypeAtLocation(e.expression);
     const isReference = type.flags & ts.TypeFlags.Object && type.objectFlags & ts.ObjectFlags.Reference;
-    flow(e, type.getNumberIndexType() ?? (isReference ? checker.getTypeArguments(type)[0] : undefined), checker.getContextualType(e));
+    const given = type.getNumberIndexType() ?? (isReference ? checker.getTypeArguments(type)[0] : undefined);
+    flow(e, given, checker.getContextualType(e));
+    lookBound(e, () => given);
   }
 
   /** `circles.map(describe)`: what the function `e` is called with, which
@@ -456,6 +471,43 @@ export function classObjects({
       const given = checker.getTypeOfSymbolAtLocation(p, e);
       flow(e, given, isAny(type) ? type : own && paramType(own, i, e));
     });
+    // `circles.map<Shape>(same)`: what a function that has a name gives. The
+    // body of one that is written there is looked at itself.
+    const asked = promised && checker.getReturnTypeOfSignature(promised);
+    if (!own || isLiteral(e) || mentions(asked).size === 0) return;
+    const gives = checker.getReturnTypeOfSignature(own);
+    const same = isParameter(gives) ? promised.parameters[own.parameters.findIndex((_, i) => paramType(own, i, e) === gives)] : undefined;
+    for (const part of parts(same ? checker.getTypeOfSymbolAtLocation(same, e) : gives)) {
+      if (!parts(asked).includes(part)) flow(e, part, asked);
+    }
+  }
+
+  /** `big(circle)` of `<T extends Shape>(s: T)`, or of `T[]`: it stays a
+   * `Circle`, and the function knows it as a `Shape`. */
+  function lookBound(e, typeOf = () => checker.getTypeAtLocation(e)) {
+    const { node, parent } = placeOf(e);
+    if (!ts.isCallExpression(parent) && !ts.isNewExpression(parent)) return;
+    const index = (parent.arguments ?? []).indexOf(node);
+    const list = index < 0 ? [] : (checker.getResolvedSignature(parent)?.declaration?.parameters ?? []).filter((p) => p.name.text !== "this");
+    const p = list[Math.min(index, list.length - 1)];
+    if (p === undefined || !isProjectFile(p.getSourceFile())) return;
+    const type = checker.getTypeAtLocation(p);
+    const asked = p.dotDotDotToken ? type.getNumberIndexType() : type;
+    if (boundsIn(asked).length > 0) bind(e, typeOf(), asked);
+    // `...x` of an `any` has no type of its elements.
+    else if (boundsIn(asked?.getNumberIndexType()).length > 0) bind(e, typeOf()?.getNumberIndexType(), asked.getNumberIndexType());
+  }
+
+  function bind(e, given, asked) {
+    for (const bound of boundsIn(asked)) {
+      const own = interfaceOf(bound);
+      for (const part of parts(given)) {
+        if (isParameter(part) || interfaceOf(part) === own || !checker.isTypeAssignableTo(part, bound)) continue;
+        const cls = classOf(part);
+        if (cls === undefined) refuse(own, e, OTHER_TYPE);
+        else if (!own.classes.has(cls)) own.classes.set(cls, e);
+      }
+    }
   }
 
   function paramType(signature, i, e) {
