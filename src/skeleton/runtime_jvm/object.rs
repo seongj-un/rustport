@@ -457,14 +457,14 @@ pub(super) fn asks_within(x: &V) -> bool {
 
 /// Whether the program can see which of two elements it has, where the order
 /// of a comparator takes them for equal: they are two objects, and `equals`
-/// says that they differ or is code of the program. The JDK asks neither of
-/// them, so that code is not called.
+/// says that they differ or is code of the program, which the JDK does not
+/// ask.
 pub(super) fn told_apart(a: &V, b: &V) -> bool {
     let (mut pairs, mut seen) = (vec![(a.clone(), b.clone())], HashSet::new());
     let mut at = 0;
     while let Some((x, y)) = pairs.get(at).cloned() {
         at += 1;
-        if x.same(&y) {
+        if is_one(&x, &y) {
             continue;
         }
         if let (Some(x), Some(y)) = (x.in_optional(), y.in_optional()) {

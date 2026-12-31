@@ -293,6 +293,32 @@ impl Object for Named {
     }
 }
 
+/// A record of a [`Named`]: a value, whose `==` is its `equals`.
+#[derive(Clone)]
+struct Row(Named);
+
+impl Object for Row {
+    fn class_name(&self) -> &str {
+        "Row"
+    }
+
+    fn equals(&self, other: &Row) -> bool {
+        self.0.equals(&other.0)
+    }
+
+    fn hash_code(&self) -> i32 {
+        self.0.hash_code()
+    }
+
+    fn to_jstring(&self) -> JString {
+        format!("Row[name={}]", self.0.to_jstring()).into()
+    }
+
+    fn asks(&self) -> bool {
+        self.0.asks()
+    }
+}
+
 /// Two elements that come in an order that changes from run to run, and
 /// that a comparator takes for equal.
 fn tied<T: Object>(make: impl Fn(i32) -> T + 'static) -> String {
@@ -332,8 +358,10 @@ fn equal_elements_that_hold_the_same_objects_have_no_order() {
     };
     assert_eq!(tied(sets), "[[1, 2], [1, 2]]");
 
-    let told_apart: [fn(&Named, i32) -> V; 7] = [
+    let told_apart: [fn(&Named, i32) -> V; 9] = [
         |_, i| v(&named("a", i)),
+        |_, i| v(&Row(named("a", i))),
+        |_, i| v(&List::of([Row(named("a", i))])),
         |a, i| v(&List::of([v(a), v(&i)])),
         |_, i| v(&List::of([named("a", i)])),
         |_, i| v(&Map::entry(named("a", i), 1)),
