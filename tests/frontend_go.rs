@@ -888,7 +888,12 @@ func main() {}
             // `app` of the last one has a type the rules cannot write.
             .filter(|c| !c.starts_with(UNCOMPUTED_PACKAGE_VARIABLE))
             .collect();
-        assert_eq!(found, ["cgo (import \"C\")"], "{body}");
+        let mut want = vec!["cgo (import \"C\")"];
+        if body.contains("commands[k]") {
+            // Two elements of what `append()` gives may be the same map.
+            want.push("slice or map shared with a value that package variables hold, which one of them changes");
+        }
+        assert_eq!(found, want, "{body}");
     }
 }
 
